@@ -129,6 +129,9 @@ export function validateArena(arena: Arena): void {
   const perTeam = new Map<number, number>();
   for (const s of arena.spawns) perTeam.set(s.team, (perTeam.get(s.team) ?? 0) + 1);
   if (perTeam.size !== 2) problems.push('arena must define spawns for exactly 2 teams');
+  if (!perTeam.has(0) || !perTeam.has(1)) {
+    problems.push('arena must define spawns for teams 0 and 1');
+  }
   for (const [team, count] of perTeam) {
     if (count < 1) problems.push(`team ${team} has no spawns`);
   }

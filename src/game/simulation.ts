@@ -7,6 +7,7 @@
  */
 
 import {
+  AIM,
   BLAST,
   FIXED_DT_MS,
   MATERIALS,
@@ -18,7 +19,7 @@ import {
   WORLD,
   type WeaponId,
 } from '../config/tuning';
-import { applyVelocityImpulse, CATEGORY, type MatterBody, type MatterEngineLike, type MatterNamespace, type Vec2 } from '../core/matter';
+import { CATEGORY, clampVec, type MatterBody, type MatterEngineLike, type MatterNamespace, type Vec2 } from '../core/matter';
 import type { Rng } from '../core/rng';
 import { predictTrajectory, solveSling, type Rect, type Trajectory } from '../core/ballistics';
 import { applyDamage, blastDamage, blastKnockback, type BlastSpec } from './combat';
@@ -57,6 +58,10 @@ export interface SimOptions {
 }
 
 let nextEntityId = 1;
+interface PendingDetonation {
+  projectile: Entity;
+  directHitEntityId?: number;
+}
 
 export class Simulation {
   readonly M: MatterNamespace;
@@ -72,7 +77,8 @@ export class Simulation {
   private bodyToEntity = new Map<number, Entity>();
   private events: SimEvent[] = [];
   private quietFrames = new Map<number, number>();
-  private pendingDetonations: Entity[] = [];
+  private pendingDetonations: PendingDetonation[] = [];
+  private teamMaxHp = new Map<number, number>();
   private frame = 0;
 
   constructor(opts: SimOptions) {
@@ -184,6 +190,7 @@ export class Simulation {
         team: spawn.team,
         dead: false,
       });
+      this.teamMaxHp.set(spawn.team, (this.teamMaxHp.get(spawn.team) ?? 0) + UNIT.maxHp);
     }
   }
 
@@ -259,13 +266,11 @@ export class Simulation {
 
   teamHp(team: number): { current: number; max: number } {
     let current = 0;
-    let max = 0;
     for (const e of this.allEntities) {
       if (e.kind !== 'unit' || e.team !== team) continue;
       current += e.dead ? 0 : e.hp;
-      max += e.maxHp;
     }
-    return { current, max };
+    return { current, max: this.teamMaxHp.get(team) ?? 0 };
   }
 
   drainEvents(): SimEvent[] {
@@ -329,8 +334,9 @@ export class Simulation {
 
     const trajectory = predictTrajectory(origin, solution.velocity, {
       frictionAir: mode === 'move' ? UNIT.frictionAir : weapon.frictionAir,
-      frames: 150,
-      radius: mode === 'move' ? Math.min(UNIT.width, UNIT.height) / 2 : weapon.radius,
+      frames: AIM.previewFrames,
+      halfExtents: mode === 'move' ? { x: UNIT.width / 2, y: UNIT.height / 2 } : undefined,
+      radius: mode === 'move' ? undefined : weapon.radius,
       terrain: this.terrainRects,
       waterLine: this.arena.waterLine,
     });
@@ -463,7 +469,9 @@ export class Simulation {
     for (const e of this.entities.values()) {
       if (e.kind !== 'projectile' || e.dead || e.fuse === undefined) continue;
       e.fuse--;
-      if (e.fuse <= 0) this.pendingDetonations.push(e);
+      if (e.fuse <= 0 && !this.pendingDetonations.some((pending) => pending.projectile.id === e.id)) {
+        this.pendingDetonations.push({ projectile: e });
+      }
     }
   }
 
@@ -484,7 +492,18 @@ export class Simulation {
         continue;
       }
 
-      if (!this.pendingDetonations.includes(entity)) this.pendingDetonations.push(entity);
+      const queued = this.pendingDetonations.find((pending) => pending.projectile.id === entity.id);
+      if (queued) {
+        if (queued.directHitEntityId === undefined && otherEntity && otherEntity.id !== entity.ownerId) {
+          queued.directHitEntityId = otherEntity.id;
+        }
+        continue;
+      }
+      this.pendingDetonations.push({
+        projectile: entity,
+        directHitEntityId:
+          otherEntity && otherEntity.id !== entity.ownerId ? otherEntity.id : undefined,
+      });
     }
   }
 
@@ -497,17 +516,30 @@ export class Simulation {
     const queue = this.pendingDetonations;
     this.pendingDetonations = [];
 
-    for (const projectile of queue) {
+    for (const pending of queue) {
+      const { projectile, directHitEntityId } = pending;
       if (projectile.dead) continue;
       const weapon = WEAPONS[projectile.weapon ?? 'cherryBomb'];
       const origin = { x: projectile.body.position.x, y: projectile.body.position.y };
       this.removeEntity(projectile);
-      this.explode(origin, weapon.blast, projectile.weapon ?? 'cherryBomb');
+      this.explode(
+        origin,
+        weapon.blast,
+        projectile.weapon ?? 'cherryBomb',
+        weapon.radius,
+        directHitEntityId
+      );
     }
   }
 
   /** Public so later weapons (and barrel chain reactions) can reuse it. */
-  explode(origin: Vec2, blast: BlastSpec, weapon: WeaponId): void {
+  explode(
+    origin: Vec2,
+    blast: BlastSpec,
+    weapon: WeaponId,
+    originRadius = 0,
+    directHitEntityId?: number
+  ): void {
     this.events.push({
       type: 'explosion',
       x: origin.x,
@@ -524,13 +556,20 @@ export class Simulation {
       if (dist > blast.radius) continue;
 
       const kb = blastKnockback(origin, pos, blast);
-      applyVelocityImpulse(this.M, e.body, kb, FIXED_DT_MS);
+      const velocity = clampVec(
+        { x: e.body.velocity.x + kb.x, y: e.body.velocity.y + kb.y },
+        PHYSICS.maxSpeed
+      );
+      this.M.Sleeping.set(e.body, false);
+      this.M.Body.setVelocity(e.body, velocity);
       this.resetQuiet(e.id);
 
       if (e.kind === 'projectile') continue;
 
       // Friendly fire is fully on, exactly as in the original.
-      const dmg = blastDamage(origin, pos, blast);
+      const damagePoint = this.damagePoint(origin, e, originRadius);
+      const dmg =
+        directHitEntityId === e.id ? blast.maxDamage : blastDamage(origin, damagePoint, blast);
       if (dmg <= 0) continue;
       const result = applyDamage(e.hp, dmg);
       e.hp = result.hp;
@@ -544,6 +583,41 @@ export class Simulation {
       });
       if (result.died) this.kill(e, 'blast');
     }
+  }
+
+  private damagePoint(origin: Vec2, entity: Entity, originRadius: number): Vec2 {
+    const circleRadius =
+      entity.body.circleRadius ??
+      (entity.kind === 'barrel' ? MATERIALS.barrel.radius : undefined);
+    if (circleRadius !== undefined) {
+      const dx = origin.x - entity.body.position.x;
+      const dy = origin.y - entity.body.position.y;
+      const dist = Math.hypot(dx, dy);
+      const surface = Math.max(0, dist - (circleRadius + originRadius));
+      if (surface === 0 || dist === 0) return origin;
+      const scale = surface / dist;
+      return {
+        x: origin.x - dx * scale,
+        y: origin.y - dy * scale,
+      };
+    }
+
+    const minX = entity.body.bounds.min.x;
+    const maxX = entity.body.bounds.max.x;
+    const minY = entity.body.bounds.min.y;
+    const maxY = entity.body.bounds.max.y;
+    const nearestX = Math.max(minX, Math.min(origin.x, maxX));
+    const nearestY = Math.max(minY, Math.min(origin.y, maxY));
+    const dx = origin.x - nearestX;
+    const dy = origin.y - nearestY;
+    const dist = Math.hypot(dx, dy);
+    const surface = Math.max(0, dist - originRadius);
+    if (surface === 0 || dist === 0) return origin;
+    const scale = surface / dist;
+    return {
+      x: origin.x - dx * scale,
+      y: origin.y - dy * scale,
+    };
   }
 
   private cullDrowned(): void {

@@ -73,6 +73,10 @@ describe('damage application', () => {
     expect(applyDamage(5, 100).hp).toBe(0);
   });
 
+  it('reports only the HP actually removed', () => {
+    expect(applyDamage(5, 100).applied).toBe(5);
+  });
+
   it('reports death exactly once at the transition', () => {
     expect(applyDamage(5, 5).died).toBe(true);
     expect(applyDamage(0, 5).died).toBe(false);

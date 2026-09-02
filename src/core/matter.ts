@@ -16,6 +16,7 @@ export interface Vec2 {
 export interface MatterBody {
   id: number;
   label: string;
+  circleRadius?: number;
   position: Vec2;
   positionPrev: Vec2;
   velocity: Vec2;

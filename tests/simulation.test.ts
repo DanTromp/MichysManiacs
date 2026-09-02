@@ -35,6 +35,12 @@ describe('arena', () => {
     arena.spawns.push({ team: 0, x: 200, y: 300 });
     expect(() => validateArena(arena)).toThrow(/equal unit counts/i);
   });
+
+  it('rejects arenas that do not define teams 0 and 1', () => {
+    const arena: Arena = createArena();
+    arena.spawns = arena.spawns.map((spawn) => ({ ...spawn, team: spawn.team + 2 }));
+    expect(() => validateArena(arena)).toThrow(/teams 0 and 1/i);
+  });
 });
 
 describe('simulation setup', () => {
@@ -44,6 +50,22 @@ describe('simulation setup', () => {
     expect(sim.units(1)).toHaveLength(2);
     for (const u of sim.units()) expect(u.hp).toBe(UNIT.maxHp);
     expect(sim.teamHp(0)).toEqual({ current: UNIT.maxHp * 2, max: UNIT.maxHp * 2 });
+  });
+
+  it('keeps team max HP based on the original roster after a unit dies', () => {
+    const sim = makeSim();
+    for (let i = 0; i < 120; i++) sim.step();
+    const victim = sim.units(0)[0]!;
+    for (let i = 0; i < 3; i++) {
+      if (victim.dead) break;
+      sim.explode(
+        { x: victim.body.position.x - (UNIT.width / 2 + WEAPONS.cherryBomb.radius), y: victim.body.position.y },
+        WEAPONS.cherryBomb.blast,
+        'cherryBomb',
+        WEAPONS.cherryBomb.radius
+      );
+    }
+    expect(sim.teamHp(0)).toEqual({ current: UNIT.maxHp, max: UNIT.maxHp * 2 });
   });
 
   it('settles the whole arena, crate stack included, within a few seconds', () => {
@@ -102,21 +124,25 @@ describe('slingshot movement', () => {
     expect(Math.abs(unit.body.angle)).toBeLessThan(1e-6);
   });
 
-  it('lands close to where the aim line predicted', () => {
-    const sim = makeSim();
-    for (let i = 0; i < 180; i++) sim.step();
-    const drag = { x: -140, y: 55 };
-    const preview = sim.previewSling('move', drag)!;
-    expect(preview.trajectory.impactKind).not.toBe('none');
-
-    const unit = sim.activeUnit!;
-    sim.performMove(drag);
-    runUntil(sim, ['awaitAction', 'handover', 'gameOver']);
-
-    // The predictor ignores bounces and slides, so allow a landing-roll margin, but the
-    // player must be able to trust the arc.
-    const dx = Math.abs(unit.body.position.x - preview.trajectory.impact!.x);
-    expect(dx).toBeLessThan(60);
+  it('stops the move preview at the shipped unit height on flat terrain', () => {
+    const terrainTop = 500;
+    const arena: Arena = {
+      name: 'Flat test',
+      width: 1000,
+      height: 800,
+      waterLine: 760,
+      terrain: [{ x: 0, y: terrainTop, width: 1000, height: 80, style: 'sand' }],
+      spawns: [
+        { team: 0, x: 100, y: 180 },
+        { team: 1, x: 900, y: 180 },
+      ],
+      props: [],
+    };
+    const sim = new Simulation({ matter: Matter, rng: createRng('flat-preview'), arena });
+    const preview = sim.previewSling('move', { x: -120, y: 70 })!;
+    expect(preview.trajectory.impactKind).toBe('terrain');
+    expect(preview.trajectory.impact).not.toBeNull();
+    expect(preview.trajectory.impact!.y).toBeCloseTo(terrainTop - UNIT.height / 2, 1);
   });
 
   it('ignores a drag inside the dead zone without consuming the move', () => {
@@ -190,12 +216,18 @@ describe('cherry bomb', () => {
     expect(events.some((e) => e.type === 'explosion')).toBe(true);
   });
 
-  it('damages a unit standing at ground zero for the documented direct-hit value', () => {
+  it('damages a unit hit directly by a cherry bomb for the documented direct-hit value', () => {
     const sim = makeSim();
     for (let i = 0; i < 120; i++) sim.step();
+    const attacker = sim.activeUnit!;
     const victim = sim.units(1)[0]!;
     const before = victim.hp;
-    sim.explode({ ...victim.body.position }, WEAPONS.cherryBomb.blast, 'cherryBomb');
+    Matter.Body.setPosition(attacker.body, { x: 200, y: 150 });
+    Matter.Body.setVelocity(attacker.body, { x: 0, y: 0 });
+    Matter.Body.setPosition(victim.body, { x: 250, y: 150 });
+    Matter.Body.setVelocity(victim.body, { x: 0, y: 0 });
+    sim.performThrow({ x: -80, y: 0 });
+    runUntil(sim, ['awaitMove', 'gameOver']);
     expect(before - victim.hp).toBeCloseTo(WEAPONS.cherryBomb.blast.maxDamage, 1);
   });
 

@@ -11,6 +11,7 @@
  * per-frame gravitational acceleration is gravity.y * gravity.scale * dt^2.
  */
 import { Engine, Composite, Body, Bodies, Vector, Sleeping } from './matter.mjs';
+import { MATERIALS, UNIT } from '../../src/config/tuning.ts';
 
 export const FIXED_DT_MS = 1000 / 60;
 
@@ -23,7 +24,8 @@ export const WORLD = {
   constraintIterations: 3,
   enableSleeping: true,
   sleepThreshold: 60,
-  crateSize: 28,
+  crateWidth: MATERIALS.crate.width,
+  crateHeight: MATERIALS.crate.height,
   crateFriction: 0.6,
   crateFrictionStatic: 0.9,
   crateRestitution: 0.02,
@@ -60,7 +62,7 @@ function makeEngine(overrides = {}) {
 }
 
 function crate(x, y, cfg) {
-  return Bodies.rectangle(x, y, cfg.crateSize, cfg.crateSize, {
+  return Bodies.rectangle(x, y, cfg.crateWidth, cfg.crateHeight, {
     friction: cfg.crateFriction,
     frictionStatic: cfg.crateFrictionStatic,
     restitution: cfg.crateRestitution,
@@ -72,12 +74,12 @@ function crate(x, y, cfg) {
 }
 
 function unitBody(x, y, cfg, extra = {}) {
-  return Bodies.rectangle(x, y, 20, 28, {
+  return Bodies.rectangle(x, y, UNIT.width, UNIT.height, {
     inertia: Infinity, // locked rotation, per the spec
-    friction: 0.8,
-    frictionStatic: 1,
+    friction: UNIT.friction,
+    frictionStatic: UNIT.frictionStatic,
     restitution: 0,
-    density: 0.002,
+    density: UNIT.density,
     sleepThreshold: cfg.sleepThreshold,
     label: 'unit',
     ...extra,
@@ -100,10 +102,10 @@ export function buildStackScene(overrides = {}) {
 
   const crates = [];
   for (let i = 0; i < 6; i++) {
-    crates.push(crate(400, groundY - cfg.crateSize / 2 - i * cfg.crateSize, cfg));
+    crates.push(crate(400, groundY - cfg.crateHeight / 2 - i * cfg.crateHeight, cfg));
   }
 
-  const unit = unitBody(300, groundY - 14, cfg);
+  const unit = unitBody(300, groundY - UNIT.height / 2, cfg);
 
   Composite.add(engine.world, [ground, ...crates, unit]);
   return { engine, cfg, ground, crates, unit };
@@ -289,7 +291,7 @@ export function measureTunnelling(opts = {}) {
  */
 export function measureTunnelThreshold(opts = {}) {
   const bodies = opts.bodies ?? [
-    { label: 'unit 20x28', min: 20, make: (c) => unitBody(0, 0, c) },
+    { label: `unit ${UNIT.width}x${UNIT.height}`, min: Math.min(UNIT.width, UNIT.height), make: (c) => unitBody(0, 0, c) },
     { label: 'cherry bomb r7 (14px)', min: 14, make: () => Bodies.circle(0, 0, 7, { density: 0.001 }) },
     { label: 'cherry bomb r9 (18px)', min: 18, make: () => Bodies.circle(0, 0, 9, { density: 0.001 }) },
   ];
@@ -431,7 +433,7 @@ export function measureLandingPredictability(opts = {}) {
       friction: cfg.groundFriction,
       label: 'ground',
     });
-    const halfH = 14;
+    const halfH = UNIT.height / 2;
     const start = { x: 100, y: 180 };
     const unit = unitBody(start.x, start.y, cfg, { frictionAir });
     Composite.add(engine.world, [ground, unit]);

@@ -26,7 +26,9 @@ export interface TrajectoryOptions {
   /** Frames to simulate. */
   frames: number;
   /** Collider radius; terrain rects are inflated by this so contact matches the solver. */
-  radius: number;
+  radius?: number;
+  /** Half-extents for rectangular bodies; overrides `radius` when provided. */
+  halfExtents?: Vec2;
   terrain: readonly Rect[];
   /** Stop and report when the path crosses this y (the waterline). */
   waterLine?: number;
@@ -45,34 +47,62 @@ export interface Trajectory {
   impactFrame: number;
 }
 
-function pointInInflatedRect(p: Vec2, r: Rect, pad: number): boolean {
+/**
+ * Sweeps one predictor segment against an axis-aligned terrain slab that has been expanded
+ * by the moving body's half-extents.
+ */
+function pointInInflatedRect(p: Vec2, r: Rect, pad: Vec2): boolean {
   return (
-    p.x >= r.x - pad && p.x <= r.x + r.width + pad && p.y >= r.y - pad && p.y <= r.y + r.height + pad
+    p.x >= r.x - pad.x &&
+    p.x <= r.x + r.width + pad.x &&
+    p.y >= r.y - pad.y &&
+    p.y <= r.y + r.height + pad.y
   );
 }
 
-/**
- * Walks the segment between two frames in small increments so a fast projectile cannot
- * skip over a slab in the *prediction* the way an unclamped body could in the solver.
- */
-function segmentHitsTerrain(
-  a: Vec2,
-  b: Vec2,
-  terrain: readonly Rect[],
-  pad: number
-): Vec2 | null {
+function segmentRectHit(a: Vec2, b: Vec2, r: Rect, pad: Vec2): { point: Vec2; t: number } | null {
+  if (pointInInflatedRect(a, r, pad)) return null;
+
+  const minX = r.x - pad.x;
+  const maxX = r.x + r.width + pad.x;
+  const minY = r.y - pad.y;
+  const maxY = r.y + r.height + pad.y;
+
   const dx = b.x - a.x;
   const dy = b.y - a.y;
-  const dist = Math.hypot(dx, dy);
-  const steps = Math.max(1, Math.ceil(dist / 3));
-  for (let i = 1; i <= steps; i++) {
-    const t = i / steps;
-    const p = { x: a.x + dx * t, y: a.y + dy * t };
-    for (const r of terrain) {
-      if (pointInInflatedRect(p, r, pad)) return p;
+
+  let tMin = 0;
+  let tMax = 1;
+  for (const [start, delta, min, max] of [
+    [a.x, dx, minX, maxX],
+    [a.y, dy, minY, maxY],
+  ] as const) {
+    if (delta === 0) {
+      if (start < min || start > max) return null;
+      continue;
     }
+    const inv = 1 / delta;
+    let t0 = (min - start) * inv;
+    let t1 = (max - start) * inv;
+    if (t0 > t1) [t0, t1] = [t1, t0];
+    tMin = Math.max(tMin, t0);
+    tMax = Math.min(tMax, t1);
+    if (tMin > tMax) return null;
   }
-  return null;
+
+  return {
+    t: tMin,
+    point: { x: a.x + dx * tMin, y: a.y + dy * tMin },
+  };
+}
+
+function segmentHitsTerrain(a: Vec2, b: Vec2, terrain: readonly Rect[], pad: Vec2): Vec2 | null {
+  let best: { point: Vec2; t: number } | null = null;
+  for (const r of terrain) {
+    const hit = segmentRectHit(a, b, r, pad);
+    if (hit && (best === null || hit.t < best.t)) best = hit;
+  }
+  return best?.point ?? null;
 }
 
 export function predictTrajectory(
@@ -83,6 +113,7 @@ export function predictTrajectory(
   const g = opts.gravity ?? GRAVITY_PER_FRAME;
   const maxSpeed = opts.maxSpeed ?? PHYSICS.maxSpeed;
   const fa = 1 - opts.frictionAir;
+  const pad = opts.halfExtents ?? { x: opts.radius ?? 0, y: opts.radius ?? 0 };
 
   const points: Vec2[] = [{ x: start.x, y: start.y }];
   let px = start.x;
@@ -106,7 +137,7 @@ export function predictTrajectory(
     py += vy;
     const now = { x: px, y: py };
 
-    const hit = segmentHitsTerrain(prev, now, opts.terrain, opts.radius);
+    const hit = segmentHitsTerrain(prev, now, opts.terrain, pad);
     if (hit) {
       points.push(hit);
       return { points, impact: hit, impactKind: 'terrain', impactFrame: f };

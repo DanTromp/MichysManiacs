@@ -58,7 +58,7 @@ export interface DamageResult {
 }
 
 export function applyDamage(currentHp: number, amount: number): DamageResult {
-  const applied = Math.max(0, amount);
+  const applied = Math.min(currentHp, Math.max(0, amount));
   const hp = Math.max(0, currentHp - applied);
   return { hp, died: hp <= 0 && currentHp > 0, applied };
 }
