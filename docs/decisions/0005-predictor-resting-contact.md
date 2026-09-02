@@ -114,6 +114,30 @@ Ordnance is now swept against two overlapping boxes plus four corner circles, wh
 exact. `TrajectoryOptions.shape` selects between the two; `previewSling` passes `'box'`
 for the pirate and `'circle'` for every projectile.
 
+### A swept contact must survive to the frame endpoint
+
+The rounded sweep above is *continuous*. Matter is not: `Engine.update` integrates
+positions and only then tests for overlap, so it sees the world exclusively at frame
+**boundaries**. That mismatch is its own defect — a path that clips a corner mid-frame and
+is clear again at both ends is an impact to the predictor and a non-event to the solver.
+
+Worst case on the shipped arena, cherryBomb from (50.1, 454.9) at 132°: a frame-0 terrain
+impact reported **1.218px from the muzzle** (a two-point, zero-arc aim line) for a bomb that
+flew on and detonated **43.3px away**.
+
+So `segmentRectHit` now requires the body to still overlap at the frame **endpoint** before
+it will report a swept contact — the state Matter would have to observe to react. This
+cannot reintroduce tunnelling: `PHYSICS.maxSpeed` (18) is below `PHYSICS.minTerrainThickness`
+(24), and slabs are inflated by the collider half-extent on both sides first, so anything
+that genuinely enters a slab ends the frame inside it. The assumption it rests on —
+`segmentRectHit` is only ever handed one frame's motion — holds by construction: it has a
+single call site, inside `predictTrajectory`'s integration loop.
+
+Effect on the 4-spot / 1° frame-0 parity sweep: worst divergence **45.06px → 18.21px**,
+cases beyond one frame of travel **6 → 2**. The move/sling aim line is unaffected on the
+metric that matters — 0 trajectory points inside solid terrain, worst depth 0.000px, before
+and after.
+
 ### Box bodies get the falloff model they were supposed to have
 
 The circle branch is gated on `circleRadius > 0`. The unreachable barrel fallback is gone,
@@ -136,6 +160,12 @@ since a barrel is a real circle and never needed it.
   measuring against it would pin the wrong thing.
 - **Corner behaviour**, both directions: a diagonal graze that clears the rounded corner is
   not stopped, and a head-on approach to a flat face still stops exactly at `edge − r`.
+
+> **Note on the one-frame tolerance.** These cases start in open air and reach terrain in
+> mid-flight, where one frame is the correct bound. The *frame-0* sweep in
+> `tests/muzzle.test.ts` is a different geometry and honestly needs **two** frames: the
+> predictor reports the mid-step touch, Matter only sees the overlap at the step end, and
+> the collision drains one frame later. See ADR 0004.
 
 `tests/regressions.test.ts` gains a `#9` block asserting that units and crates take
 *more* damage than the centre model predicts, that the offset equals their half-width
