@@ -33,7 +33,7 @@ let html = await fs.readFile(htmlPath, 'utf8');
 // `<script type="module">` is blocked by CORS, which is the one thing that would break
 // the whole delivery model. Function replacers are used so `$`-sequences in the minified
 // bundle are never interpreted as replacement patterns.
-html = html.replace(/<script\b([^>]*)>/g, (_m, attrs) => {
+html = html.replace(/<script\b([^>]*)>/gi, (_m, attrs) => {
   const cleaned = String(attrs)
     .replace(/\s*type\s*=\s*(["'])module\1/g, '')
     .replace(/\s*crossorigin(\s*=\s*(["']).*?\2)?/g, '');
