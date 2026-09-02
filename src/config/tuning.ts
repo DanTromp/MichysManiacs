@@ -756,6 +756,505 @@ export const TEAMS = [
   { id: 1, name: 'Blue Crew', color: 0x4f8fd9, accent: 0xd9e8ff },
 ] as const;
 
+// ---------------------------------------------------------------------------- the AI
+
+/** Hot seat, or one human against the computer. */
+export type GameMode = 'hotseat' | 'cpu';
+
+export type Difficulty = 'easy' | 'normal' | 'hard';
+
+/** Menu order, and the order `assertAiIsSane` checks monotonicity in. */
+export const DIFFICULTIES: readonly Difficulty[] = ['easy', 'normal', 'hard'];
+
+/**
+ * Which team the computer plays when the mode is `cpu`. Team 0 is always the human, so
+ * the crew colours and the HUD read the same way in both modes.
+ */
+export const CPU_TEAM = 1;
+
+export interface DifficultyTuning {
+  label: string;
+  blurb: string;
+  /**
+   * Coarse-grid elevation step, in degrees. This is difficulty layer 2 of 3: a coarser
+   * grid does not merely aim worse, it *misses whole shots* — a gap that only exists at
+   * one elevation is invisible to a 10-degree sweep.
+   */
+  elevationStepDeg: number;
+  /** Coarse-grid drag-length samples between the dead zone and full power. */
+  dragSteps: number;
+  /**
+   * Difficulty layer 3: whether the local hill-climb runs at all, and how many passes.
+   * Easy never refines, so it fires whatever the coarse grid happened to land on.
+   */
+  refinePasses: number;
+  /**
+   * Difficulty layer 1: gaussian-ish noise added to the chosen launch, in radians.
+   * Reference values (DESIGN.md, `squeak-and-destroy`): ~7deg / ~2.9deg / ~0.6deg.
+   */
+  angleErrorRad: number;
+  /** The same, as a fraction of drag length. */
+  powerError: number;
+  /**
+   * Probability of deliberately fluffing a shot completely. The original's AI was
+   * described as fluctuating "between flawless play and utter stupidity" (DESIGN.md
+   * section 12), and reproducing that is what makes Easy winnable and fun rather than
+   * merely weak.
+   */
+  fluffChance: number;
+  /** How much the angle error is multiplied by when a shot is fluffed. */
+  fluffMultiplier: number;
+  /** Whether it picks which of its pirates takes the turn, or just takes whoever is up. */
+  choosesUnit: boolean;
+  /** Whether it may reposition before firing. */
+  repositions: boolean;
+  /**
+   * Weapons it will consider. Everyone gets the cherry bomb — it is infinite, so this is
+   * what guarantees the AI is never stuck with nothing (`assertAiIsSane` enforces it).
+   */
+  weapons: readonly WeaponId[];
+}
+
+/**
+ * THE AI.
+ *
+ * Every number the computer opponent uses. It scores shots by *outcome* — predicted
+ * damage to the enemy, minus a much heavier weight on damage to its own crew — and never
+ * by "how close did it land", which is what makes it read as playing the game rather than
+ * as aiming at a dot.
+ *
+ * The AI drives `previewSling()` as its world model. It does not step the Matter world and
+ * it does not carry a second predictor: the aim line, the shot and the AI's opinion of the
+ * shot are all the same arithmetic, so a shot the preview calls `blocked` is one the AI
+ * never even scores. See docs/decisions/0007-ai-shot-model.md for what that model can and
+ * cannot see, and for the measurements the dynamite and boulder numbers below come from.
+ */
+export const AI = {
+  /**
+   * Pacing. An AI that fires the instant its turn starts reads as broken rather than as
+   * fast — the player never sees a decision happen. DESIGN.md calls for 1.2-1.9s.
+   */
+  pace: {
+    thinkMinMs: 1200,
+    thinkMaxMs: 1900,
+    /** A shorter pause before the second half of the turn; it has already "decided". */
+    secondThoughtScale: 0.55,
+    /** How long the aim line is shown before the shot is released. */
+    telegraphMs: 620,
+    /** Pause between the placements of a multi-shot weapon. */
+    burstGapMs: 420,
+    /** Pause before forfeiting, so a forfeit does not look like a crash. */
+    forfeitMs: 700,
+  },
+
+  /**
+   * The coarse search space. Drags are parameterised as (side, elevation, length), which
+   * is the same space the player's hand moves through: elevation is the angle of the drag
+   * below horizontal, and the launch comes out opposite it.
+   */
+  search: {
+    minElevationDeg: 2,
+    maxElevationDeg: 88,
+    /** Just past `SLING.deadZonePx`, so no sampled drag is ever cancelled as a mis-click. */
+    minDragPx: 14,
+    maxDragPx: 165,
+    /** Hill-climb window as a fraction of the coarse step, halved each pass. */
+    refineShrink: 0.5,
+    /**
+     * HARD CEILING on preview evaluations per decision. The search is bounded by its grid
+     * anyway; this is the guarantee that it is bounded *whatever* the grid says, so no
+     * tuning change can make the AI hang the browser mid-turn.
+     */
+    maxPreviews: 12000,
+    /**
+     * How much of the search runs in one frame.
+     *
+     * The whole search on Hard is most of a second of arithmetic, and a browser that stops
+     * for most of a second reads as a game that has crashed — which is exactly the
+     * impression the 1.2-1.9s thinking pause exists to avoid. So it is sliced across the
+     * frames of that pause. At 60fps a 1.2s pause is 72 frames, which is comfortably more
+     * than the whole search needs at this rate.
+     */
+    previewsPerTick: 90,
+    /** Hard ceiling on candidate placements considered for a crate. */
+    maxPlacements: 240,
+    /**
+     * How many candidates per weapon survive the coarse grid into the robustness stage.
+     *
+     * Keeping runners-up is the whole point: the robustness pass needs something to prefer
+     * over a knife-edge shot, and the second-best candidate on the grid is usually a
+     * broader, duller version of the best one.
+     */
+    shortlistSize: 4,
+  },
+
+  /**
+   * SCORING — the part that makes it look like it is thinking.
+   *
+   * `net = foe*1.0 - self*2.4 - aimDistance*0.14`, from DESIGN.md. The heavy self weight
+   * is not politeness: friendly fire is fully on and blast radii are large, so without it
+   * the AI reliably kills its own crew with its own dynamite.
+   */
+  score: {
+    foeDamage: 1.0,
+    /** Why it does not blow up its own pirates. */
+    selfDamage: 2.4,
+    /**
+     * Per pixel from the detonation point to the NEAREST enemy — not to one nominated
+     * target. Measuring to a single nominated target makes every shot at the *other*
+     * enemy look terrible, which matters here because the arena is 1440px wide and holds
+     * two enemies. Damage still dominates wherever damage is possible, because damage is
+     * only possible at short distances, where this term is small.
+     */
+    aimDistance: 0.14,
+    /**
+     * A kill is worth more than the health it removes: it takes a whole future turn off
+     * the board. Above `UNIT.maxHp` so finishing a wounded pirate beats chipping a fresh
+     * one.
+     */
+    foeKill: 34,
+    /** Correspondingly ruinous. This is what stops "I can kill two of theirs and one of mine". */
+    selfKill: 120,
+    /**
+     * Graze credit for the closest approach of the flight path to an enemy, so a near
+     * miss scores above an air shot and the search has a gradient to climb even where
+     * nothing does damage.
+     */
+    graze: 4.0,
+    grazeRadiusPx: 110,
+    /** A shot that ends in the sea, or never lands at all, achieves nothing. */
+    wasted: -8,
+    /** Small credit for clearing cover, and for setting off an enemy-side barrel. */
+    propKill: 0.8,
+    /**
+     * What it costs to spend one round of a finite weapon. Purely a tie-break in favour of
+     * the infinite cherry bomb: without it the AI empties its three sticks of dynamite
+     * into chip damage in the opening turns and then has nothing left for the endgame.
+     */
+    ammoCost: 2.5,
+    /**
+     * Below this, the best available shot is not worth taking on its own terms and the AI
+     * prefers a defensive or repositioning play. Roughly "a graze and nothing else".
+     */
+    worthTakingShot: 2.0,
+    /**
+     * Above this the AI already has a shot worth taking and will not risk repositioning
+     * first. Roughly "half a cherry bomb landing on somebody".
+     */
+    holdPosition: 6.0,
+  },
+
+  /**
+   * The movement solver. Same search, same `previewSling`, scored on where the pirate
+   * ENDS UP instead of on what blows up — one solver, two uses, mirroring how the game's
+   * own physics is arranged.
+   */
+  move: {
+    /** Per pixel of distance closed towards the primary target. */
+    approach: 0.09,
+    /**
+     * The band the AI wants to be in: close enough to reach, far enough that its own
+     * blast does not come back. Cherry bomb radius is 108.
+     */
+    idealRangePx: 260,
+    /** Penalty per pixel of deviation from that band. */
+    rangeMiss: 0.05,
+    /**
+     * Per pixel of height above the tidal wave crest. The whole point of the map's
+     * verticality is that the low ground is where the wave kills you.
+     */
+    highGround: 0.05,
+    /**
+     * How close to the edge of the slab it lands on before the landing is treated as
+     * risky. The greedy "get as close as possible" move is exactly how a pirate ends up
+     * sliding off a stepping stone into the sea.
+     */
+    edgeMarginPx: 34,
+    edgePenalty: 26,
+    /**
+     * And a HARD floor below it. The graded penalty above is worth at most `edgePenalty`,
+     * while closing 400px of distance is worth 36 on the approach term alone — so a
+     * landing on the very lip of a stone can out-score a safe one. Benched, the computer
+     * drowned its own last pirate mid-reposition and ended the match that way.
+     */
+    minFootingPx: 26,
+    /** Landing in the water is not a move, it is a suicide. */
+    waterPenalty: 400,
+    /** A move must beat standing still by at least this much to be worth the risk. */
+    minGain: 4.0,
+    /**
+     * How much more coarsely the move grid is sampled than the shot grid.
+     *
+     * A landing spot is a blunter thing than a shot: the landing score is smooth in where
+     * he ends up, with no sharp optimum to find, so spending as many previews on it as on
+     * aiming buys nothing but frame time.
+     */
+    searchCoarseness: 1.6,
+  },
+
+  /**
+   * DYNAMITE — the honest handling of a weapon whose detonation point the predictor
+   * cannot see.
+   *
+   * Dynamite detonates at REST, after bouncing, so `previewSling()`'s first-impact point
+   * is NOT where it goes off. Measured on the shipped arena over 445 throws
+   * (docs/decisions/0007-ai-shot-model.md): drift from first impact to detonation is
+   * p50 42px / p90 114px / max 325px across the board, which against a 168px blast radius
+   * is not a detonation point at all.
+   *
+   * Three things together bring that under control, and all three were arrived at by
+   * measurement rather than by taste: the first contact must be a slab's TOP face, there
+   * must be clear run-off on both sides of it, and the stick must arrive slowly. Over the
+   * 68 shots the gate admits from the AI's own search grid across all four spawn
+   * positions, the drift is **p50 34.1px / p90 52.3px / max 55.4px** — pinned by
+   * `tests/ai.test.ts`, which fires them for real and reports the distribution.
+   *
+   * The residual is then priced ASYMMETRICALLY: enemies are credited at the median drift,
+   * its own crew is charged at the 90th percentile. Under-crediting an enemy wastes a
+   * turn; over-crediting an ally kills a pirate.
+   */
+  dynamite: {
+    /** How close to a slab's top surface the predicted impact must be to count as landing on it. */
+    topFaceTolerancePx: 3,
+    /** Clear slab ahead of the impact, in the direction of travel, before it may be used. */
+    minEdgeClearancePx: 150,
+    /** And behind it, so a bounce backwards does not drop off the edge it just cleared. */
+    minEdgeBehindPx: 40,
+    /**
+     * Incoming speed, px/frame. A stick arriving fast bounces far; one dropped almost
+     * vertically onto a wide deck stays put. This is the third leg of the gate, and
+     * without it the gated p90 was 138.6px rather than 52.3px.
+     */
+    maxImpactSpeed: 9,
+    /** Measured p50 drift for gated shots (34.1px), with a little headroom. */
+    expectedDriftPx: 36,
+    /** Measured p90 drift for gated shots (52.3px), with a little headroom. */
+    safetyDriftPx: 60,
+  },
+
+  /**
+   * BOULDER — it does not explode, it bowls. Damage scales with how far a victim ends up
+   * from where it first touched them, so the kill is usually the water.
+   *
+   * Measured over 338 throws: after a top-face landing the stone rolls in the direction
+   * of its horizontal velocity 86% of the time, p50 36px, p90 122px; 23% of all throws
+   * ended with the boulder itself in the sea, which is the weapon working as designed.
+   */
+  boulder: {
+    topFaceTolerancePx: 3,
+    /** Measured p90 roll. Credit for anything in the corridor decays to zero across it. */
+    rollReachPx: 130,
+    /** Half-height of the rolling corridor: roughly a pirate's own height. */
+    corridorHalfHeightPx: 26,
+    /** Step used to walk the corridor looking for the edge it rolls off. */
+    probeStepPx: 12,
+    /** Being shoved off the end of the terrain is a kill, and it is the whole weapon. */
+    dropKillBonus: 30,
+    /**
+     * How little ground a victim needs to have left behind him before the corridor's drop
+     * counts as fatal rather than merely uncomfortable.
+     */
+    dropMarginPx: 60,
+    /** Minimum horizontal speed at impact for the roll model to be worth believing. */
+    minRollSpeed: 1.2,
+  },
+
+  /**
+   * CRATES — the only defensive item, and the only weapon that is not aimed at anybody.
+   * The AI uses them when it has no shot worth taking, to put something solid between its
+   * pirate and the nearest gun.
+   */
+  crates: {
+    /** Where along the line to the nearest enemy the wall is built, as a fraction. */
+    minLineFraction: 0.12,
+    maxLineFraction: 0.55,
+    lineSamples: 7,
+    /** Vertical offsets tried at each sample, so it can stack. */
+    stackOffsetsPx: [0, -34, -68],
+    /** Lateral jitter tried at each sample, in px, so a blocked spot has neighbours. */
+    lateralOffsetsPx: [0, 26, -26, 52, -52],
+    /** A crate wall is only worth a turn when the enemy is close enough to be shooting. */
+    maxEnemyDistancePx: 620,
+    /**
+     * And only when the pirate is actually being hurt, as a fraction of full health.
+     * Without this, two healthy AIs with no shot both reach for cover and spend four turns
+     * building walls at each other while nothing happens — measured in the bench.
+     */
+    buildWhenHpBelow: 0.72,
+  },
+
+  /**
+   * TIDAL WAVE — the one weapon that is a genuine decision, and the one a naive AI throws
+   * away instantly. It hits EVERYONE: 23 to its own crew, 24 to the enemy, against 28 HP.
+   * Casting it while its own crew is on the beach is a straight one-for-one trade at best
+   * and suicide at worst.
+   */
+  wave: {
+    /** Value of an enemy caught below the crest, as a multiple of the damage dealt. */
+    enemyWeight: 1.0,
+    /** And of its own crew, on the same scale as `score.selfDamage`. */
+    ownWeight: 2.4,
+    /**
+     * It will never cast the wave if it would kill this many of its own pirates. Zero on
+     * every difficulty: a mutual wipe is a DRAW, so trading its last pirate for their last
+     * pirate wins nothing.
+     */
+    maxOwnDeaths: 0,
+    /** It must kill at least this many enemies outright to be worth the only charge. */
+    minEnemyDeaths: 1,
+  },
+
+  levels: {
+    easy: {
+      label: 'Easy',
+      blurb: 'sloppy aim, no second thoughts',
+      elevationStepDeg: 10,
+      dragSteps: 8,
+      refinePasses: 0,
+      angleErrorRad: 0.13,
+      powerError: 0.13,
+      fluffChance: 0.3,
+      fluffMultiplier: 3.5,
+      choosesUnit: false,
+      /**
+       * It has to be allowed to move. The two crews start about 1040px apart and a
+       * full-power cherry bomb only just reaches that far in still air, so a pirate who
+       * never repositions cannot land a shot at all — measured at 0.3 damage per turn,
+       * which is not an easy opponent, it is no opponent.
+       */
+      repositions: true,
+      weapons: ['cherryBomb'],
+    },
+    normal: {
+      label: 'Normal',
+      blurb: 'aims properly, and moves first',
+      elevationStepDeg: 6,
+      dragSteps: 12,
+      refinePasses: 1,
+      angleErrorRad: 0.05,
+      powerError: 0.028,
+      fluffChance: 0.07,
+      fluffMultiplier: 2.5,
+      choosesUnit: true,
+      repositions: true,
+      weapons: ['cherryBomb', 'dynamite', 'boulder', 'crates'],
+    },
+    hard: {
+      label: 'Hard',
+      blurb: 'the whole arsenal, and it refines every shot',
+      elevationStepDeg: 4,
+      dragSteps: 18,
+      refinePasses: 3,
+      angleErrorRad: 0.011,
+      powerError: 0.012,
+      fluffChance: 0,
+      fluffMultiplier: 1,
+      choosesUnit: true,
+      repositions: true,
+      weapons: ['cherryBomb', 'dynamite', 'boulder', 'crates', 'tidalWave'],
+    },
+  } satisfies Record<Difficulty, DifficultyTuning>,
+} as const;
+
+/**
+ * Startup guard for the AI table, in the same spirit as `assertWeaponsAreSafe`.
+ *
+ * The three difficulty levels are supposed to differ in three separate ways — noise,
+ * search resolution, and whether the refine pass runs at all. It is very easy to retune
+ * one of those and quietly leave "Hard" aiming worse than "Normal", which nothing else in
+ * the project would notice.
+ */
+export function assertAiIsSane(): void {
+  const problems: string[] = [];
+  const levels = DIFFICULTIES.map((id) => ({ id, cfg: AI.levels[id] }));
+
+  for (const { id, cfg } of levels) {
+    if (!cfg.weapons.includes('cherryBomb')) {
+      problems.push(
+        `${id}: must include the cherry bomb — it is the only infinite weapon, and it is ` +
+          `what guarantees the AI always has a legal action`
+      );
+    }
+    for (const w of cfg.weapons) {
+      if (!WEAPON_ORDER.includes(w)) problems.push(`${id}: unknown weapon "${w}"`);
+    }
+    if (cfg.elevationStepDeg <= 0) problems.push(`${id}: elevation step must be positive`);
+    if (cfg.dragSteps < 2) problems.push(`${id}: needs at least 2 drag samples`);
+    if (cfg.fluffChance < 0 || cfg.fluffChance > 1) {
+      problems.push(`${id}: fluff chance must be a probability`);
+    }
+    if (cfg.fluffChance > 0 && cfg.fluffMultiplier <= 1) {
+      problems.push(`${id}: a fluffed shot must be worse than an ordinary one`);
+    }
+  }
+
+  // Strictly better as you go up: less noise, finer grid, more refinement.
+  for (let i = 1; i < levels.length; i++) {
+    const lo = levels[i - 1]!;
+    const hi = levels[i]!;
+    if (hi.cfg.angleErrorRad >= lo.cfg.angleErrorRad) {
+      problems.push(
+        `${hi.id} must aim more precisely than ${lo.id} ` +
+          `(${hi.cfg.angleErrorRad} >= ${lo.cfg.angleErrorRad} rad)`
+      );
+    }
+    if (hi.cfg.powerError >= lo.cfg.powerError) {
+      problems.push(`${hi.id} must control power better than ${lo.id}`);
+    }
+    if (hi.cfg.elevationStepDeg >= lo.cfg.elevationStepDeg) {
+      problems.push(`${hi.id} must search more finely than ${lo.id}`);
+    }
+    if (hi.cfg.dragSteps <= lo.cfg.dragSteps) {
+      problems.push(`${hi.id} must sample more power settings than ${lo.id}`);
+    }
+    if (hi.cfg.refinePasses < lo.cfg.refinePasses) {
+      problems.push(`${hi.id} must refine at least as much as ${lo.id}`);
+    }
+    if (hi.cfg.fluffChance > lo.cfg.fluffChance) {
+      problems.push(`${hi.id} must fluff no more often than ${lo.id}`);
+    }
+  }
+
+  if (AI.search.minDragPx <= SLING.deadZonePx) {
+    problems.push(
+      `the AI's shortest sampled drag (${AI.search.minDragPx}px) is inside the ` +
+        `${SLING.deadZonePx}px dead zone, so those candidates can never be fired`
+    );
+  }
+  if (AI.search.maxDragPx > SLING.maxDragPx) {
+    problems.push(
+      `the AI samples drags longer than ${SLING.maxDragPx}px, where power has already ` +
+        `saturated — every candidate past it is a duplicate`
+    );
+  }
+  if (AI.pace.thinkMinMs > AI.pace.thinkMaxMs) problems.push('think delay range is inverted');
+  if (AI.dynamite.expectedDriftPx >= AI.dynamite.safetyDriftPx) {
+    problems.push(
+      `dynamite's expected drift must be smaller than its safety drift, or the AI is not ` +
+        `being more careful with its own crew than with the enemy's`
+    );
+  }
+  if (AI.score.selfDamage <= AI.score.foeDamage) {
+    problems.push(
+      `self-damage must be weighted above enemy damage (${AI.score.selfDamage} vs ` +
+        `${AI.score.foeDamage}), or the AI will happily trade its own crew`
+    );
+  }
+  if (AI.score.selfKill <= AI.score.foeKill) {
+    problems.push('killing its own pirate must cost more than killing an enemy');
+  }
+  if (AI.wave.maxOwnDeaths > 0) {
+    problems.push(
+      'the tidal wave must never be cast into its own crew: mutual destruction is a DRAW, ' +
+        'so trading the last pirate for the last pirate wins nothing'
+    );
+  }
+
+  if (problems.length > 0) {
+    throw new Error(`Unsafe AI tuning:\n  - ${problems.join('\n  - ')}`);
+  }
+}
+
 /** Default seed. Overridable via `?seed=` so a specific match can be replayed. */
 export const DEFAULT_SEED = 0xc0ffee;
 
@@ -957,6 +1456,7 @@ export const TUNING = {
   CAMERA,
   AUDIO,
   TEAMS,
+  AI,
   DEFAULT_SEED,
 };
 

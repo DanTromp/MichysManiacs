@@ -15,7 +15,9 @@
     "spike": "node tools/stage0/run-spike.mjs",
     "spike:json": "node tools/stage0/run-spike.mjs --json",
     "feel": "vite-node tools/feel.ts",
-    "verify:release": "node tools/verify-release.mjs"
+    "ai:bench": "vite-node tools/ai-bench.ts",
+    "verify:release": "node tools/verify-release.mjs",
+    "verify:ai": "node tools/verify-ai.mjs"
   },
   "dependencies": {
     "phaser": "4.2.1"

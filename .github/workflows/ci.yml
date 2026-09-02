@@ -12,8 +12,12 @@ concurrency:
 
 jobs:
   build:
-    name: typecheck / test / release build / play it in a browser
+    name: typecheck / test / release build / play it in a browser, alone and two-up
     runs-on: ubuntu-latest
+    # The two browser smoke tests play whole matches at the game's real 1/60 timestep, so
+    # most of this job is physics settling in real time. Bounded so a hung browser cannot
+    # sit here for hours.
+    timeout-minutes: 40
 
     steps:
       - uses: actions/checkout@v4
@@ -54,6 +58,16 @@ jobs:
 
       - name: Play the release from file:// in a real browser
         run: npm run verify:release
+
+      # And the same artifact, against the computer, at every difficulty. This is the only
+      # thing that covers the AI as the player meets it: the menu that selects it, the
+      # driver on real frame deltas, the lock that stops the player acting on its turn, and
+      # a win screen at the end of a genuine match.
+      - name: Play the release against the computer, at every difficulty
+        run: npm run verify:ai
+        env:
+          AI_PACE: '14'
+          AI_MAX_TURNS: '40'
 
       - name: Upload the smoke-test screenshots
         if: always()

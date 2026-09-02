@@ -1,7 +1,7 @@
 # Michy's Maniacs
 
-A local, two-player, turn-based pirate artillery game. You do not walk — you grab your
-pirate, pull him back like a slingshot, and fling him across the map. Then you throw a
+A local turn-based pirate artillery game for one or two players. You do not walk — you grab
+your pirate, pull him back like a slingshot, and fling him across the map. Then you throw a
 cherry bomb at someone. Then it is the other crew's turn.
 
 Built to be played on Windows by double-clicking a single file.
@@ -24,6 +24,15 @@ npm run build:release  # -> release/PirateGame.html   (1.38 MB, no server needed
 ```
 
 Copy `PirateGame.html` anywhere and double-click it.
+
+### Two ways to play
+
+Pick one on the menu:
+
+- **vs Computer**, at **Easy / Normal / Hard**. You are the Red Crew; the computer takes the
+  Blue Crew. Your controls are locked while it thinks, and it shows you its aim line before
+  it fires, so you can see what is about to come at you.
+- **Hot seat**, two players sharing one mouse.
 
 ### Controls
 
@@ -60,8 +69,8 @@ break on any direct hit. Both are worth aiming at.
 
 ## Current state
 
-Stages 0–3 of the [plan](docs/DESIGN.md) are done: **there is a complete, playable
-two-player game.**
+Stages 0–4 of the [plan](docs/DESIGN.md) are done: **the game is complete — playable alone
+against the computer, or two-up on one mouse.**
 
 - **Stage 0 — physics gate: GO.** Phaser 4's vendored Matter was measured against every
   stacking, sleeping, tunnelling and determinism criterion before any game code was
@@ -73,31 +82,35 @@ two-player game.**
   [docs/decisions/0004-weapon-identity.md](docs/decisions/0004-weapon-identity.md).
 - **Stage 3 — a complete game.** Tidal wave, weapon selection UI with live ammo, HUD,
   menu, instructions, rematch, sound.
-- **Interface pass.** Team health as bottom-corner bars with pirate portraits, a "P1"/"P2"
-  marker over the active pirate, a minimap, and corner icon controls — plus the fix for
-  "the buttons are hard to click", which turned out to be a hit area displaced half a
-  button to the left rather than a target-size problem:
+- **Interface pass.** Team health as bottom-corner bars with pirate portraits, a marker
+  over the active pirate, a minimap, and corner icon controls — plus the fix for "the
+  buttons are hard to click", which turned out to be a hit area displaced half a button to
+  the left rather than a target-size problem:
   [docs/decisions/0006-ui-hit-areas-and-hud.md](docs/decisions/0006-ui-hit-areas-and-hud.md).
+- **Stage 4 — the computer opponent.** It uses the player's own aim line as its world
+  model, scores shots by *outcome* rather than by distance, and weighs damage to its own
+  crew 2.4× heavier than damage to yours. What it can honestly see — and what it only
+  thought it could — is measured in
+  [docs/decisions/0007-ai-shot-model.md](docs/decisions/0007-ai-shot-model.md).
 
 Knockback is clamped rather than applied as a force, so blasts cannot stack past the speed
 ceiling: [docs/decisions/0003-impulse-clamping.md](docs/decisions/0003-impulse-clamping.md).
 The aim line's agreement with the real solver is now measured in CI, not assumed:
 [docs/decisions/0005-predictor-resting-contact.md](docs/decisions/0005-predictor-resting-contact.md).
 
-Not built yet: the AI (Stage 4). See `docs/DESIGN.md`.
 ## Layout
 
 ```
-src/config/tuning.ts     every physics and weapon number, in one place
+src/config/tuning.ts     every physics, weapon and AI number, in one place
 src/core/                rng, ballistics, Matter bindings — no game rules
-src/game/                arena, turn machine, combat, simulation — no rendering
+src/game/                arena, turn machine, combat, simulation, AI — no rendering
 src/scenes/              Phaser scenes: menu, instructions, arena
 src/render/              art pipeline (procedural placeholders for now)
 src/ui/                  the wood-and-paper button and panel kit
 src/audio/               procedural WebAudio — nothing to fetch under file://
 tools/stage0/            the physics gate harness
-tools/                   feel bench, release build + full-match browser smoke test
-tests/                   174 tests, all headless
+tools/                   feel bench, AI bench, release build + browser smoke tests
+tests/                   218 tests, all headless
 docs/decisions/          why things are the way they are
 ```
 
@@ -122,17 +135,31 @@ so the whole game logic runs headlessly under vitest.
 | `npm run typecheck` | TypeScript, strict |
 | `npm run spike` | re-run the physics gate and print the measured numbers |
 | `npm run feel` | measure the slingshot curve AND every weapon: carry, bounces, shove, chains |
+| `npm run ai:bench` | play whole matches at every difficulty pairing and report who wins |
 | `npm run build:release` | build and validate `release/PirateGame.html` |
-| `npm run verify:release` | open the built file from `file://` in a real browser and play a whole match |
+| `npm run verify:release` | open the built file from `file://` in a real browser and play a whole hot-seat match |
+| `npm run verify:ai` | the same, but against the computer at all three difficulties |
 
-`verify:release` is the only thing in the project that exercises **input** — hit areas,
-drag release, the turn rules as the player actually drives them. `npm test` runs the
-simulation headlessly and never renders anything, so it cannot see those defects: both of
-the input bugs found in the interface pass were invisible to all 191 tests. It therefore
-runs in CI on every push, not just wherever someone happens to have a browser. Playwright
-is a devDependency for that reason; `npm ci` is enough to run it locally:
+`verify:release` and `verify:ai` are the only things in the project that exercise **input** —
+hit areas, drag release, the turn rules as the player actually drives them, and the lock
+that stops you acting during the computer's turn. `npm test` runs the simulation headlessly
+and never renders anything, so it cannot see those defects: both of the input bugs found in
+the interface pass were invisible to all 191 tests at the time. They therefore run in CI on
+every push, not just wherever someone happens to have a browser. Playwright is a
+devDependency for that reason; `npm ci` is enough to run them locally:
 
 ```
 npx playwright install chromium   # once
 npm run verify:release
+npm run verify:ai
+```
+
+`npm run ai:bench` is the AI's measurement bench. It drives the *same* `AiDriver` the game
+does, with the pauses skipped, so what it reports is what ships. Over 12 matches per pairing,
+from both sides of the board:
+
+```
+Hard   vs Easy     24 / 24
+Normal vs Easy     21 / 24
+Hard   vs Normal   12 / 24     — even, because whoever shoots first is a long way ahead
 ```

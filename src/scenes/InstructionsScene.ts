@@ -28,8 +28,9 @@ export class InstructionsScene extends Phaser.Scene {
 
     title(this, VIEW.width / 2, 44, 'How to play', 28).setDepth(3);
 
-    this.drawSlingshotDiagram(g, 192, 158);
-    this.drawTurnRule(g, 388, 88);
+    this.drawSlingshotDiagram(g, 192, 152);
+    this.drawTurnRule(g, 388, 86);
+    this.drawComputerNote(250);
     this.drawWeaponTable(g, 44, 268);
 
     const back = makeButton(
@@ -51,7 +52,7 @@ export class InstructionsScene extends Phaser.Scene {
 
   /** A worked example of the one gesture the whole game is built on. */
   private drawSlingshotDiagram(g: Phaser.GameObjects.Graphics, cx: number, cy: number): void {
-    inset(g, 40, 76, 304, 176);
+    inset(g, 40, 76, 304, 164);
 
     this.add
       .text(cx, cy - 72, '1.  The slingshot', textStyle(17, hex(PALETTE.gold)))
@@ -99,7 +100,7 @@ export class InstructionsScene extends Phaser.Scene {
     this.add
       .text(
         cx,
-        cy + 78,
+        cy + 72,
         'The dotted line is the same maths the physics runs.',
         textStyle(11, PALETTE.inkFaint, { align: 'center' })
       )
@@ -108,7 +109,7 @@ export class InstructionsScene extends Phaser.Scene {
   }
 
   private drawTurnRule(g: Phaser.GameObjects.Graphics, x: number, y: number): void {
-    inset(g, x - 20, 76, VIEW.width - x - 24, 176);
+    inset(g, x - 20, 76, VIEW.width - x - 24, 164);
 
     this.add.text(x, y, '2.  Your turn, in order', textStyle(17, hex(PALETTE.gold))).setDepth(2);
 
@@ -126,10 +127,27 @@ export class InstructionsScene extends Phaser.Scene {
     this.add
       .text(
         x,
-        y + 130,
+        y + 122,
         'You may fire before or after moving — but once you have fired, your move\nis gone. The water is instant death, for both crews.',
         textStyle(12, '#ff9c6b')
       )
+      .setDepth(2);
+  }
+
+  /**
+   * The one thing that is different when the opponent is the computer, and the one thing a
+   * player will otherwise think is a bug: the controls stop responding on its turn.
+   */
+  private drawComputerNote(y: number): void {
+    this.add
+      .text(
+        VIEW.width / 2,
+        y,
+        'Against the computer you are the Red Crew. Your controls lock while the Blue Crew ' +
+          'thinks — watch its aim line to see what is coming.',
+        textStyle(11, PALETTE.inkFaint)
+      )
+      .setOrigin(0.5)
       .setDepth(2);
   }
 
