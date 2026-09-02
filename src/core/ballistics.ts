@@ -47,6 +47,17 @@ export interface TrajectoryOptions {
    */
   shape?: 'box' | 'circle';
   terrain: readonly Rect[];
+  /**
+   * How much overlap counts as contact rather than impact. Defaults to
+   * `REST_TOLERANCE_PX`, which covers a body at rest on a slab.
+   *
+   * A thrown weapon needs more: its muzzle may legally *graze* terrain (a pirate flush
+   * against a wall lobbing something straight up), and the clamp that places it is allowed
+   * up to `SLING.muzzleOverlapAllowancePx` of start-point overlap. Left at the default,
+   * every such launch reported a terrain impact at frame 0 — a zero-length aim line, and a
+   * blast circle drawn on the thrower, for a shot the game fires perfectly happily.
+   */
+  contactTolerance?: number;
   /** Stop and report when the path crosses this y (the waterline). */
   waterLine?: number;
   maxSpeed?: number;
@@ -72,23 +83,29 @@ export interface Trajectory {
 }
 
 /**
- * How far a body may overlap an inflated slab before it counts as *penetrating* rather
- * than merely *resting on* it.
+ * How much overlap between a moving body and a slab counts as *resting contact* rather
+ * than an impact.
  *
  * A body asleep on a slab sits exactly on the boundary of that slab's inflated rect, plus
  * whatever contact slop Matter left behind (measured at ~0.05px). Without this tolerance
  * the aim line for a pirate standing on a deck would report an impact at his own feet and
  * be zero pixels long. With it — and crucially, *only* with it — everything deeper than a
  * resting contact can be treated as a genuine impact.
+ *
+ * Callers may raise it for a launch whose start position is known to be a legal graze;
+ * see `TrajectoryOptions.contactTolerance`.
  */
-const REST_TOLERANCE_PX = 0.75;
+export const REST_TOLERANCE_PX = 0.75;
 
 /**
- * How far short of a wall a clamped muzzle is placed. Larger than `REST_TOLERANCE_PX`, so
- * a clamped muzzle is never close enough to the surface to read as an impact at frame 0 —
- * which would leave the player staring at a zero-length aim line.
+ * How far short of a wall a clamped muzzle is placed.
+ *
+ * Must exceed `REST_TOLERANCE_PX`, or a muzzle the clamp considers clear would still be
+ * inside the predictor's contact tolerance and the aim line would report an impact at
+ * frame 0 — a zero-length "it goes off in your hand" line for a shot the game happily
+ * fires. `tests/muzzle.test.ts` pins the relationship.
  */
-const MUZZLE_SKIN_PX = 1.25;
+export const MUZZLE_SKIN_PX = 1.25;
 
 interface Overlap {
   /** Positive when the point is inside the inflated shape; the distance to its surface. */
@@ -211,19 +228,20 @@ function sweepRounded(a: Vec2, b: Vec2, r: Rect, pad: number): number | null {
  * be meaningfully inside static terrain. Returns a distance in `[0, maxOffset]`.
  *
  * This exists so `Simulation.muzzle()` cannot spawn ordnance inside a wall. It shares
- * `sweepRounded` with the predictor deliberately: if the two used different geometry, the
- * aim line and the shot could disagree about whether a muzzle position is legal, which is
- * precisely the failure it is here to prevent.
+ * `sweepRounded` — and, critically, the same inflation `radius` — with the predictor, so
+ * the aim line and the shot cannot disagree about whether a muzzle position is legal.
  *
- * It stops at the FIRST blockage rather than taking the furthest clear point. Those differ
- * when a thin slab lies between the two, and "furthest clear" would happily place the
- * muzzle on the far side of a wall — teleporting the shot through it.
+ * It stops at the FIRST blockage rather than the furthest clear point. Those differ when a
+ * thin slab lies between the two, and "furthest clear" would happily place the muzzle on
+ * the far side of a wall — teleporting the shot through it.
  *
- * `allowance` is how much overlap is tolerated. It is not slop: a projectile released
- * beside a wall it is grazing by a pixel is completely safe (the resolver eases it out,
- * and the depth is nowhere near the half-thickness at which the separation axis flips),
- * whereas refusing that case would block a pirate from lobbing anything straight up
- * merely for standing next to a pillar. What must never happen is *deep* burial.
+ * `allowance` applies ONLY to the start point. A pirate stood flush against a wall already
+ * overlaps it, and refusing that outright blocked every direction he could throw in,
+ * including straight up and directly away. A start-point graze is therefore forgiven when
+ * the launch leaves the slab — and since `dist(·, rect)` is convex and the forgiven
+ * direction *is* the launch direction, overlap can only get shallower along the offset, so
+ * the muzzle's overlap never exceeds the start's. It does NOT widen the sweep: the surface
+ * this stops at is exactly the surface the predictor tests against.
  */
 export function clearOffsetAlong(
   origin: Vec2,
@@ -236,29 +254,31 @@ export function clearOffsetAlong(
   if (maxOffset <= 0) return 0;
   const allowance = opts.allowance ?? 0;
   const skin = opts.skin ?? MUZZLE_SKIN_PX;
-  const pad = Math.max(0, radius - allowance);
 
   const end = { x: origin.x + dir.x * maxOffset, y: origin.y + dir.y * maxOffset };
   let limit = maxOffset;
   for (const r of terrain) {
-    // Same resting-contact problem the predictor has (ADR 0005): a pirate stood flush
-    // against a wall already grazes it, and `sweepRounded` reports t = 0 for a start point
-    // inside the inflated slab whichever way it is heading. Taking that at face value
-    // blocked EVERY direction — including straight up and directly away from the wall —
-    // which in the browser harness left a wedged pirate unable to throw at all.
-    // A graze only blocks when the motion pushes further into it.
-    const at = roundedOverlap(origin, r, pad);
+    // Same resting-contact problem the predictor has (ADR 0005): `sweepRounded` reports
+    // t = 0 for a start point inside the inflated slab whichever way it is heading.
+    const at = roundedOverlap(origin, r, radius);
     if (at.depth >= 0) {
-      // Moving further in is always blocked...
-      const movingIn = dir.x * at.nx + dir.y * at.ny < 0;
+      // Moving further in is always blocked. The epsilon matters: a launch straight up is
+      // `cos(-90deg)` = 6.1e-17 sideways, and a raw `< 0` test read that as moving into a
+      // wall the pirate was merely standing beside — silently blocking every vertical
+      // throw made from against a wall.
+      const movingIn = dir.x * at.nx + dir.y * at.ny < -1e-9;
       if (movingIn) return 0;
-      // ...and moving out is only forgiven for a GRAZE. A start point deeply inside a
-      // slab is not a pirate brushing a wall, it is one standing in the rock, and letting
-      // it advance the full offset would place the muzzle deeper still.
+      // ...and moving out is only forgiven for a GRAZE. A start point deeply inside a slab
+      // is not a pirate brushing a wall, it is one standing in the rock.
+      //
+      // Advancing from here cannot make the overlap worse: `dist(., rect)` is convex, and
+      // a direction whose dot with the outward normal at the nearest point is non-negative
+      // never decreases that distance. So the muzzle's overlap is bounded by the start's,
+      // which this line has just bounded by `allowance`.
       if (at.depth > allowance) return 0;
       continue;
     }
-    const t = sweepRounded(origin, end, r, pad);
+    const t = sweepRounded(origin, end, r, radius);
     if (t === null) continue;
     limit = Math.min(limit, t * maxOffset);
     if (limit <= 0) return 0;
@@ -285,7 +305,8 @@ function segmentRectHit(
   b: Vec2,
   r: Rect,
   pad: Vec2,
-  rounded: boolean
+  rounded: boolean,
+  tolerance: number
 ): { point: Vec2; t: number } | null {
   const overlap = rounded ? roundedOverlap(a, r, pad.x) : boxOverlap(a, r, pad);
 
@@ -298,7 +319,7 @@ function segmentRectHit(
     // Anything deeper has genuinely entered the terrain; and any motion that pushes
     // *further in* through the resting face is the moment of impact.
     const movingIn = (b.x - a.x) * overlap.nx + (b.y - a.y) * overlap.ny < 0;
-    if (overlap.depth <= REST_TOLERANCE_PX && !movingIn) return null;
+    if (overlap.depth <= tolerance && !movingIn) return null;
     // Report the contact on the surface, never buried inside it.
     return {
       t: 0,
@@ -319,11 +340,12 @@ function segmentHitsTerrain(
   b: Vec2,
   terrain: readonly Rect[],
   pad: Vec2,
-  rounded: boolean
+  rounded: boolean,
+  tolerance: number
 ): Vec2 | null {
   let best: { point: Vec2; t: number } | null = null;
   for (const r of terrain) {
-    const hit = segmentRectHit(a, b, r, pad, rounded);
+    const hit = segmentRectHit(a, b, r, pad, rounded, tolerance);
     if (hit && (best === null || hit.t < best.t)) best = hit;
   }
   return best?.point ?? null;
@@ -338,6 +360,7 @@ export function predictTrajectory(
   const maxSpeed = opts.maxSpeed ?? PHYSICS.maxSpeed;
   const fa = 1 - opts.frictionAir;
   const rounded = (opts.shape ?? 'box') === 'circle';
+  const tolerance = opts.contactTolerance ?? REST_TOLERANCE_PX;
 
   const points: Vec2[] = [{ x: start.x, y: start.y }];
   const stopAtImpact = opts.stopAtImpact ?? true;
@@ -366,7 +389,7 @@ export function predictTrajectory(
     const now = { x: px, y: py };
 
     if (impact === null) {
-      const hit = segmentHitsTerrain(prev, now, opts.terrain, opts.halfExtents, rounded);
+      const hit = segmentHitsTerrain(prev, now, opts.terrain, opts.halfExtents, rounded, tolerance);
       if (hit) {
         impact = hit;
         impactKind = 'terrain';

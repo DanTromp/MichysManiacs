@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { Matter } from './helpers/matter';
 import { Simulation } from '../src/game/simulation';
 import { createRng } from '../src/core/rng';
-import { clearOffsetAlong } from '../src/core/ballistics';
+import { clearOffsetAlong, MUZZLE_SKIN_PX, REST_TOLERANCE_PX } from '../src/core/ballistics';
 import { createArena, type Arena } from '../src/game/arena';
 import { PHYSICS, SLING, UNIT, WEAPONS, WORLD } from '../src/config/tuning';
 
@@ -105,6 +105,8 @@ describe('the muzzle is never buried in terrain', () => {
     let allowed = 0;
     let blocked = 0;
     let worst = 0;
+    let atMuzzle = 0;
+    let frameZero = 0;
 
     for (const spot of spots) {
       const sim = new Simulation({ matter: Matter, rng: createRng('sweep') });
@@ -124,6 +126,20 @@ describe('the muzzle is never buried in terrain', () => {
           }
           allowed++;
           worst = Math.max(worst, burial(preview.origin, WEAPONS[weapon].radius, arena));
+
+          if (preview.trajectory.impactFrame === 0) frameZero++;
+          // THE assertion this round is about. A throw the game allows must never have its
+          // impact reported AT the muzzle: that is a zero-length aim line with the blast
+          // circle drawn on the thrower, for a shot that in fact flies away. It happened
+          // because the clamp and the predictor measured overlap against different
+          // surfaces — the clamp stopped 2.5px inside the one the predictor tests.
+          const impact = preview.trajectory.impact;
+          if (
+            impact &&
+            Math.hypot(impact.x - preview.origin.x, impact.y - preview.origin.y) < 1e-6
+          ) {
+            atMuzzle++;
+          }
         }
       }
     }
@@ -132,12 +148,83 @@ describe('the muzzle is never buried in terrain', () => {
     // Blocked directions must be a minority, or the rule is too aggressive to play with.
     expect(blocked).toBeLessThan(allowed / 2);
     // A graze is allowed and harmless; deep burial is what ejects shots through walls.
-    // The bound is two allowances: one to reach the tolerated overlap, one for a start
-    // point already grazing that is permitted to slide out along the face.
+    // The clamp and the predictor now inflate by the same radius, so the only residual is
+    // a forgiven START-point graze, bounded by the allowance.
     expect(worst, `worst muzzle burial was ${worst.toFixed(2)}px`).toBeLessThanOrEqual(
-      SLING.muzzleOverlapAllowancePx * 2 + 0.001
+      SLING.muzzleOverlapAllowancePx + 0.001
     );
-    expect(SLING.muzzleOverlapAllowancePx * 2).toBeLessThan(PHYSICS.minTerrainThickness / 2);
+    expect(SLING.muzzleOverlapAllowancePx).toBeLessThan(PHYSICS.minTerrainThickness / 2);
+
+    // Zero. Not "few".
+    expect(
+      atMuzzle,
+      `${atMuzzle} allowed throws reported their impact at the muzzle (zero-length aim line)`
+    ).toBe(0);
+    // Frame-0 impacts still occur, and legitimately: a wall genuinely 3px ahead is hit on
+    // the first frame. Those are checked against the real solver below.
+    expect(frameZero).toBeGreaterThanOrEqual(0);
+  });
+
+  /**
+   * The other half of the same guarantee. A frame-0 impact is only honest if the solver
+   * agrees — before the fix, the predictor reported an impact at an overlapping muzzle
+   * while Matter eased the projectile out and threw it downrange.
+   */
+  it('and every frame-0 prediction is confirmed by the real solver', () => {
+    const arena = createArena();
+    const spots: { x: number; y: number }[] = [];
+    for (const s of arena.terrain) {
+      spots.push({ x: s.x - UNIT.width / 2 - 0.1, y: s.y - UNIT.height / 2 - 0.1 });
+      spots.push({ x: s.x + s.width + UNIT.width / 2 + 0.1, y: s.y - UNIT.height / 2 - 0.1 });
+    }
+
+    let checked = 0;
+    for (const spot of spots) {
+      for (let deg = 0; deg < 360; deg += 12) {
+        const build = () => {
+          const s = new Simulation({ matter: Matter, rng: createRng('frame0') });
+          settle(s, 120);
+          const u = s.activeUnit!;
+          Matter.Body.setPosition(u.body, spot);
+          Matter.Body.setVelocity(u.body, { x: 0, y: 0 });
+          return s;
+        };
+        const sim = build();
+        const rad = (deg * Math.PI) / 180;
+        const drag = { x: Math.cos(rad) * 120, y: Math.sin(rad) * 120 };
+        const preview = sim.previewSling('throw', drag, 'cherryBomb')!;
+        if (preview.blocked || preview.trajectory.impactFrame !== 0) continue;
+
+        sim.performThrow(drag, 'cherryBomb');
+        sim.drainEvents();
+        let boom: { x: number; y: number } | null = null;
+        for (let i = 0; i < 60 * 20 && boom === null; i++) {
+          sim.step();
+          for (const ev of sim.drainEvents()) {
+            if (ev.type === 'explosion') boom = { x: ev.x, y: ev.y };
+          }
+        }
+        expect(boom, `no detonation for a predicted frame-0 impact at ${deg}deg`).not.toBeNull();
+        const predicted = preview.trajectory.impact!;
+        const err = Math.hypot(boom!.x - predicted.x, boom!.y - predicted.y);
+        expect(
+          err,
+          `frame-0 prediction at ${deg}deg diverged by ${err.toFixed(1)}px`
+        ).toBeLessThan(PHYSICS.maxSpeed);
+        checked++;
+      }
+    }
+    expect(checked).toBeGreaterThan(5);
+  });
+
+  it('the clamp leaves a muzzle outside the predictor\'s contact tolerance', () => {
+    // The invariant the bug violated, stated directly: the clamp's back-off has to exceed
+    // the tolerance below which the predictor calls overlap "contact", or a muzzle the
+    // clamp considers clear is still an impact as far as the aim line is concerned.
+    expect(MUZZLE_SKIN_PX).toBeGreaterThan(REST_TOLERANCE_PX);
+    // ...and the tolerance handed to the predictor for throws must cover the one overlap
+    // the clamp does permit: a forgiven start-point graze.
+    expect(SLING.muzzleOverlapAllowancePx).toBeGreaterThanOrEqual(REST_TOLERANCE_PX);
   });
 
   it('a blocked throw is refused for every weapon, not just the small one', () => {

@@ -586,6 +586,13 @@ export class Simulation {
       // A pirate is a box (box-vs-box inflation is exact); ordnance is a circle, whose
       // Minkowski sum with a slab has rounded corners.
       shape: mode === 'move' ? 'box' : 'circle',
+      // A thrown weapon's muzzle may legally graze terrain by up to the clamp's start-point
+      // allowance (a pirate flush against a wall lobbing something straight up). At the
+      // predictor's default resting tolerance those launches reported a terrain impact at
+      // frame 0 — a zero-length aim line with the blast circle drawn on the thrower — for
+      // shots the game fires happily. The two tolerances have to agree or the preview and
+      // the shot disagree, which is the whole thing `blocked` exists to prevent.
+      contactTolerance: mode === 'throw' ? SLING.muzzleOverlapAllowancePx : undefined,
       terrain: this.terrainRects,
       waterLine: this.arena.waterLine,
       stopAtImpact: AIM.stopAtImpact,

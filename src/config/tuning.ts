@@ -232,6 +232,12 @@ export const SLING = {
    * the resolver's separation axis flips and ejects the shot out the far side — that
    * starts at the slab half-thickness, `PHYSICS.minTerrainThickness / 2` = 12px.
    * `assertWeaponsAreSafe` holds this well below it.
+   *
+   * It is also the tolerance handed to the predictor for thrown weapons
+   * (`TrajectoryOptions.contactTolerance`). The two MUST agree: when the clamp permitted
+   * more overlap than the predictor forgave, every muzzle in the gap was simultaneously
+   * legal and reported as an impact at frame 0 — a zero-length aim line, with the blast
+   * circle drawn on the thrower, for a shot that flew away perfectly happily.
    */
   muzzleOverlapAllowancePx: 2.5,
 
@@ -800,12 +806,11 @@ export function assertWeaponsAreSafe(): void {
   const widest = thrown.reduce((a, b) => (b.radius > a.radius ? b : a), thrown[0]!);
   const halfThickness = PHYSICS.minTerrainThickness / 2;
 
-  if (SLING.muzzleOverlapAllowancePx * 2 > halfThickness) {
+  if (SLING.muzzleOverlapAllowancePx > halfThickness) {
     problems.push(
-      `muzzle overlap allowance ${SLING.muzzleOverlapAllowancePx}px (worst case twice ` +
-        `that, for a start point already grazing) is at or past the ${halfThickness}px ` +
-        `half-thickness of the thinnest legal slab, where the resolver starts ejecting ` +
-        `bodies out the FAR side`
+      `muzzle overlap allowance ${SLING.muzzleOverlapAllowancePx}px is at or past the ` +
+        `${halfThickness}px half-thickness of the thinnest legal slab, where the resolver ` +
+        `starts ejecting bodies out the FAR side`
     );
   }
   const residual =

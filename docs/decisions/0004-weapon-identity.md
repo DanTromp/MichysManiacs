@@ -213,16 +213,60 @@ Two parts, and a third that the first two exposed.
 
 3. **Zero overlap was too strict.** Requiring a completely clear muzzle refused a boulder
    thrown *straight up* merely because a pillar 10px to the side grazed it by 1.8px.
-   `SLING.muzzleOverlapAllowancePx` (2.5) tolerates a graze — harmless, and an order of
-   magnitude below the 12px half-thickness where ejection starts — while still refusing
-   real burial.
+   `SLING.muzzleOverlapAllowancePx` (2.5) tolerates a graze — harmless, and well inside the
+   12px half-thickness where ejection starts — while still refusing real burial. It applies
+   only to the **start point**; the sweep itself stops at the same surface the predictor
+   tests against.
 
 Measured over every face of every slab in the shipped arena, every launch angle, all three
-thrown weapons: **7,322 allowed throws, worst muzzle overlap 0.000px**, and 2,038
-directions correctly refused. Refusal stays a minority even at the worst spot on the map
-(42 of 72 directions still available), and on open ground the offset is still exactly 26 —
-the clamp's back-off is only paid when terrain actually shortens the reach, so no ordinary
-trajectory moved.
+thrown weapons: **7,383 allowed throws, worst muzzle overlap 1.900px**, and 1,977
+directions correctly refused (21.1%). Flush against a wall, 19.1% of directions are
+refused and a vertical lob is available for all three weapons. On open ground the offset is
+still exactly 26 — the clamp's back-off is only paid when terrain actually shortens the
+reach, so no ordinary trajectory moved.
+
+### The clamp and the predictor have to measure against the same surface
+
+The first version of this fix did not, and it produced a second, subtler defect that
+review caught.
+
+`clearOffsetAlong` swept with `pad = radius - allowance`, i.e. it stopped when the
+projectile was already 2.5px inside the surface the *predictor* uses (`pad = radius`), and
+`MUZZLE_SKIN_PX` (1.25) backed off only half of that. Meanwhile `segmentRectHit` forgives
+only `REST_TOLERANCE_PX` = 0.75px. So every muzzle whose overlap landed in **(0.75, 5]**
+was simultaneously **legal** (`blocked === false`, `performThrow` fires it) *and* reported
+by the predictor as a terrain impact **at frame 0** — a two-point, zero-length aim line.
+
+On the shipped arena that was **200 of 7,393 allowed throws (2.7%)**. Consequences:
+
+- **Visually:** with `AIM.dotEveryFrames` = 4 and two points, no arc is drawn at all, and
+  the impact marker plus the full blast circle are drawn *centred on the thrower*. The
+  player is told the bomb goes off in his own hands.
+- **For the Stage 4 AI:** it reads `previewSling().trajectory`, scores the shot as
+  self-detonation, and never takes it — for a shot the game allows and that flies away.
+
+The fix is to make the two agree: the sweep now inflates by `radius`, exactly as the
+predictor does; `MUZZLE_SKIN_PX` must exceed `REST_TOLERANCE_PX` (1.25 > 0.75) so a
+clamped muzzle is genuinely outside the predictor's contact tolerance; and the one overlap
+the clamp still permits — a forgiven start-point graze — is covered by handing
+`contactTolerance: SLING.muzzleOverlapAllowancePx` to `predictTrajectory` for thrown
+weapons. After it: **0 allowed throws report an impact at the muzzle.**
+
+A floating-point trap sat underneath. The graze test asks whether the launch moves
+*further into* the slab via `dir · n < 0` — but a launch straight up is
+`cos(-90°)` = 6.1e-17 sideways, so a raw sign test read it as moving into a wall the pirate
+merely stood beside, and silently blocked every vertical throw made from against one. The
+comparison is against `-1e-9`.
+
+**A note on the assertion review asked for.** The proposal was
+*"for every allowed throw, `impactFrame !== 0`"*. That is too strong, and shipping it would
+have been wrong: a wall genuinely 3px ahead **is** hit on the first frame, and the solver
+agrees exactly — 188 such cases remain on the shipped arena, and firing them for real
+reproduces the predicted point every time. What is actually pathological is an impact
+reported **at the muzzle itself** (zero distance), because that is the case where the
+predictor claims a detonation the solver does not perform. `tests/muzzle.test.ts` asserts
+that count is **0**, and separately fires every surviving frame-0 prediction into the real
+solver to confirm it.
 
 ### A note on the assertion
 
@@ -237,16 +281,21 @@ existed. It is not shipped as written, because the only way to satisfy it by tun
 the game worse. The hazard is removed structurally instead, so what is asserted is the
 residual that remains reachable *given* the clamp:
 
-- `muzzleOverlapAllowancePx <= minTerrainThickness / 2` — a tolerated graze can never
-  reach ejection depth;
+- `muzzleOverlapAllowancePx <= minTerrainThickness / 2` — the one overlap the clamp
+  permits (a forgiven start-point graze) can never reach ejection depth. It is also the
+  `contactTolerance` handed to the predictor, so both sides agree by construction;
 - `minMuzzleClearancePx + maxRadius - min(UNIT.width, UNIT.height)/2 <= minTerrainThickness/2`
   — even with the clamp bypassed entirely, a muzzle at the refusal floor cannot reach past
   the half-thickness. Shipped: `10 + 12 - 10 = 12 <= 12`.
 - `minMuzzleClearancePx < muzzleOffsetPx` — or every throw is either blocked or unclamped.
 
+`MUZZLE_SKIN_PX > REST_TOLERANCE_PX` cannot live in the tuning module (it would import
+ballistics, which imports tuning), so it is pinned by a test instead.
+
 `tests/muzzle.test.ts` pins the behaviour itself, which is the part that actually matters:
-the reported case, the arena-wide sweep, and predictor/solver agreement for allowed throws
-fired from beside a minimum-thickness wall.
+the reported case, the arena-wide sweep, zero impacts reported at the muzzle,
+predictor/solver agreement for every surviving frame-0 prediction, and allowed throws fired
+from beside a minimum-thickness wall.
 
 ## Two bugs the measurement found
 
