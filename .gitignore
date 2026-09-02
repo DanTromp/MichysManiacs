@@ -1,0 +1,7 @@
+node_modules/
+dist/
+release/
+*.local
+.vite/
+.DS_Store
+coverage/
