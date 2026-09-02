@@ -90,22 +90,74 @@ Two things in the draft were **wrong and were changed**:
 ## The guard
 
 `tools/verify-release.mjs` gains **"buttons hit what they show"**: it reads each weapon
-button's real position out of the scene, clicks its exact centre in the single-file
-`file://` release, and requires that *that* weapon arms.
+button's real position out of the scene, clicks it in the single-file `file://` release,
+and requires that *that* weapon arms.
 
-Run against the pre-fix hit area it reports:
+**The first version of this guard had zero margin, and review caught it.** It clicked only
+the button's exact centre. `makeButton` uses the same padded dimensions for `setSize` and
+for the hit rectangle, so under the reverted centred convention the hit region is
+`[cx − (w+2p), cx]` — and `Phaser.Geom.Rectangle.Contains` is **inclusive on all four
+edges**, so the centre lands exactly on the right edge and still counts as a hit. Verified
+numerically against the shipped geometry (90×58, pad 8): the centred rect contains the
+centre at offset **0.00** and only misses at **+0.01**. Whether it caught a 56px
+displacement came down to how the synthetic pointer rounded a fraction of a device pixel —
+the same shape of defect as the `atMuzzle` no-op it was written to avoid repeating.
+
+It now samples each button at its centre **and a quarter of its hit width either side**,
+requiring all three to arm the same weapon. Under the centred convention the right-hand
+sample is a clear ~27px outside the button, so it fails by a real distance:
 
 ```
-button cherryBomb  at x=284 -> armed dynamite    MISMATCH
-button dynamite    at x=382 -> armed boulder     MISMATCH
-button boulder     at x=480 -> armed crates      MISMATCH
-button crates      at x=578 -> armed tidalWave   MISMATCH
-button tidalWave   at x=676 -> armed tidalWave
+button cherryBomb  at x=284 +-27  centre->dynamite right->dynamite left   MISMATCH
+button dynamite    at x=382 +-27  centre->boulder  right->boulder  left   MISMATCH
+button boulder     at x=480 +-27  centre->crates   right->crates   left   MISMATCH
+button crates      at x=578 +-27  centre->tidalWave right->tidalWave left  MISMATCH
 FAIL  buttons hit what they show
 ```
 
-It cannot pass on a displaced hit area, which is the property the previous round of
-instruments kept failing to have.
+## The second input defect: a button swallowed the drag release
+
+Making buttons fire on release introduced a regression that `npm test` cannot see, because
+nothing in the headless suite renders or dispatches pointer events.
+
+Both button kinds called `event.stopPropagation()` **unconditionally** in `pointerup`.
+Phaser re-runs the hit test for the UP event, so a pointer merely *released over* a button —
+one that never received the press — still gets `GAMEOBJECT_POINTER_UP`. Cancelling there
+stops `processUpEvents` before it emits the scene-level `POINTER_UP`, and that is the only
+place `ArenaScene` clears `this.drag`.
+
+So a slingshot drag started in the play field and released over any HUD button left
+`drag.active` set **forever**: the rubber band, power colour and predicted arc kept
+rendering with no mouse button held, and the camera stayed at `CAMERA.aimZoom`, until the
+next play-field press, Escape, a weapon selection, or the turn ending. Measured:
+
+```
+mid-drag:                  {"drag":{"active":true,"mode":"move"},"zoom":0.946}
+AFTER RELEASE OVER BUTTON: {"drag":{"active":true,"mode":"move"},"zoom":0.94}
+after 2.5s, no button held:{"drag":{"active":true,"mode":"move"},"zoom":0.94}
+control (over play field):  {"drag":null,"zoom":0.999,"phase":"resolvingMove"}
+```
+
+This is a common gesture, not a corner case: aiming up-and-right means dragging *down*,
+straight into the 118px weapon bar. It was also a regression against `f735810`, where
+`makeButton` registered only `pointerdown` so releases always reached the scene.
+
+The fix is to swallow only the release the button actually claimed — `if (wasPressed)`.
+`ArenaScene`'s `overHud` early-return also nulls `this.drag` as a recovery path, since a
+press on the HUD can only happen with no button held.
+
+Guarded by **"a drag released over the HUD reaches the scene"**, which drags from the
+active pirate into the weapon bar, releases, and requires `drag` to be null. Reverted, it
+reports `stranded: true` and fails.
+
+## These checks now run in CI
+
+`verify:release` is the only thing in the project that exercises **input**. `npm test` runs
+the simulation headlessly and never renders anything — both input defects above were
+invisible to all 191 tests. Leaving the browser checks to run only where someone happened
+to have Playwright installed made them invisible to exactly the automation that would catch
+a regression, so Playwright is now a devDependency and CI installs Chromium and plays the
+built `file://` artifact on every push.
 
 ## The rest of the interface
 
@@ -146,3 +198,6 @@ its use site.
 - `overHud()` now also excludes the minimap rectangle, which hangs below the top strip.
 - The `[m]` mute hotkey updates the corner button's icon, so the hotkey and the visible
   state cannot disagree.
+- Firing on release means a button must be careful about what it cancels. Both handlers now
+  cancel only when they own the gesture; anything else has to reach the scene, because the
+  scene's `pointerup` is the only place the slingshot drag is cleared.

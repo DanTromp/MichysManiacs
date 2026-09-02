@@ -1,4 +1,4 @@
-name: CI
+﻿name: CI
 
 on:
   push:
@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   build:
-    name: typecheck · test · release build
+    name: typecheck / test / release build / play it in a browser
     runs-on: ubuntu-latest
 
     steps:
@@ -43,6 +43,25 @@ jobs:
           test -f release/PirateGame.html
           test "$(find release -type f | wc -l)" -eq 1
           ls -lh release/PirateGame.html
+
+      # The release smoke test opens that file from a real `file://` URL in a real browser
+      # and plays matches through it with a real mouse. It is the ONLY thing that covers
+      # input: hit areas, drag release, the turn rules as the player drives them. Those
+      # defects are invisible to `npm test`, which never renders anything â€” so this runs
+      # here rather than only on whoever happens to have a browser installed.
+      - name: Install Chromium for the release smoke test
+        run: npx playwright install --with-deps chromium
+
+      - name: Play the release from file:// in a real browser
+        run: npm run verify:release
+
+      - name: Upload the smoke-test screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-shots
+          path: release/shots/
+          if-no-files-found: warn
 
       - name: Upload the release artifact
         uses: actions/upload-artifact@v4

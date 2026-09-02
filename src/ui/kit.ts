@@ -269,8 +269,18 @@ export function makeButton(
   container.on(
     'pointerup',
     (_p: Phaser.Input.Pointer, _x: number, _y: number, event: Phaser.Types.Input.EventData) => {
-      event?.stopPropagation?.();
       const wasPressed = pressed;
+      // Only swallow the release this button actually CLAIMED.
+      //
+      // Phaser re-runs the hit test for the UP event, so a pointer merely released over a
+      // button — one that never received the press — still gets `GAMEOBJECT_POINTER_UP`.
+      // Cancelling unconditionally made `processUpEvents` break before emitting the
+      // scene-level `POINTER_UP`, which is the only place `ArenaScene` clears `this.drag`.
+      // A slingshot drag released over the HUD therefore left the aim line live, and the
+      // camera held at aim zoom, with no mouse button down — and aiming up-and-right means
+      // dragging DOWN, straight into the weapon bar, so it was a common gesture rather than
+      // a corner case.
+      if (wasPressed) event?.stopPropagation?.();
       pressed = false;
       redraw();
       // Fire on release over the button, so a mis-press can be slid off and cancelled.
@@ -397,8 +407,9 @@ export function makeIconButton(
   container.on(
     'pointerup',
     (_p: Phaser.Input.Pointer, _x: number, _y: number, event: Phaser.Types.Input.EventData) => {
-      event?.stopPropagation?.();
       const wasPressed = pressed;
+      // Only swallow the release this button claimed — see `makeButton` for why.
+      if (wasPressed) event?.stopPropagation?.();
       pressed = false;
       redraw();
       if (enabled && wasPressed) onClick();

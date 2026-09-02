@@ -543,7 +543,12 @@ export class ArenaScene extends Phaser.Scene {
     });
 
     this.input.on('pointerdown', (p: Phaser.Input.Pointer) => {
-      if (this.overlay || this.overHud(p)) return;
+      if (this.overlay || this.overHud(p)) {
+        // Belt and braces. A press on the HUD can only happen with no button held, so any
+        // drag still marked active here was stranded by a release the HUD swallowed.
+        this.drag = null;
+        return;
+      }
       const at = this.worldPoint(p);
       this.pointerWorld = at;
 

@@ -9,8 +9,10 @@
  * one landing nearest an enemy. That is a preview of the Stage 4 AI's coarse grid, and it
  * is what makes this a real match rather than a scripted demo.
  *
- * Playwright is not a repo dependency — it uses an already-installed Edge/Chrome channel.
- * Run with:  npm i -D playwright --no-save  &&  node tools/verify-release.mjs
+ * Playwright is a devDependency and this runs in CI, because it is the only thing in the
+ * project that exercises INPUT — hit areas, drag release, the turn rules as the player
+ * actually drives them. `npm test` never renders anything, so those defects are invisible
+ * to it. It prefers an installed Edge/Chrome channel and falls back to bundled Chromium.
  */
 import { chromium } from 'playwright';
 import path from 'node:path';
@@ -147,38 +149,114 @@ if (before.units !== 4) throw new Error(`expected 4 units, got ${before.units}`)
  * 278..374, and so on — all displaced by -56px. Clicking the visual centre of any button
  * armed its right-hand neighbour.
  *
- * So: click the exact centre of each weapon button and require that THAT weapon arms. This
- * cannot pass on a displaced hit area.
+ * THE CENTRE ALONE IS NOT ENOUGH, and the first version of this check made exactly that
+ * mistake. `makeButton` uses the same padded dimensions for `setSize` and for the hit
+ * rectangle, so under the reverted centred convention the hit region is
+ * `[cx - (w+2p), cx]` — and `Phaser.Geom.Rectangle.Contains` is INCLUSIVE on all four
+ * edges, so the button's exact centre lands on the right edge and still counts as a hit.
+ * Verified numerically against the shipped geometry (90x58, pad 8): the centred rect
+ * contains the centre at offset 0.00 and only misses at +0.01. Whether the check caught a
+ * 56px displacement came down to how the synthetic pointer rounded a fraction of a device
+ * pixel — the same "green assertion that cannot fail" this project keeps producing.
+ *
+ * So each button is clicked at its centre AND a quarter of its hit width either side, and
+ * all three must arm the same weapon. Under the centred convention the right-hand sample
+ * is a clear ~26px outside the button, so the check fails by a real distance.
  */
-const buttonCentres = await page.evaluate(() => {
+const buttonGeometry = await page.evaluate(() => {
   const arena = window.__game.scene.getScene('arena');
   const out = [];
   for (const [id, btn] of arena.weaponButtons.entries()) {
-    out.push({ id, x: btn.container.x, y: btn.container.y });
+    out.push({
+      id,
+      x: btn.container.x,
+      y: btn.container.y,
+      // The padded hit width. A quarter of it is comfortably inside this button's own
+      // half-width and comfortably short of the next button's, for any sane bar spacing.
+      offset: Math.round(btn.container.width / 4),
+    });
   }
   return out;
 });
 
 const clickAccuracy = [];
-for (const b of buttonCentres) {
-  await clickView(b.x, b.y);
-  await page.waitForTimeout(160);
-  const armed = await page.evaluate(() => {
-    const a = window.__game.scene.getScene('arena');
-    return { weapon: a.weapon, armed: a.armed };
-  });
-  clickAccuracy.push({ ...b, got: armed.weapon, ok: armed.armed && armed.weapon === b.id });
+for (const b of buttonGeometry) {
+  const samples = [];
+  for (const [label, dx] of [
+    ['centre', 0],
+    ['right', b.offset],
+    ['left', -b.offset],
+  ]) {
+    await clickView(b.x + dx, b.y);
+    await page.waitForTimeout(140);
+    const armed = await page.evaluate(() => {
+      const a = window.__game.scene.getScene('arena');
+      return { weapon: a.weapon, armed: a.armed };
+    });
+    samples.push({ label, dx, got: armed.weapon, ok: armed.armed && armed.weapon === b.id });
+  }
+  clickAccuracy.push({ ...b, samples, ok: samples.every((s) => s.ok) });
 }
 const buttonsHitWhatTheyShow = clickAccuracy.every((c) => c.ok);
 for (const c of clickAccuracy) {
+  const detail = c.samples.map((s) => `${s.label}${s.ok ? '' : `->${s.got}`}`).join(' ');
   console.log(
-    `  button ${c.id.padEnd(11)} at x=${String(c.x).padStart(3)} -> armed ${c.got}` +
-      (c.ok ? '' : `   MISMATCH`)
+    `  button ${c.id.padEnd(11)} at x=${String(c.x).padStart(3)} +-${c.offset}  ${detail}` +
+      (c.ok ? '' : '   MISMATCH')
   );
 }
 // Leave the bar in a clean state for the rest of the run.
 await page.keyboard.press('Escape');
 await page.waitForTimeout(200);
+
+// --- does a drag released over the HUD still reach the scene? ---------------------
+/**
+ * REGRESSION — a slingshot drag released over a HUD button was swallowed.
+ *
+ * Both button kinds called `event.stopPropagation()` unconditionally in `pointerup`.
+ * Phaser re-runs the hit test for the UP event, so a pointer merely *released over* a
+ * button — one that never received the press — still got `GAMEOBJECT_POINTER_UP`, and
+ * cancelling there stopped `processUpEvents` before it emitted the scene-level
+ * `POINTER_UP`. That is the only place `ArenaScene` clears `this.drag`, so the aim line
+ * stayed live and the camera stayed at aim zoom with no mouse button held, until the next
+ * play-field press or Escape.
+ *
+ * It is a common gesture, not a corner case: aiming up-and-right means dragging DOWN,
+ * straight into the 118px weapon bar.
+ */
+const dragOverHud = await (async () => {
+  const u = await page.evaluate(() => {
+    const a = window.__game.scene.getScene('arena');
+    const v = a.cameras.main.worldView;
+    const unit = a.sim.activeUnit;
+    return {
+      x: ((unit.body.position.x - v.x) / v.width) * a.scale.width,
+      y: ((unit.body.position.y - v.y) / v.height) * a.scale.height,
+    };
+  });
+  const from = await toPage(u.x, u.y);
+  const over = await toPage(buttonGeometry[1].x, buttonGeometry[1].y);
+  await page.mouse.move(from.x, from.y);
+  await page.mouse.down();
+  await page.mouse.move(over.x, over.y, { steps: 20 });
+  await page.waitForTimeout(220);
+  await page.mouse.up();
+  await page.waitForTimeout(700);
+  return page.evaluate(() => {
+    const a = window.__game.scene.getScene('arena');
+    return { stranded: Boolean(a.drag && a.drag.active) };
+  });
+})();
+const releaseOverHudReachesScene = dragOverHud.stranded === false;
+console.log(`  drag released over a HUD button leaves it stranded: ${dragOverHud.stranded}`);
+await page.waitForTimeout(2600);
+
+// That probe was a real drag, so it spent this turn's move. Reset to a clean turn 1 so
+// everything below measures what it thinks it is measuring.
+await page.evaluate(() => window.__game.scene.getScene('arena').scene.restart());
+await page.waitForTimeout(2600);
+const baseline = await readState();
+console.log('  reset after the HUD-release probe:', JSON.stringify(baseline));
 
 // --- a real slingshot drag, with a real mouse ------------------------------------
 const unitScreen = await page.evaluate(() => {
@@ -207,7 +285,7 @@ await page.waitForTimeout(2600);
 
 const afterDrag = await readState();
 console.log('  after a real drag+release:', JSON.stringify(afterDrag));
-const movedByMouse = afterDrag.turnNumber === before.turnNumber && !afterDrag.canMove;
+const movedByMouse = afterDrag.turnNumber === baseline.turnNumber && !afterDrag.canMove;
 
 // The no-move-after-firing rule, driven through the real API.
 const ruleHeld = await page.evaluate(async () => {
@@ -526,6 +604,7 @@ const checks = {
   'instructions reachable': onInstructions,
   'play starts the arena': inArena,
   'buttons hit what they show': buttonsHitWhatTheyShow,
+  'a drag released over the HUD reaches the scene': releaseOverHudReachesScene,
   'a real mouse drag moved the pirate': movedByMouse,
   'no move after firing': ruleHeld === false,
   'every weapon fired': missing.length === 0,
@@ -542,7 +621,11 @@ for (const [label, ok] of Object.entries(checks)) {
 if (missing.length) console.log(`        (never fired: ${missing.join(', ')})`);
 if (!buttonsHitWhatTheyShow) {
   for (const c of clickAccuracy.filter((x) => !x.ok)) {
-    console.log(`        (clicking ${c.id} at x=${c.x} armed ${c.got} instead)`);
+    for (const s of c.samples.filter((x) => !x.ok)) {
+      console.log(
+        `        (clicking ${c.id} at x=${c.x + s.dx} [${s.label}] armed ${s.got} instead)`
+      );
+    }
   }
 }
 

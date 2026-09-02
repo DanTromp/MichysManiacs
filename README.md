@@ -125,9 +125,14 @@ so the whole game logic runs headlessly under vitest.
 | `npm run build:release` | build and validate `release/PirateGame.html` |
 | `npm run verify:release` | open the built file from `file://` in a real browser and play a whole match |
 
-`verify:release` needs Playwright, which is deliberately not a dependency:
+`verify:release` is the only thing in the project that exercises **input** — hit areas,
+drag release, the turn rules as the player actually drives them. `npm test` runs the
+simulation headlessly and never renders anything, so it cannot see those defects: both of
+the input bugs found in the interface pass were invisible to all 191 tests. It therefore
+runs in CI on every push, not just wherever someone happens to have a browser. Playwright
+is a devDependency for that reason; `npm ci` is enough to run it locally:
 
 ```
-npm i -D playwright --no-save
+npx playwright install chromium   # once
 npm run verify:release
 ```
