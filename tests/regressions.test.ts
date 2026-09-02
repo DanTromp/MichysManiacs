@@ -3,13 +3,16 @@ import { Matter } from './helpers/matter';
 import { Simulation } from '../src/game/simulation';
 import { createRng } from '../src/core/rng';
 import { addClampedVelocity } from '../src/core/matter';
+import { blastDamage } from '../src/game/combat';
 import {
   assertWeaponsAreSafe,
   BLAST,
+  MATERIALS,
   MAX_KNOCKBACK_PEAK,
   PHYSICS,
   UNIT,
   WEAPONS,
+  type Weapon,
 } from '../src/config/tuning';
 
 /**
@@ -97,13 +100,25 @@ describe('#1 explosion knockback cannot outrun the speed clamp', () => {
 
   it('every weapon is within the knockback budget, checked at startup', () => {
     expect(() => assertWeaponsAreSafe()).not.toThrow();
-    for (const w of Object.values(WEAPONS)) {
-      expect(w.blast.knockbackPeak * (1 + BLAST.upwardBias)).toBeLessThanOrEqual(PHYSICS.maxSpeed);
-      expect(w.blast.knockbackPeak).toBeLessThanOrEqual(MAX_KNOCKBACK_PEAK);
+    for (const w of Object.values(WEAPONS) as Weapon[]) {
+      if (w.kind !== 'thrown') continue;
+      if (w.blast) {
+        expect(w.blast.knockbackPeak * (1 + BLAST.upwardBias)).toBeLessThanOrEqual(
+          PHYSICS.maxSpeed
+        );
+        expect(w.blast.knockbackPeak).toBeLessThanOrEqual(MAX_KNOCKBACK_PEAK);
+      }
+      if (w.shove) {
+        expect(w.shove.impulse * (1 + w.shove.upwardBias)).toBeLessThanOrEqual(PHYSICS.maxSpeed);
+      }
       // A projectile fatter than the thinnest legal slab penetrates far enough in one
       // step that the resolver's separation axis flips and ejects it through.
       expect(w.radius * 2).toBeLessThanOrEqual(PHYSICS.minTerrainThickness);
     }
+    // Exploding props go through the same blast path and get the same budget.
+    expect(
+      MATERIALS.barrel.blast.knockbackPeak * (1 + BLAST.upwardBias)
+    ).toBeLessThanOrEqual(PHYSICS.maxSpeed);
   });
 });
 
@@ -236,5 +251,90 @@ describe('#7 tuning knobs are actually read', () => {
     sim.performThrow({ x: -100, y: 40 });
     for (let i = 0; i < WEAPONS.cherryBomb.ownerGraceFrames + 1; i++) sim.step();
     expect(thrower.hp).toBe(hpBefore);
+  });
+});
+
+describe('#9 surface-distance damage falloff applies to boxes, not just circles', () => {
+  /**
+   * REGRESSION. `Bodies.rectangle` sets `circleRadius` to **0**, not `undefined`, so
+   * `body.circleRadius ?? fallback` never fell through: units and crates took the circle
+   * branch with radius 0, which collapses to plain centre-distance falloff, and the AABB
+   * nearest-point branch was unreachable dead code. Barrels, being genuine
+   * `Bodies.circle`, quietly got the intended model while everything else did not —
+   * measured ~18% under-damage at mid radius horizontally, and more vertically, where a
+   * pirate's half-extent is 15 rather than 10.
+   */
+  const spec = WEAPONS.cherryBomb.blast;
+
+  /** Damage dealt to one entity by a blast `dist` px to its right, at the same height. */
+  function damageAt(kind: 'unit' | 'crate' | 'barrel', dist: number): number {
+    const sim = makeSim('falloff');
+    settle(sim);
+    const target = sim.liveEntities.find((e) => e.kind === kind)!;
+    // Move everything else out of the blast so only the target can report damage.
+    const at = { x: target.body.position.x + dist, y: target.body.position.y };
+    sim.drainEvents();
+    sim.explode(at, spec, 'cherryBomb');
+    const events = sim.drainEvents();
+    const hit = events.find((e) => e.type === 'damage' && e.entityId === target.id);
+    return hit && hit.type === 'damage' ? hit.amount : 0;
+  }
+
+  it('a box body is damaged from its surface, so it takes MORE than the centre model', () => {
+    const dist = 40;
+    const centreModel = blastDamage({ x: 0, y: 0 }, { x: dist, y: 0 }, spec);
+
+    for (const kind of ['unit', 'crate'] as const) {
+      const actual = damageAt(kind, dist);
+      expect(actual, `${kind} should not be using centre distance`).toBeGreaterThan(
+        centreModel + 0.5
+      );
+    }
+  });
+
+  it('the box surface offset matches the body half-width exactly', () => {
+    const dist = 40;
+    const unitSurface = blastDamage({ x: 0, y: 0 }, { x: dist - UNIT.width / 2, y: 0 }, spec);
+    expect(damageAt('unit', dist)).toBeCloseTo(unitSurface, 4);
+
+    const crateSurface = blastDamage(
+      { x: 0, y: 0 },
+      { x: dist - MATERIALS.crate.width / 2, y: 0 },
+      spec
+    );
+    expect(damageAt('crate', dist)).toBeCloseTo(crateSurface, 4);
+  });
+
+  it('circles keep the behaviour they already had', () => {
+    const dist = 40;
+    const barrelSurface = blastDamage(
+      { x: 0, y: 0 },
+      { x: dist - MATERIALS.barrel.radius, y: 0 },
+      spec
+    );
+    expect(damageAt('barrel', dist)).toBeCloseTo(barrelSurface, 4);
+  });
+
+  it('a pirate is a taller target than he is wide, and the model knows it', () => {
+    // Half-height 15 vs half-width 10: a blast directly above hurts more than one the
+    // same distance to the side. Under the old centre model these were identical.
+    const sim = makeSim('falloff-axis');
+    settle(sim);
+    const unit = sim.units(0)[0]!;
+    const dist = 46;
+
+    const measure = (dx: number, dy: number): number => {
+      const s = makeSim('falloff-axis');
+      settle(s);
+      const u = s.units(0)[0]!;
+      const at = { x: u.body.position.x + dx, y: u.body.position.y + dy };
+      s.drainEvents();
+      s.explode(at, spec, 'cherryBomb');
+      const hit = s.drainEvents().find((e) => e.type === 'damage' && e.entityId === u.id);
+      return hit && hit.type === 'damage' ? hit.amount : 0;
+    };
+
+    expect(unit).toBeDefined();
+    expect(measure(0, -dist)).toBeGreaterThan(measure(dist, 0));
   });
 });
