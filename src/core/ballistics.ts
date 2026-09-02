@@ -25,15 +25,26 @@ export interface TrajectoryOptions {
   frictionAir: number;
   /** Frames to simulate. */
   frames: number;
-  /** Collider radius; terrain rects are inflated by this so contact matches the solver. */
-  radius?: number;
-  /** Half-extents for rectangular bodies; overrides `radius` when provided. */
-  halfExtents?: Vec2;
+  /**
+   * Half-extents of the collider. Terrain rects are inflated by these so the predicted
+   * contact point matches where the solver will actually stop the body. Padding is
+   * per-axis because our bodies are boxes, not circles: a 20x30 pirate contacts the
+   * ground 15px from his centre but a wall only 10px from it. Circles pass their radius
+   * on both axes.
+   */
+  halfExtents: Vec2;
   terrain: readonly Rect[];
   /** Stop and report when the path crosses this y (the waterline). */
   waterLine?: number;
   maxSpeed?: number;
   gravity?: number;
+  /**
+   * When false, the path keeps being plotted past the first terrain contact (the impact
+   * is still reported). Useful for inspecting the raw ballistic arc while tuning; the
+   * shipping aim line stops, because this predictor does not model bounces and drawing
+   * past a wall would be a lie.
+   */
+  stopAtImpact?: boolean;
 }
 
 export type ImpactKind = 'terrain' | 'water' | 'none';
@@ -60,6 +71,11 @@ function pointInInflatedRect(p: Vec2, r: Rect, pad: Vec2): boolean {
   );
 }
 
+/**
+ * Exact segment-vs-slab intersection (the slab method), rather than sampling the segment
+ * at intervals: it returns the true first contact point, and `t` lets the caller pick the
+ * NEAREST slab when a single frame's motion crosses several.
+ */
 function segmentRectHit(a: Vec2, b: Vec2, r: Rect, pad: Vec2): { point: Vec2; t: number } | null {
   if (pointInInflatedRect(a, r, pad)) return null;
 
@@ -113,9 +129,12 @@ export function predictTrajectory(
   const g = opts.gravity ?? GRAVITY_PER_FRAME;
   const maxSpeed = opts.maxSpeed ?? PHYSICS.maxSpeed;
   const fa = 1 - opts.frictionAir;
-  const pad = opts.halfExtents ?? { x: opts.radius ?? 0, y: opts.radius ?? 0 };
 
   const points: Vec2[] = [{ x: start.x, y: start.y }];
+  const stopAtImpact = opts.stopAtImpact ?? true;
+  let impact: Vec2 | null = null;
+  let impactKind: ImpactKind = 'none';
+  let impactFrame = -1;
   let px = start.x;
   let py = start.y;
   let vx = velocity.x;
@@ -137,20 +156,30 @@ export function predictTrajectory(
     py += vy;
     const now = { x: px, y: py };
 
-    const hit = segmentHitsTerrain(prev, now, opts.terrain, pad);
-    if (hit) {
-      points.push(hit);
-      return { points, impact: hit, impactKind: 'terrain', impactFrame: f };
+    if (impact === null) {
+      const hit = segmentHitsTerrain(prev, now, opts.terrain, opts.halfExtents);
+      if (hit) {
+        impact = hit;
+        impactKind = 'terrain';
+        impactFrame = f;
+        if (stopAtImpact) {
+          points.push(hit);
+          return { points, impact, impactKind, impactFrame };
+        }
+      }
     }
 
     points.push(now);
 
-    if (opts.waterLine !== undefined && py >= opts.waterLine) {
-      return { points, impact: now, impactKind: 'water', impactFrame: f };
+    if (impact === null && opts.waterLine !== undefined && py >= opts.waterLine) {
+      impact = now;
+      impactKind = 'water';
+      impactFrame = f;
+      if (stopAtImpact) return { points, impact, impactKind, impactFrame };
     }
   }
 
-  return { points, impact: null, impactKind: 'none', impactFrame: -1 };
+  return { points, impact, impactKind, impactFrame };
 }
 
 /**

@@ -7,6 +7,7 @@
  */
 
 import {
+  assertWeaponsAreSafe,
   AIM,
   BLAST,
   FIXED_DT_MS,
@@ -19,7 +20,14 @@ import {
   WORLD,
   type WeaponId,
 } from '../config/tuning';
-import { CATEGORY, clampVec, type MatterBody, type MatterEngineLike, type MatterNamespace, type Vec2 } from '../core/matter';
+import {
+  addClampedVelocity,
+  CATEGORY,
+  type MatterBody,
+  type MatterEngineLike,
+  type MatterNamespace,
+  type Vec2,
+} from '../core/matter';
 import type { Rng } from '../core/rng';
 import { predictTrajectory, solveSling, type Rect, type Trajectory } from '../core/ballistics';
 import { applyDamage, blastDamage, blastKnockback, type BlastSpec } from './combat';
@@ -57,7 +65,7 @@ export interface SimOptions {
   startingTeam?: number;
 }
 
-let nextEntityId = 1;
+/** A queued detonation, plus whichever body the projectile struck directly (if any). */
 interface PendingDetonation {
   projectile: Entity;
   directHitEntityId?: number;
@@ -73,19 +81,28 @@ export class Simulation {
   /** Static terrain as plain rects, for the ballistic predictor. */
   readonly terrainRects: Rect[];
 
+  /**
+   * Every entity ever created, including dead ones. Dead entities keep their record (with
+   * `dead = true` and their body removed from the world) so the full roster stays
+   * knowable — `teamHp` needs the original denominator, and the Stage 4 AI needs a kill to
+   * register as progress rather than as a shrinking maximum. Every iteration site filters
+   * on `!e.dead`.
+   */
   private entities = new Map<number, Entity>();
   private bodyToEntity = new Map<number, Entity>();
   private events: SimEvent[] = [];
   private quietFrames = new Map<number, number>();
   private pendingDetonations: PendingDetonation[] = [];
-  private teamMaxHp = new Map<number, number>();
   private frame = 0;
+  /** Per-instance, so entity ids are reproducible from a seed. */
+  private nextEntityId = 1;
 
   constructor(opts: SimOptions) {
     this.M = opts.matter;
     this.rng = opts.rng;
     this.arena = opts.arena ?? createArena();
     validateArena(this.arena);
+    assertWeaponsAreSafe();
 
     this.engine = this.M.Engine.create({
       enableSleeping: PHYSICS.enableSleeping,
@@ -113,6 +130,7 @@ export class Simulation {
           .filter((e) => e.kind === 'unit' && e.team === team && !e.dead)
           .map((e) => e.id),
       isWorldSettled: () => this.isWorldSettled(),
+      forceSettle: () => this.forceSettle(),
       teamsAlive: () => {
         const alive = new Set<number>();
         for (const e of this.entities.values()) {
@@ -182,7 +200,7 @@ export class Simulation {
         collisionFilter: { category: CATEGORY.unit, mask: 0xffff, group: 0 },
       });
       this.addEntity({
-        id: nextEntityId++,
+        id: this.nextEntityId++,
         kind: 'unit',
         body,
         hp: UNIT.maxHp,
@@ -190,7 +208,6 @@ export class Simulation {
         team: spawn.team,
         dead: false,
       });
-      this.teamMaxHp.set(spawn.team, (this.teamMaxHp.get(spawn.team) ?? 0) + UNIT.maxHp);
     }
   }
 
@@ -210,7 +227,7 @@ export class Simulation {
           collisionFilter: { category: CATEGORY.prop, mask: 0xffff, group: 0 },
         });
         this.addEntity({
-          id: nextEntityId++,
+          id: this.nextEntityId++,
           kind: 'crate',
           body,
           hp: m.hp,
@@ -231,7 +248,7 @@ export class Simulation {
           collisionFilter: { category: CATEGORY.prop, mask: 0xffff, group: 0 },
         });
         this.addEntity({
-          id: nextEntityId++,
+          id: this.nextEntityId++,
           kind: 'barrel',
           body,
           hp: m.hp,
@@ -245,8 +262,14 @@ export class Simulation {
 
   // ---------------------------------------------------------------- queries
 
+  /** Everything ever created, dead included. Most callers want `liveEntities`. */
   get allEntities(): Entity[] {
     return [...this.entities.values()];
+  }
+
+  /** Everything currently in the world. */
+  get liveEntities(): Entity[] {
+    return this.allEntities.filter((e) => !e.dead);
   }
 
   entity(id: number): Entity | undefined {
@@ -255,7 +278,9 @@ export class Simulation {
 
   get activeUnit(): Entity | undefined {
     const id = this.turn.activeUnitId;
-    return id === null ? undefined : this.entities.get(id);
+    if (id === null) return undefined;
+    const unit = this.entities.get(id);
+    return unit && !unit.dead ? unit : undefined;
   }
 
   units(team?: number): Entity[] {
@@ -264,13 +289,23 @@ export class Simulation {
     );
   }
 
+  /**
+   * Current and maximum HP for a team.
+   *
+   * `max` deliberately counts the *original* roster including the dead, so the HUD bar
+   * actually depletes when a pirate dies. (This is also the natural evaluation signal for
+   * the Stage 4 AI: if the denominator shrank with each death, a kill would score as zero
+   * improvement and the AI would prefer chip damage over kills.)
+   */
   teamHp(team: number): { current: number; max: number } {
     let current = 0;
-    for (const e of this.allEntities) {
+    let max = 0;
+    for (const e of this.entities.values()) {
       if (e.kind !== 'unit' || e.team !== team) continue;
       current += e.dead ? 0 : e.hp;
+      max += e.maxHp;
     }
-    return { current, max: this.teamMaxHp.get(team) ?? 0 };
+    return { current, max };
   }
 
   drainEvents(): SimEvent[] {
@@ -335,10 +370,16 @@ export class Simulation {
     const trajectory = predictTrajectory(origin, solution.velocity, {
       frictionAir: mode === 'move' ? UNIT.frictionAir : weapon.frictionAir,
       frames: AIM.previewFrames,
-      halfExtents: mode === 'move' ? { x: UNIT.width / 2, y: UNIT.height / 2 } : undefined,
-      radius: mode === 'move' ? undefined : weapon.radius,
+      // Per-axis: the pirate is a 20x30 box, so he meets the ground 15px below his centre
+      // but a wall only 10px to the side. A single radius put the landing marker 5px
+      // inside the terrain, which is the case the player looks at most.
+      halfExtents:
+        mode === 'move'
+          ? { x: UNIT.width / 2, y: UNIT.height / 2 }
+          : { x: weapon.radius, y: weapon.radius },
       terrain: this.terrainRects,
       waterLine: this.arena.waterLine,
+      stopAtImpact: AIM.stopAtImpact,
     });
 
     return { solution, trajectory, origin };
@@ -388,7 +429,7 @@ export class Simulation {
     });
 
     const projectile = this.addEntity({
-      id: nextEntityId++,
+      id: this.nextEntityId++,
       kind: 'projectile',
       body,
       hp: 1,
@@ -486,9 +527,14 @@ export class Simulation {
       const weapon = WEAPONS[entity.weapon ?? 'cherryBomb'];
       if (!weapon.detonateOnImpact) continue;
 
-      // Don't detonate on the thrower on the very first frame out of the muzzle.
+      // Don't detonate on the thrower while the bomb is still clearing his body.
       const otherEntity = this.bodyToEntity.get(other.id);
-      if (otherEntity && otherEntity.id === entity.ownerId && (weapon.fuseFrames - (entity.fuse ?? 0)) < 3) {
+      const framesSinceLaunch = weapon.fuseFrames - (entity.fuse ?? 0);
+      if (
+        otherEntity &&
+        otherEntity.id === entity.ownerId &&
+        framesSinceLaunch < weapon.ownerGraceFrames
+      ) {
         continue;
       }
 
@@ -548,20 +594,21 @@ export class Simulation {
       weapon,
     });
 
-    // Snapshot: applying damage can kill and remove entities mid-loop.
-    for (const e of [...this.entities.values()]) {
-      if (e.dead || e.body.isStatic) continue;
+    // Snapshot: applying damage can kill entities mid-loop.
+    for (const e of this.liveEntities) {
+      if (e.body.isStatic) continue;
       const pos = { x: e.body.position.x, y: e.body.position.y };
       const dist = Math.hypot(pos.x - origin.x, pos.y - origin.y);
       if (dist > blast.radius) continue;
 
       const kb = blastKnockback(origin, pos, blast);
-      const velocity = clampVec(
-        { x: e.body.velocity.x + kb.x, y: e.body.velocity.y + kb.y },
-        PHYSICS.maxSpeed
-      );
-      this.M.Sleeping.set(e.body, false);
-      this.M.Body.setVelocity(e.body, velocity);
+      // Clamp the *result* synchronously rather than applying a force. Matter's
+      // Body.update turns force into velocity and integrates position in the same call,
+      // so a force is invisible to the per-frame clamp that runs before Engine.update and
+      // lands in full — measured at 50.7px displacement for three chained blasts against
+      // an 18px clamp. Forces also accumulate, so a barrel chain would add up without
+      // limit. See docs/decisions/0003-impulse-clamping.md.
+      addClampedVelocity(this.M, e.body, kb, PHYSICS.maxSpeed);
       this.resetQuiet(e.id);
 
       if (e.kind === 'projectile') continue;
@@ -621,12 +668,34 @@ export class Simulation {
   }
 
   private cullDrowned(): void {
-    for (const e of [...this.entities.values()]) {
-      if (e.dead || e.body.isStatic) continue;
+    for (const e of this.liveEntities) {
+      if (e.body.isStatic) continue;
       if (e.body.position.y < this.arena.waterLine) continue;
       // Water is instant death, and bottomless. Culling also guards the original game's
       // "anchor falls forever so the turn never ends" bug.
       this.kill(e, 'water');
+    }
+  }
+
+  /**
+   * Last-resort settlement, used only when a resolve phase hits its timeout.
+   *
+   * Anything past the cull line is unrecoverable and is drowned; anything else still
+   * moving is stopped. This exists so the game-over check never runs against a world with
+   * bodies still in flight — otherwise a team could be declared the winner while its last
+   * pirate is still falling towards the water.
+   */
+  forceSettle(): void {
+    for (const e of this.liveEntities) {
+      if (e.body.isStatic) continue;
+      if (e.body.position.y >= WORLD.cullLine) {
+        this.kill(e, 'water');
+        continue;
+      }
+      this.M.Body.setVelocity(e.body, { x: 0, y: 0 });
+      this.M.Body.setAngularVelocity(e.body, 0);
+      this.M.Sleeping.set(e.body, true);
+      this.quietFrames.set(e.id, TURN.settleFrames);
     }
   }
 
@@ -639,11 +708,14 @@ export class Simulation {
     this.removeEntity(e);
   }
 
+  /**
+   * Takes the body out of the world but KEEPS the entity record, marked dead, so the
+   * original roster stays knowable (see `teamHp`). All iteration sites filter on `!dead`.
+   */
   private removeEntity(e: Entity): void {
     e.dead = true;
     this.M.Composite.remove(this.engine.world, e.body);
     this.bodyToEntity.delete(e.body.id);
-    this.entities.delete(e.id);
     this.quietFrames.delete(e.id);
   }
 

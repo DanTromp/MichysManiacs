@@ -72,7 +72,7 @@ describe('trajectory prediction', () => {
     const t = predictTrajectory({ x: 100, y: 200 }, { x: 8, y: -8 }, {
       frictionAir: 0.01,
       frames: 200,
-      radius: 9,
+      halfExtents: { x: 9, y: 9 },
       terrain: flatGround,
     });
     const ys = t.points.map((p) => p.y);
@@ -85,7 +85,7 @@ describe('trajectory prediction', () => {
     const t = predictTrajectory({ x: 100, y: 200 }, { x: 6, y: 0 }, {
       frictionAir: 0.01,
       frames: 400,
-      radius: 9,
+      halfExtents: { x: 9, y: 9 },
       terrain: [],
       waterLine: 600,
     });
@@ -96,7 +96,7 @@ describe('trajectory prediction', () => {
     const t = predictTrajectory({ x: 100, y: 200 }, { x: 4, y: -10 }, {
       frictionAir: 0.01,
       frames: 20,
-      radius: 9,
+      halfExtents: { x: 9, y: 9 },
       terrain: [],
     });
     expect(t.impactKind).toBe('none');
@@ -107,7 +107,7 @@ describe('trajectory prediction', () => {
     const t = predictTrajectory({ x: 0, y: 0 }, { x: 500, y: 0 }, {
       frictionAir: 0,
       frames: 2,
-      radius: 1,
+      halfExtents: { x: 1, y: 1 },
       terrain: [],
     });
     // First step must move at most maxSpeed, not 500.
@@ -119,7 +119,7 @@ describe('trajectory prediction', () => {
     const t = predictTrajectory({ x: 100, y: 100 }, { x: 0, y: PHYSICS.maxSpeed }, {
       frictionAir: 0,
       frames: 300,
-      radius: 9,
+      halfExtents: { x: 9, y: 9 },
       terrain: thin,
     });
     expect(t.impactKind).toBe('terrain');
@@ -127,7 +127,7 @@ describe('trajectory prediction', () => {
   });
 
   it('is deterministic', () => {
-    const opts = { frictionAir: 0.008, frames: 120, radius: 9, terrain: flatGround };
+    const opts = { frictionAir: 0.008, frames: 120, halfExtents: { x: 9, y: 9 }, terrain: flatGround };
     const a = predictTrajectory({ x: 10, y: 10 }, { x: 7, y: -6 }, opts);
     const b = predictTrajectory({ x: 10, y: 10 }, { x: 7, y: -6 }, opts);
     expect(a.points).toEqual(b.points);

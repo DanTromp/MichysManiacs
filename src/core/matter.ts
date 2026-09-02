@@ -106,10 +106,14 @@ export function clampVec(v: Vec2, max: number): Vec2 {
 }
 
 /**
- * Matter's `applyForce` produces `accel = F/m * dt^2`, which is impossible to author by
- * hand. Every impulse in this game is expressed as a desired velocity delta in px/frame
- * and converted here. (The Stage 0 spike's first draft skipped this and launched a crate
- * stack 21,000 px.)
+ * Matter forces are awkward to reason about (accel = F/m * dt^2). Every impulse in this
+ * game is expressed as a desired velocity delta in px/frame and converted here.
+ *
+ * NOTE: prefer `addClampedVelocity` for anything that could stack in a single frame.
+ * `applyForce` *accumulates*, and Matter's `Body.update` converts force to velocity and
+ * integrates position in the same call — so a force applied this frame is invisible to a
+ * velocity clamp that ran before `Engine.update`, and lands in full. See
+ * docs/decisions/0003-impulse-clamping.md.
  */
 export function applyVelocityImpulse(
   M: MatterNamespace,
@@ -121,4 +125,23 @@ export function applyVelocityImpulse(
   M.Sleeping.set(body, false);
   const k = body.mass / (dtMs * dtMs);
   M.Body.applyForce(body, body.position, { x: dv.x * k, y: dv.y * k });
+}
+
+/**
+ * Adds a velocity delta and clamps the *result*, immediately and synchronously.
+ *
+ * This is the safe way to apply knockback. Unlike `applyForce` it cannot be bypassed by
+ * the per-frame speed clamp, and repeated calls in one frame (a barrel chain reaction)
+ * saturate at `maxSpeed` instead of adding up without limit.
+ */
+export function addClampedVelocity(
+  M: MatterNamespace,
+  body: MatterBody,
+  dv: Vec2,
+  maxSpeed: number
+): void {
+  if (body.isStatic) return;
+  M.Sleeping.set(body, false);
+  const next = clampVec({ x: body.velocity.x + dv.x, y: body.velocity.y + dv.y }, maxSpeed);
+  M.Body.setVelocity(body, next);
 }

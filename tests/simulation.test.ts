@@ -3,6 +3,7 @@ import { Matter } from './helpers/matter';
 import { Simulation } from '../src/game/simulation';
 import { createRng } from '../src/core/rng';
 import { createArena, validateArena, type Arena } from '../src/game/arena';
+import { predictTrajectory } from '../src/core/ballistics';
 import { UNIT, WEAPONS, PHYSICS, TURN } from '../src/config/tuning';
 
 function makeSim(seed = 'test') {
@@ -143,6 +144,72 @@ describe('slingshot movement', () => {
     expect(preview.trajectory.impactKind).toBe('terrain');
     expect(preview.trajectory.impact).not.toBeNull();
     expect(preview.trajectory.impact!.y).toBeCloseTo(terrainTop - UNIT.height / 2, 1);
+  });
+
+  it('lands close to where the aim line predicted', () => {
+    const sim = makeSim();
+    for (let i = 0; i < 180; i++) sim.step();
+    // An unobstructed arc onto open ground. (Shots that clip a platform on the way are a
+    // different case: the marker is then correct about *first contact*, which is not where
+    // the body comes to rest.)
+    const drag = { x: -110, y: 44 };
+    const preview = sim.previewSling('move', drag)!;
+    expect(preview.trajectory.impactKind).toBe('terrain');
+
+    const unit = sim.activeUnit!;
+    sim.performMove(drag);
+    runUntil(sim, ['awaitAction', 'handover', 'gameOver']);
+
+    const dx = Math.abs(unit.body.position.x - preview.trajectory.impact!.x);
+    const dy = Math.abs(unit.body.position.y - preview.trajectory.impact!.y);
+    expect(dx).toBeLessThan(20);
+    expect(dy).toBeLessThan(20);
+  });
+
+  it('the impact marker sits ON the surface, not buried inside it', () => {
+    // Regression for the aim line using min(width,height)/2 = 10 as a uniform radius when
+    // the body is 20x30: the landing marker — the thing the player actually looks at —
+    // was drawn 5px inside the ground.
+    const slab = { x: 0, y: 400, width: 1400, height: 60 };
+    const t = predictTrajectory({ x: 200, y: 100 }, { x: 0, y: 6 }, {
+      frictionAir: UNIT.frictionAir,
+      frames: 600,
+      halfExtents: { x: UNIT.width / 2, y: UNIT.height / 2 },
+      terrain: [slab],
+    });
+    expect(t.impactKind).toBe('terrain');
+    // The unit's centre comes to rest exactly half its height above the surface.
+    expect(t.impact!.y).toBeCloseTo(slab.y - UNIT.height / 2, 6);
+  });
+
+  it('pads terrain per axis, so a wall is met at half-width not half-height', () => {
+    const wall = { x: 400, y: 0, width: 60, height: 600 };
+    const t = predictTrajectory({ x: 200, y: 300 }, { x: 6, y: 0 }, {
+      frictionAir: 0,
+      frames: 300,
+      halfExtents: { x: UNIT.width / 2, y: UNIT.height / 2 },
+      terrain: [wall],
+      gravity: 0,
+    });
+    expect(t.impactKind).toBe('terrain');
+    // Horizontal contact uses half-WIDTH (10), not half-height (15). The slab-method
+    // intersection is exact, so this is not an approximation.
+    expect(t.impact!.x).toBeCloseTo(wall.x - UNIT.width / 2, 6);
+  });
+
+  it('reports the NEAREST slab when one frame of motion crosses several', () => {
+    const near = { x: 300, y: 0, width: 40, height: 600 };
+    const far = { x: 600, y: 0, width: 40, height: 600 };
+    const t = predictTrajectory({ x: 100, y: 300 }, { x: 17, y: 0 }, {
+      frictionAir: 0,
+      frames: 300,
+      halfExtents: { x: 5, y: 5 },
+      // Deliberately listed far-first, so array order cannot be what makes this pass.
+      terrain: [far, near],
+      gravity: 0,
+    });
+    expect(t.impactKind).toBe('terrain');
+    expect(t.impact!.x).toBeCloseTo(near.x - 5, 6);
   });
 
   it('ignores a drag inside the dead zone without consuming the move', () => {

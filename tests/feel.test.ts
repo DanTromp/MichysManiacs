@@ -29,7 +29,7 @@ function rangeFor(dragLen: number): { range: number; hangFrames: number } {
   const t = predictTrajectory({ x: 100, y: groundTop - UNIT.height / 2 }, s.velocity, {
     frictionAir: UNIT.frictionAir,
     frames: 60 * 12,
-    radius: UNIT.height / 2,
+    halfExtents: { x: UNIT.width / 2, y: UNIT.height / 2 },
     terrain: [{ x: 0, y: groundTop, width: 6000, height: 80 }],
   });
   return { range: (t.impact?.x ?? 100) - 100, hangFrames: t.impactFrame };

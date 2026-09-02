@@ -192,6 +192,15 @@ export const BLAST = {
   screenShake: { duration: 260, intensity: 0.008 },
 } as const;
 
+/**
+ * Peak knockback a single weapon may impart, as a velocity delta in px/frame.
+ *
+ * Knockback is applied through `addClampedVelocity`, so exceeding this cannot tunnel —
+ * it just saturates. But a weapon whose peak exceeds the clamp would be silently capped
+ * and would not behave as authored, so `assertWeaponsAreSafe()` rejects it at startup.
+ */
+export const MAX_KNOCKBACK_PEAK = PHYSICS.maxSpeed / (1 + BLAST.upwardBias);
+
 export type WeaponId = 'cherryBomb';
 
 export const WEAPONS = {
@@ -208,6 +217,12 @@ export const WEAPONS = {
     frictionAir: 0.008,
     /** Detonates on first contact with anything solid. */
     detonateOnImpact: true,
+    /**
+     * Frames after launch during which a contact with the *thrower* is ignored, so a bomb
+     * does not detonate in your own hands as it leaves the muzzle. Per-weapon because
+     * heavier, slower Stage 2 ordnance clears the body later.
+     */
+    ownerGraceFrames: 3,
     /** Safety net if it somehow never touches anything (e.g. skims out over water). */
     fuseFrames: 60 * 6,
     blast: {
@@ -254,6 +269,39 @@ export const TEAMS = [
 
 /** Default seed. Overridable via `?seed=` so a specific match can be replayed. */
 export const DEFAULT_SEED = 0xc0ffee;
+
+/**
+ * Startup guard for the weapon table. Called from the Simulation constructor alongside
+ * `validateArena`, so a Stage 2 weapon cannot silently reintroduce the knockback problem
+ * that review finding #1 uncovered.
+ */
+export function assertWeaponsAreSafe(): void {
+  const problems: string[] = [];
+
+  for (const weapon of Object.values(WEAPONS)) {
+    const peak = weapon.blast.knockbackPeak * (1 + BLAST.upwardBias);
+    if (peak > PHYSICS.maxSpeed) {
+      problems.push(
+        `${weapon.name}: peak knockback ${peak.toFixed(2)} px/frame exceeds the ` +
+          `${PHYSICS.maxSpeed} px/frame speed clamp, so it would be silently capped ` +
+          `(max knockbackPeak is ${MAX_KNOCKBACK_PEAK.toFixed(2)})`
+      );
+    }
+    if (weapon.blast.radius <= 0) problems.push(`${weapon.name}: blast radius must be positive`);
+    if (weapon.radius * 2 > PHYSICS.minTerrainThickness) {
+      // Larger bodies penetrate deeper before the resolver reacts; past the slab
+      // half-thickness the separation axis flips and ejects them through it.
+      problems.push(
+        `${weapon.name}: projectile diameter ${weapon.radius * 2}px exceeds the minimum ` +
+          `terrain thickness ${PHYSICS.minTerrainThickness}px`
+      );
+    }
+  }
+
+  if (problems.length > 0) {
+    throw new Error(`Unsafe weapon tuning:\n  - ${problems.join('\n  - ')}`);
+  }
+}
 
 export const TUNING = {
   FIXED_DT_MS,

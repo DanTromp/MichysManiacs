@@ -53,6 +53,9 @@ Stages 0 and 1 of the [plan](docs/DESIGN.md) are done.
   predictive aim line, cherry bombs with blast falloff and knockback, 28 HP, water is
   instant death, hot-seat two-player, last crew standing wins.
 
+Knockback is clamped rather than applied as a force, so blasts cannot stack past the speed
+ceiling: [docs/decisions/0003-impulse-clamping.md](docs/decisions/0003-impulse-clamping.md).
+
 Not built yet: the other four weapons, the AI, sound, menus. See `docs/DESIGN.md` for
 stages 2–5.
 
@@ -66,7 +69,7 @@ src/scenes/              Phaser rendering, input, camera, HUD
 src/render/              art pipeline (procedural placeholders for now)
 tools/stage0/            the physics gate harness
 tools/                   feel profiler, release build + browser smoke test
-tests/                   91 tests, all headless
+tests/                   113 tests, all headless
 docs/decisions/          why things are the way they are
 ```
 

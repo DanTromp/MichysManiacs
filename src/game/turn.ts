@@ -44,6 +44,12 @@ export interface TurnHost {
   livingUnits(team: number): number[];
   /** True once every non-static body has come to rest. */
   isWorldSettled(): boolean;
+  /**
+   * Last-resort settlement, invoked only when a resolve phase hits its timeout. Must
+   * leave `isWorldSettled()` true, so the win check never runs while bodies are still in
+   * flight (a pirate falling towards the water is not yet a survivor).
+   */
+  forceSettle(): void;
   /** Called when a team has no living units left. */
   teamsAlive(): number[];
 }
@@ -164,23 +170,28 @@ export class TurnController {
       case 'resolvingMove':
       case 'resolvingAction': {
         this._resolveFrames++;
-        const timedOut = this._resolveFrames >= this.cfg.maxResolveFrames;
-        const settled =
-          this._resolveFrames >= this.cfg.minResolveFrames && this.host.isWorldSettled();
-        if (settled || timedOut) {
+        const ready =
+          this._resolveFrames >= this.cfg.minResolveFrames && this.settleOrTimeOut();
+
+        if (ready) {
           if (this.checkGameOver()) break;
           // After a move the unit may still fire. After firing, the turn is over.
-          this._phase = this._phase === 'resolvingMove' && !this._hasFired ? 'awaitAction' : 'handover';
+          this._phase =
+            this._phase === 'resolvingMove' && !this._hasFired ? 'awaitAction' : 'handover';
           this._handoverMs = 0;
+          this._resolveFrames = 0;
         }
         break;
       }
 
       case 'handover': {
         this._handoverMs += dtMs;
-        if (this._handoverMs >= this.cfg.handoverDelayMs) {
-          if (!this.checkGameOver()) this.advanceTeam();
-        }
+        if (this._handoverMs < this.cfg.handoverDelayMs) break;
+        // Handover can be entered directly from awaitMove when the active unit dies, so
+        // the world is not necessarily at rest here either.
+        this._resolveFrames++;
+        if (!this.settleOrTimeOut()) break;
+        if (!this.checkGameOver()) this.advanceTeam();
         break;
       }
 
@@ -188,10 +199,14 @@ export class TurnController {
       case 'awaitAction': {
         // Units can die between turns — knocked into the water by someone else's shot, or
         // by standing on something that moved — so the win check has to run here too.
-        if (this.checkGameOver()) break;
+        // Only once the world is at rest: a pirate still falling towards the water is not
+        // yet a survivor, and crowning him would resurrect the very bug the draw rule
+        // exists to fix.
+        if (this.host.isWorldSettled() && this.checkGameOver()) break;
         if (this._unitId === null || !this.host.livingUnits(this._team).includes(this._unitId)) {
           this._phase = 'handover';
           this._handoverMs = 0;
+          this._resolveFrames = 0;
         }
         break;
       }
@@ -201,6 +216,21 @@ export class TurnController {
     }
 
     return this._phase !== before;
+  }
+
+  /**
+   * True once the world is at rest. If it has refused to settle for `maxResolveFrames`,
+   * the host is asked to force it — so the caller can always rely on a settled world,
+   * and nothing downstream has to reason about bodies still in flight.
+   *
+   * This is what guards the original game's documented "anchor falls forever, so the turn
+   * never ends" bug without letting the escape hatch decide the match early.
+   */
+  private settleOrTimeOut(): boolean {
+    if (this.host.isWorldSettled()) return true;
+    if (this._resolveFrames < this.cfg.maxResolveFrames) return false;
+    this.host.forceSettle();
+    return true;
   }
 
   private checkGameOver(): boolean {

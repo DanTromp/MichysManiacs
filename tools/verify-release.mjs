@@ -155,6 +155,58 @@ const survived = after.units === 4;
 const ruleHeld = canMoveAfterThrow === false;
 const turnEnded = afterBomb.turnNumber > after.turnNumber;
 
+// --- Regression: armed weapon must not leak across the turn boundary. -------------
+// Arming a bomb and then ending the turn used to leave the NEXT player armed, so their
+// first drag threw a bomb instead of slinging, permanently losing their move.
+const armLeak = await page.evaluate(async () => {
+  const scene = window.__game.scene.getScene('arena');
+  const sim = scene.sim;
+
+  // Arm a bomb for the current player, then forfeit the turn without using it.
+  scene.armed = 'throw';
+  const teamBefore = sim.turn.team;
+  sim.endTurnEarly();
+
+  // Advance through the real render loop (not sim.step directly) so the scene's own
+  // per-frame bookkeeping runs, which is what the player experiences.
+  const deadline = Date.now() + 8000;
+  while (sim.turn.team === teamBefore && Date.now() < deadline) {
+    await new Promise((r) => requestAnimationFrame(r));
+  }
+  await new Promise((r) => setTimeout(r, 250));
+
+  return {
+    teamChanged: sim.turn.team !== teamBefore,
+    armedAfterHandover: scene.armed,
+    modeForNextPlayer: scene.currentMode(),
+    canMove: sim.turn.canMove(),
+  };
+});
+console.log('  arm-leak check:', JSON.stringify(armLeak));
+
+// --- Regression: scene.restart() must fully rebuild the arena. ---------------------
+const restart = await page.evaluate(async () => {
+  const scene = window.__game.scene.getScene('arena');
+  scene.scene.restart();
+  await new Promise((r) => setTimeout(r, 1500));
+  const fresh = window.__game.scene.getScene('arena');
+  return {
+    views: fresh.views.size,
+    units: fresh.sim.units().length,
+    turnNumber: fresh.sim.turn.turnNumber,
+    // Entity ids must restart from 1, not keep climbing across instances.
+    minEntityId: Math.min(...fresh.sim.allEntities.map((e) => e.id)),
+    armed: fresh.armed,
+  };
+});
+await page.waitForTimeout(500);
+await page.screenshot({ path: path.join(repoRoot, 'release', 'verify-restart.png') });
+console.log('  restart check:', JSON.stringify(restart));
+
+const armCleared = armLeak.teamChanged && armLeak.armedAfterHandover === null && armLeak.modeForNextPlayer === 'move';
+const restartClean =
+  restart.views > 0 && restart.units === 4 && restart.turnNumber === 1 && restart.minEntityId === 1;
+
 await browser.close();
 
 console.log('');
@@ -167,6 +219,7 @@ console.log(
   `  progressed: ${progressed}, safe throw survived: ${survived}, ` +
     `no-move-after-firing held: ${ruleHeld}, turn handed over: ${turnEnded}`
 );
+console.log(`  armed state cleared on handover: ${armCleared}, restart rebuilds arena: ${restartClean}`);
 
 const ok =
   protocol === 'file:' &&
@@ -177,6 +230,8 @@ const ok =
   survived &&
   ruleHeld &&
   turnEnded &&
+  armCleared &&
+  restartClean &&
   errors.length === 0;
 console.log(ok ? 'RELEASE SMOKE TEST: PASS' : 'RELEASE SMOKE TEST: FAIL');
 process.exit(ok ? 0 : 1);

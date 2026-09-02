@@ -54,6 +54,8 @@ export class ArenaScene extends Phaser.Scene {
   private waterPhase = 0;
   private cameraTargetX = 0;
   private cameraTargetY = 0;
+  /** Tracks turn changes so per-turn UI state can be cleared exactly once. */
+  private lastTurnNumber = 0;
 
   constructor() {
     super('arena');
@@ -65,6 +67,19 @@ export class ArenaScene extends Phaser.Scene {
 
   create(): void {
     ensurePlaceholderArt(this);
+
+    // Phaser reuses the scene instance across scene.restart(), and field initialisers only
+    // run in the constructor — so every mutable field has to be reset here. Phaser's
+    // DisplayList.shutdown() has already destroyed the old game objects, which would
+    // otherwise leave `views` holding destroyed Images and render an empty arena.
+    this.views.clear();
+    this.hpBars.clear();
+    this.drag = null;
+    this.armed = null;
+    this.accumulator = 0;
+    this.waterPhase = 0;
+    this.lastTurnNumber = 0;
+    this.teamLabels = [];
 
     const seed = new URLSearchParams(location.search).get('seed') ?? 'michy';
     this.rng = createRng(seed);
@@ -321,6 +336,7 @@ export class ArenaScene extends Phaser.Scene {
     }
     if (steps === 6) this.accumulator = 0;
 
+    this.resetPerTurnState();
     this.consumeEvents(this.sim.drainEvents());
     this.syncViews();
     this.drawWater(deltaMs);
@@ -329,13 +345,26 @@ export class ArenaScene extends Phaser.Scene {
     this.updateHud();
   }
 
+  /**
+   * Per-turn UI state must not survive handover. Arming a weapon (`1`) and then ending
+   * the turn used to leave the next player armed, so their first drag threw a bomb
+   * instead of slinging — permanently losing their move, because the no-move-after-firing
+   * rule is correctly irreversible.
+   */
+  private resetPerTurnState(): void {
+    const turnNumber = this.sim.turn.turnNumber;
+    if (turnNumber === this.lastTurnNumber) return;
+    this.lastTurnNumber = turnNumber;
+    this.armed = null;
+    this.drag = null;
+  }
+
   // ------------------------------------------------------------------ views
 
   private syncViews(): void {
     const alive = new Set<number>();
 
-    for (const e of this.sim.allEntities) {
-      if (e.dead) continue;
+    for (const e of this.sim.liveEntities) {
       alive.add(e.id);
       let view = this.views.get(e.id);
       if (!view) {
@@ -481,8 +510,8 @@ export class ArenaScene extends Phaser.Scene {
     g.lineBetween(
       origin.x,
       origin.y,
-      origin.x + Math.cos(solution.angleRad) * 26,
-      origin.y + Math.sin(solution.angleRad) * 26
+      origin.x + Math.cos(solution.angleRad) * SLING.muzzleOffsetPx,
+      origin.y + Math.sin(solution.angleRad) * SLING.muzzleOffsetPx
     );
 
     // Impact marker, plus the blast footprint when throwing.
@@ -517,7 +546,7 @@ export class ArenaScene extends Phaser.Scene {
     let target: Vec2 | null = null;
 
     // Follow whatever is interesting: a live projectile beats a moving unit.
-    const projectile = this.sim.allEntities.find((e) => e.kind === 'projectile' && !e.dead);
+    const projectile = this.sim.liveEntities.find((e) => e.kind === 'projectile');
     const phase = this.sim.turn.phase;
     if (projectile) target = projectile.body.position;
     else if (this.sim.activeUnit) target = this.sim.activeUnit.body.position;
