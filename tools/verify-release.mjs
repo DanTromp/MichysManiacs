@@ -130,7 +130,24 @@ const readState = () =>
 const before = await readState();
 console.log('  state after boot:', JSON.stringify(before));
 if (!before) throw new Error('the scene did not expose its simulation (window.__game missing?)');
-if (before.frame < 60) throw new Error(`the simulation is not stepping (frame=${before.frame})`);
+
+/**
+ * "Is the simulation stepping?" — proved by watching the frame counter ADVANCE, rather
+ * than by asserting a frame count after a fixed wall-clock sleep. The old form assumed the
+ * machine got through 60 frames during the boot delay, which is a statement about the
+ * runner's speed, not about the game: CI reached 41 and failed a build that was fine.
+ */
+const stepping = await (async () => {
+  const first = (await readState()).frame;
+  for (let i = 0; i < 60; i++) {
+    await page.waitForTimeout(200);
+    const now = (await readState()).frame;
+    if (now > first + 30) return { first, now };
+  }
+  return null;
+})();
+if (!stepping) throw new Error('the simulation is not stepping (frame count never advanced)');
+console.log(`  simulation is stepping: frame ${stepping.first} -> ${stepping.now}`);
 if (before.units !== 4) throw new Error(`expected 4 units, got ${before.units}`);
 
 // --- do the buttons do what they are pointing at? ---------------------------------
