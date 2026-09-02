@@ -73,6 +73,11 @@ two-player game.**
   [docs/decisions/0004-weapon-identity.md](docs/decisions/0004-weapon-identity.md).
 - **Stage 3 — a complete game.** Tidal wave, weapon selection UI with live ammo, HUD,
   menu, instructions, rematch, sound.
+- **Interface pass.** Team health as bottom-corner bars with pirate portraits, a "P1"/"P2"
+  marker over the active pirate, a minimap, and corner icon controls — plus the fix for
+  "the buttons are hard to click", which turned out to be a hit area displaced half a
+  button to the left rather than a target-size problem:
+  [docs/decisions/0006-ui-hit-areas-and-hud.md](docs/decisions/0006-ui-hit-areas-and-hud.md).
 
 Knockback is clamped rather than applied as a force, so blasts cannot stack past the speed
 ceiling: [docs/decisions/0003-impulse-clamping.md](docs/decisions/0003-impulse-clamping.md).

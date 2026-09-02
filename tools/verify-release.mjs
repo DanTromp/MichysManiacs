@@ -131,6 +131,55 @@ if (!before) throw new Error('the scene did not expose its simulation (window.__
 if (before.frame < 60) throw new Error(`the simulation is not stepping (frame=${before.frame})`);
 if (before.units !== 4) throw new Error(`expected 4 units, got ${before.units}`);
 
+// --- do the buttons do what they are pointing at? ---------------------------------
+/**
+ * REGRESSION — the weapon bar's hit areas were displaced half a button to the LEFT.
+ *
+ * Playtesting produced "the buttons are hard to click" and an earlier investigation
+ * concluded the hit areas were geometrically correct. They were not. Phaser hands a
+ * hit-test callback a point in the object's *origin-adjusted* local space, and a Container
+ * that has had `setSize()` called on it has a display origin of half its size — so its
+ * local coordinates run 0..width, not -width/2..+width/2. The kit passed a centred
+ * rectangle, and every button answered for a region half a button to its left.
+ *
+ * Measured before the fix by sweeping the pointer across the bar and asking Phaser what was
+ * under it: Cherry Bomb drawn at x=284 was clickable over 180..276, Dynamite at 382 over
+ * 278..374, and so on — all displaced by -56px. Clicking the visual centre of any button
+ * armed its right-hand neighbour.
+ *
+ * So: click the exact centre of each weapon button and require that THAT weapon arms. This
+ * cannot pass on a displaced hit area.
+ */
+const buttonCentres = await page.evaluate(() => {
+  const arena = window.__game.scene.getScene('arena');
+  const out = [];
+  for (const [id, btn] of arena.weaponButtons.entries()) {
+    out.push({ id, x: btn.container.x, y: btn.container.y });
+  }
+  return out;
+});
+
+const clickAccuracy = [];
+for (const b of buttonCentres) {
+  await clickView(b.x, b.y);
+  await page.waitForTimeout(160);
+  const armed = await page.evaluate(() => {
+    const a = window.__game.scene.getScene('arena');
+    return { weapon: a.weapon, armed: a.armed };
+  });
+  clickAccuracy.push({ ...b, got: armed.weapon, ok: armed.armed && armed.weapon === b.id });
+}
+const buttonsHitWhatTheyShow = clickAccuracy.every((c) => c.ok);
+for (const c of clickAccuracy) {
+  console.log(
+    `  button ${c.id.padEnd(11)} at x=${String(c.x).padStart(3)} -> armed ${c.got}` +
+      (c.ok ? '' : `   MISMATCH`)
+  );
+}
+// Leave the bar in a clean state for the rest of the run.
+await page.keyboard.press('Escape');
+await page.waitForTimeout(200);
+
 // --- a real slingshot drag, with a real mouse ------------------------------------
 const unitScreen = await page.evaluate(() => {
   const scene = window.__game.scene.getScene('arena');
@@ -476,6 +525,7 @@ const checks = {
   'menu reachable': audioUnlocked,
   'instructions reachable': onInstructions,
   'play starts the arena': inArena,
+  'buttons hit what they show': buttonsHitWhatTheyShow,
   'a real mouse drag moved the pirate': movedByMouse,
   'no move after firing': ruleHeld === false,
   'every weapon fired': missing.length === 0,
@@ -490,6 +540,11 @@ for (const [label, ok] of Object.entries(checks)) {
   console.log(`  ${ok ? 'PASS' : 'FAIL'}  ${label}`);
 }
 if (missing.length) console.log(`        (never fired: ${missing.join(', ')})`);
+if (!buttonsHitWhatTheyShow) {
+  for (const c of clickAccuracy.filter((x) => !x.ok)) {
+    console.log(`        (clicking ${c.id} at x=${c.x} armed ${c.got} instead)`);
+  }
+}
 
 const ok = Object.values(checks).every(Boolean);
 console.log(`\nscreenshots in release/shots/`);

@@ -24,6 +24,11 @@ export const TEX = {
   skull: 'skull',
   spark: 'spark',
   foam: 'foam',
+  /** HUD control glyphs. */
+  uiSoundOn: 'ui-sound-on',
+  uiSoundOff: 'ui-sound-off',
+  uiMenu: 'ui-menu',
+  uiEndTurn: 'ui-end-turn',
 } as const;
 
 /**
@@ -53,6 +58,7 @@ export function ensurePlaceholderArt(scene: Phaser.Scene): void {
   makeSkull(scene);
   makeSpark(scene);
   makeFoam(scene);
+  makeUiGlyphs(scene);
   for (const id of WEAPON_ORDER) makeIcon(scene, id);
 }
 
@@ -331,6 +337,55 @@ function makeSpark(scene: Phaser.Scene): void {
   draw(scene, TEX.spark, 8, 8, (g) => {
     g.fillStyle(0xffffff, 1);
     g.fillCircle(4, 4, 4);
+  });
+}
+
+/**
+ * The four HUD control glyphs: sound on, sound off, menu, end turn.
+ *
+ * Drawn as flat cream shapes on transparent, so `makeIconButton` can tint the whole thing
+ * by alpha for its hover and disabled states without the glyph fighting the plaque colour.
+ */
+function makeUiGlyphs(scene: Phaser.Scene): void {
+  const s = 24;
+  const ink = 0xf6e7c8;
+
+  const speaker = (g: Phaser.GameObjects.Graphics): void => {
+    g.fillStyle(ink, 1);
+    g.fillRect(3, 9, 4, 6);
+    g.fillTriangle(7, 12, 13, 4, 13, 20);
+  };
+
+  draw(scene, TEX.uiSoundOn, s, s, (g) => {
+    speaker(g);
+    // Two arcs, as nested rings clipped by a covering rect on the left.
+    g.lineStyle(2, ink, 1);
+    g.beginPath();
+    g.arc(13, 12, 5, -Math.PI / 3, Math.PI / 3, false);
+    g.strokePath();
+    g.beginPath();
+    g.arc(13, 12, 8.5, -Math.PI / 3, Math.PI / 3, false);
+    g.strokePath();
+  });
+
+  draw(scene, TEX.uiSoundOff, s, s, (g) => {
+    speaker(g);
+    g.lineStyle(2.4, ink, 1);
+    g.lineBetween(15, 8, 21, 16);
+    g.lineBetween(21, 8, 15, 16);
+  });
+
+  draw(scene, TEX.uiMenu, s, s, (g) => {
+    g.fillStyle(ink, 1);
+    for (let i = 0; i < 3; i++) g.fillRoundedRect(4, 5 + i * 6, 16, 3, 1.5);
+  });
+
+  draw(scene, TEX.uiEndTurn, s, s, (g) => {
+    // Skip-forward: two chevrons and a bar.
+    g.fillStyle(ink, 1);
+    g.fillTriangle(4, 5, 4, 19, 13, 12);
+    g.fillTriangle(11, 5, 11, 19, 20, 12);
+    g.fillRoundedRect(18, 5, 3, 14, 1.5);
   });
 }
 

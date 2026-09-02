@@ -18,6 +18,7 @@ import {
   BLAST,
   CAMERA,
   FIXED_DT_MS,
+  HUD,
   MATERIALS,
   SLING,
   TEAMS,
@@ -33,14 +34,22 @@ import { createRng, type Rng } from '../core/rng';
 import type { MatterNamespace, Vec2 } from '../core/matter';
 import { ensurePlaceholderArt, preloadArt, spriteSize, TEX } from '../render/art';
 import { sfx } from '../audio/sfx';
-import { FONT, makeButton, PALETTE, panel, textStyle, type Button } from '../ui/kit';
+import {
+  FONT,
+  hex,
+  makeButton,
+  makeIconButton,
+  makePortrait,
+  PALETTE,
+  panel,
+  textStyle,
+  type Button,
+  type IconButton,
+} from '../ui/kit';
 
 type AimMode = 'move' | 'throw';
 /** What the pointer is currently for. */
 type InputMode = 'sling' | 'place' | 'global' | 'none';
-
-const HUD_BAR_HEIGHT = 92;
-const TOP_BAR_HEIGHT = 46;
 
 export class ArenaScene extends Phaser.Scene {
   private sim!: Simulation;
@@ -80,10 +89,18 @@ export class ArenaScene extends Phaser.Scene {
   private hudText!: Phaser.GameObjects.Text;
   private hintText!: Phaser.GameObjects.Text;
   private bannerText!: Phaser.GameObjects.Text;
-  private teamLabels: Phaser.GameObjects.Text[] = [];
+  private teamNameLabels: Phaser.GameObjects.Text[] = [];
   private weaponButtons = new Map<WeaponId, Button>();
   private endTurnButton!: Button;
-  private menuButton!: Button;
+  private soundButton!: IconButton;
+  /** The minimap and the team bars, repainted every frame. */
+  private minimapGfx!: Phaser.GameObjects.Graphics;
+  /** The "P1"/"P2" plaque above the active pirate. Lives in WORLD space. */
+  private activeMarker!: Phaser.GameObjects.Container;
+  private activeMarkerText!: Phaser.GameObjects.Text;
+  private activeMarkerGfx!: Phaser.GameObjects.Graphics;
+  /** Screen rect of the minimap panel, so pointer handling can treat it as interface. */
+  private minimapRect!: Phaser.Geom.Rectangle;
 
   private overlay: Phaser.GameObjects.Container | null = null;
 
@@ -117,7 +134,7 @@ export class ArenaScene extends Phaser.Scene {
     this.accumulator = 0;
     this.waterPhase = 0;
     this.lastTurnNumber = 0;
-    this.teamLabels = [];
+    this.teamNameLabels = [];
     this.overlay = null;
 
     const seed = new URLSearchParams(location.search).get('seed') ?? 'michy';
@@ -239,33 +256,61 @@ export class ArenaScene extends Phaser.Scene {
 
   // ------------------------------------------------------------------ hud
 
+  /**
+   * Builds the interface.
+   *
+   * LAYOUT, and why it is this shape. The old HUD was two full-width strips: team health
+   * across the top, everything else across the bottom. The top strip was the least
+   * important information in the most valuable space, and the bottom strip was carrying
+   * five weapons plus Menu plus End turn, which is what made everything in it small.
+   *
+   * Now: minimap top-left (the arena is 1440px against a 960px viewport, so it earns its
+   * place — and it is what the original had), turn banner top-centre, session controls
+   * top-right, team health as large bottom-corner bars with the crew's portrait as the
+   * endcap, and the bottom bar carrying nothing but the five weapons.
+   *
+   * EVERYTHING here is added to `uiRoot`. That is not optional: `uiRoot` is the only thing
+   * `cameras.main.ignore()` was called on, and the ignore applies to the container, so a
+   * game object added anywhere else renders through BOTH cameras — once correctly and once
+   * scaled by the arena camera's zoom.
+   */
   private buildHud(): void {
     this.hudGfx = this.add.graphics();
-    this.uiRoot.add(this.hudGfx);
+    this.minimapGfx = this.add.graphics();
+    this.uiRoot.add([this.hudGfx, this.minimapGfx]);
 
-    this.teamLabels = TEAMS.map((team, i) => {
-      const t = this.add
-        .text(i === 0 ? 18 : VIEW.width - 18, 8, team.name, {
-          ...textStyle(17),
-          color: `#${team.color.toString(16).padStart(6, '0')}`,
-        })
-        .setOrigin(i === 0 ? 0 : 1, 0);
-      this.uiRoot.add(t);
-      return t;
-    });
+    this.minimapRect = new Phaser.Geom.Rectangle(
+      HUD.minimap.x,
+      HUD.minimap.y,
+      HUD.minimap.width,
+      Math.min(
+        HUD.minimap.height,
+        (HUD.minimap.width * this.sim.bounds.height) / this.sim.bounds.width
+      )
+    );
 
-    this.bannerText = this.add.text(VIEW.width / 2, 11, '', textStyle(18)).setOrigin(0.5, 0);
+    this.bannerText = this.add
+      .text(VIEW.width / 2, HUD.iconButton.y, '', textStyle(17))
+      .setOrigin(0.5);
     this.uiRoot.add(this.bannerText);
 
+    this.buildTopRightControls();
+    this.buildTeamBars();
     this.buildWeaponBar();
+    this.buildActiveMarker();
 
     this.hudText = this.add
-      .text(VIEW.width / 2, VIEW.height - 38, '', textStyle(14, PALETTE.ink, { align: 'center' }))
+      .text(
+        VIEW.width / 2,
+        VIEW.height - HUD.statusFromBottom,
+        '',
+        textStyle(13, PALETTE.ink, { align: 'center' })
+      )
       .setOrigin(0.5, 0);
     this.hintText = this.add
       .text(
         VIEW.width / 2,
-        VIEW.height - 20,
+        VIEW.height - HUD.hintFromBottom,
         '',
         textStyle(11, PALETTE.inkFaint, { align: 'center' })
       )
@@ -273,67 +318,192 @@ export class ArenaScene extends Phaser.Scene {
     this.uiRoot.add([this.hudText, this.hintText]);
   }
 
-  /**
-   * The weapon bar. Mouse-driven, with the keyboard shortcut printed on each button, and
-   * live ammunition — the whole point being that the player never has to remember what is
-   * left or which key does what.
-   */
-  private buildWeaponBar(): void {
-    const y = VIEW.height - HUD_BAR_HEIGHT + 30;
-    const sideW = 104;
-    const sideMargin = 10;
+  /** End turn, sound and menu, clustered where they cannot be hit by accident mid-aim. */
+  private buildTopRightControls(): void {
+    const { radius, gap, marginRight, y } = HUD.iconButton;
 
-    this.menuButton = makeButton(
-      this,
-      sideMargin + sideW / 2,
-      y,
-      'Menu',
-      () => {
-        sfx.play('click');
-        this.scene.start('menu');
-      },
-      { width: sideW, height: 44, fontSize: 14, subtitle: '[esc]' }
-    );
+    const menuX = VIEW.width - marginRight - radius;
+    const soundX = menuX - radius * 2 - gap;
+    const endTurnX = soundX - radius - gap - HUD.endTurn.width / 2;
+
     this.endTurnButton = makeButton(
       this,
-      VIEW.width - sideMargin - sideW / 2,
+      endTurnX,
       y,
       'End turn',
       () => {
         sfx.play('click');
         this.sim.endTurnEarly();
       },
-      { width: sideW, height: 44, fontSize: 14, subtitle: '[enter]' }
+      {
+        width: HUD.endTurn.width,
+        height: HUD.endTurn.height,
+        fontSize: 14,
+        badge: '\u21b5',
+      }
     );
-    this.uiRoot.add([this.menuButton.container, this.endTurnButton.container]);
 
-    // Whatever is left between the two side buttons, shared out evenly.
-    const gap = 7;
-    const available = VIEW.width - 2 * (sideMargin + sideW) - 2 * sideMargin;
+    this.soundButton = makeIconButton(
+      this,
+      soundX,
+      y,
+      sfx.muted ? TEX.uiSoundOff : TEX.uiSoundOn,
+      () => {
+        const muted = sfx.toggleMute();
+        this.soundButton.setTexture(muted ? TEX.uiSoundOff : TEX.uiSoundOn);
+        if (!muted) sfx.play('click');
+      },
+      { tooltip: 'sound [m]' }
+    );
+
+    const menu = makeIconButton(
+      this,
+      menuX,
+      y,
+      TEX.uiMenu,
+      () => {
+        sfx.play('click');
+        this.scene.start('menu');
+      },
+      { tooltip: 'menu [esc]' }
+    );
+
+    this.uiRoot.add([
+      this.endTurnButton.container,
+      this.soundButton.container,
+      menu.container,
+    ]);
+  }
+
+  /**
+   * Team health: a big bar in each bottom corner with the crew's pirate as a circular
+   * endcap. The portrait is what makes it read at a glance as "this bar is YOU" in a
+   * hot-seat game where the only other cue is a colour.
+   */
+  private buildTeamBars(): void {
+    const bar = HUD.teamBar;
+    const y = VIEW.height - bar.centreFromBottom;
+
+    this.teamNameLabels = TEAMS.map((team) => {
+      const left = team.id === 0;
+      const portraitX = left
+        ? bar.marginX + bar.portraitRadius
+        : VIEW.width - bar.marginX - bar.portraitRadius;
+      const barX = left
+        ? portraitX + bar.portraitRadius + bar.gap
+        : portraitX - bar.portraitRadius - bar.gap - bar.width;
+
+      this.uiRoot.add(
+        makePortrait(this, portraitX, y, TEX.pirate(team.id), bar.portraitRadius, team.color)
+      );
+
+      const label = this.add
+        .text(left ? barX : barX + bar.width, y - bar.height / 2 - 15, team.name, {
+          ...textStyle(13),
+          color: hex(team.color),
+        })
+        .setOrigin(left ? 0 : 1, 0);
+      this.uiRoot.add(label);
+      return label;
+    });
+  }
+
+  /**
+   * The weapon bar. Mouse-driven, with the keyboard shortcut printed on each button, and
+   * live ammunition — the whole point being that the player never has to remember what is
+   * left or which key does what.
+   *
+   * It now has the whole middle of the bottom bar to itself, because Menu and End turn
+   * moved to the top-right, so the buttons are bigger and further apart than they were.
+   */
+  private buildWeaponBar(): void {
+    const spec = HUD.weaponBar;
+    const y = VIEW.height - spec.centreFromBottom;
     const count = WEAPON_ORDER.length;
-    const w = Math.floor((available - (count - 1) * gap) / count);
-    const totalW = count * w + (count - 1) * gap;
-    const startX = (VIEW.width - totalW) / 2 + w / 2;
+    const totalW = count * spec.buttonWidth + (count - 1) * spec.gap;
+    const startX = (VIEW.width - totalW + spec.buttonWidth) / 2;
 
     WEAPON_ORDER.forEach((id, i) => {
-      const spec = WEAPONS[id];
+      const weapon = WEAPONS[id];
       const button = makeButton(
         this,
-        startX + i * (w + gap),
+        startX + i * (spec.buttonWidth + spec.gap),
         y,
-        spec.name,
+        weapon.name,
         () => this.selectWeapon(id),
-        { width: w, height: 44, fontSize: 13, accent: spec.tint, subtitle: '' }
+        {
+          width: spec.buttonWidth,
+          height: spec.buttonHeight,
+          fontSize: 11,
+          accent: weapon.tint,
+          subtitle: '',
+          badge: weapon.hotkey,
+          labelOffsetY: 6,
+        }
       );
-      // Icon on the left, hotkey badge on the right, name in the middle.
-      const icon = this.add.image(-w / 2 + 15, -6, TEX.icon(id)).setDisplaySize(19, 19);
-      const key = this.add
-        .text(w / 2 - 12, -7, spec.hotkey, textStyle(13, PALETTE.inkDim))
-        .setOrigin(0.5);
-      button.container.add([icon, key]);
+      // Into `content`, not `container`, so the icon rides the hover and press motion.
+      button.content.add(
+        this.add
+          .image(0, -spec.buttonHeight / 2 + spec.iconSize / 2 + 4, TEX.icon(id))
+          .setDisplaySize(spec.iconSize, spec.iconSize)
+      );
       this.uiRoot.add(button.container);
       this.weaponButtons.set(id, button);
     });
+  }
+
+  /**
+   * "P1" / "P2" on a plaque with an arrow, floating above the active pirate.
+   *
+   * This replaces a pulsing ring drawn around him. The ring said "something is happening
+   * here"; in a hot-seat game what the player actually needs to know is *whose* pirate it
+   * is, and a ring cannot say that. Drawn in world space so it tracks him exactly.
+   */
+  private buildActiveMarker(): void {
+    const m = HUD.activeMarker;
+    this.activeMarker = this.add.container(0, 0);
+    this.activeMarkerGfx = this.add.graphics();
+    this.activeMarkerText = this.add.text(0, 0, '', textStyle(13)).setOrigin(0.5);
+    this.activeMarker.add([this.activeMarkerGfx, this.activeMarkerText]);
+    this.activeMarker.setVisible(false);
+    // Above the pirates, below the aim line, and inside the world so the camera moves it.
+    this.hpLayer.add(this.activeMarker);
+    this.activeMarker.setSize(m.width, m.height);
+  }
+
+  private updateActiveMarker(): void {
+    const unit = this.sim.activeUnit;
+    if (!unit || this.sim.turn.phase === 'gameOver') {
+      this.activeMarker.setVisible(false);
+      return;
+    }
+    const m = HUD.activeMarker;
+    const team = TEAMS[unit.team]!;
+    const bob = Math.sin((this.time.now / m.bobPeriodMs) * Math.PI * 2) * m.bobPx;
+
+    this.activeMarker.setVisible(true);
+    this.activeMarker.setPosition(unit.body.position.x, unit.body.position.y - m.riseAbovePx + bob);
+    this.activeMarkerText.setText(`P${unit.team + 1}`);
+    this.activeMarkerText.setColor(PALETTE.ink);
+
+    const g = this.activeMarkerGfx;
+    g.clear();
+    g.fillStyle(0x000000, 0.5);
+    g.fillRoundedRect(-m.width / 2, -m.height / 2 + 2, m.width, m.height, 4);
+    g.fillStyle(team.color, 1);
+    g.fillRoundedRect(-m.width / 2, -m.height / 2, m.width, m.height, 4);
+    g.lineStyle(1.5, 0xffffff, 0.65);
+    g.strokeRoundedRect(-m.width / 2, -m.height / 2, m.width, m.height, 4);
+    // The arrow, pointing down at him.
+    g.fillStyle(team.color, 1);
+    g.fillTriangle(
+      -m.arrowWidth / 2,
+      m.height / 2,
+      m.arrowWidth / 2,
+      m.height / 2,
+      0,
+      m.height / 2 + m.arrowHeight
+    );
   }
 
   private selectWeapon(id: WeaponId): void {
@@ -346,9 +516,12 @@ export class ArenaScene extends Phaser.Scene {
 
   // ------------------------------------------------------------------ input
 
-  /** True when the pointer is over a HUD strip rather than the play field. */
+  /** True when the pointer is over a HUD element rather than the play field. */
   private overHud(p: Phaser.Input.Pointer): boolean {
-    return p.y < TOP_BAR_HEIGHT || p.y > VIEW.height - HUD_BAR_HEIGHT;
+    if (p.y < HUD.topBarHeight) return true;
+    if (p.y > VIEW.height - HUD.bottomBarHeight) return true;
+    // The minimap hangs below the top strip, so it needs testing on its own.
+    return this.minimapRect.contains(p.x, p.y);
   }
 
   /**
@@ -468,7 +641,12 @@ export class ArenaScene extends Phaser.Scene {
     this.input.keyboard?.on('keydown-R', () => {
       if (this.sim.turn.phase === 'gameOver') this.scene.restart();
     });
-    this.input.keyboard?.on('keydown-M', () => sfx.toggleMute());
+    this.input.keyboard?.on('keydown-M', () => {
+      const muted = sfx.toggleMute();
+      // The corner button is the visible state of the mute flag; the hotkey must not be
+      // able to desynchronise it.
+      this.soundButton.setTexture(muted ? TEX.uiSoundOff : TEX.uiSoundOn);
+    });
   }
 
   private tryPlaceCrate(at: Vec2): void {
@@ -638,26 +816,12 @@ export class ArenaScene extends Phaser.Scene {
     bar.clear();
     bar.fillStyle(0x14100c, 0.78);
     bar.fillRect(x - 1, y - 1, w + 2, 7);
-    bar.fillStyle(frac < 0.25 ? 0xff4d4d : team.color, 1);
+    bar.fillStyle(frac < HUD.teamBar.dangerFraction ? 0xff4d4d : team.color, 1);
     bar.fillRect(x, y, w * frac, 5);
     bar.lineStyle(1, 0x000000, 0.4);
     bar.strokeRect(x, y, w, 5);
-
-    // A ring marks whose turn it is, so hot-seat players never lose track.
-    if (e.id === this.sim.turn.activeUnitId && this.sim.turn.phase !== 'gameOver') {
-      const pulse = 24 + Math.sin(this.time.now * 0.005) * 2.5;
-      bar.lineStyle(2, 0xffe08a, 0.85);
-      bar.strokeCircle(e.body.position.x, e.body.position.y, pulse);
-      bar.fillStyle(0xffe08a, 0.9);
-      bar.fillTriangle(
-        e.body.position.x,
-        y - 8,
-        e.body.position.x - 5,
-        y - 16,
-        e.body.position.x + 5,
-        y - 16
-      );
-    }
+    // Whose turn it is used to be a pulsing ring here. It is now the P1/P2 plaque, which
+    // says the one thing the ring could not: which player.
   }
 
   private drawWater(deltaMs: number): void {
@@ -1119,29 +1283,43 @@ export class ArenaScene extends Phaser.Scene {
 
   private showGameOver(winner: number | null, draw: boolean): void {
     if (this.overlay) return;
-    const w = 440;
-    const h = 250;
+    const w = 460;
+    const h = 268;
     const x = (VIEW.width - w) / 2;
     const y = (VIEW.height - h) / 2;
+    const winnerTeam = draw ? null : TEAMS[winner ?? 0]!;
 
     const container = this.add.container(0, 0);
     const g = this.add.graphics();
-    g.fillStyle(0x000000, 0.55);
+    g.fillStyle(0x000000, 0.62);
     g.fillRect(0, 0, VIEW.width, VIEW.height);
-    panel(g, x, y, w, h);
+    panel(g, x, y, w, h, { accent: winnerTeam ? winnerTeam.color : PALETTE.gold });
     container.add(g);
 
-    const title = draw ? 'Both crews lost!' : `${TEAMS[winner ?? 0]!.name} wins!`;
+    if (winnerTeam) {
+      container.add(
+        makePortrait(this, VIEW.width / 2, y + 56, TEX.pirate(winnerTeam.id), 30, winnerTeam.color)
+      );
+    }
+
     container.add(
       this.add
-        .text(VIEW.width / 2, y + 42, title, textStyle(30, draw ? PALETTE.inkDim : PALETTE.ink))
+        .text(
+          VIEW.width / 2,
+          y + 108,
+          draw ? 'Both crews lost!' : `${winnerTeam!.name} wins!`,
+          {
+            ...textStyle(30),
+            color: draw ? PALETTE.inkDim : hex(winnerTeam!.color),
+          }
+        )
         .setOrigin(0.5)
     );
     container.add(
       this.add
         .text(
           VIEW.width / 2,
-          y + 80,
+          y + 142,
           draw ? 'Mutual destruction. Nobody sails home.' : 'The sea is theirs.',
           textStyle(14, PALETTE.inkDim)
         )
@@ -1150,28 +1328,26 @@ export class ArenaScene extends Phaser.Scene {
 
     const rematch = makeButton(
       this,
-      VIEW.width / 2 - 92,
-      y + 150,
+      VIEW.width / 2 - 96,
+      y + 206,
       'Rematch',
       () => {
         sfx.play('click');
         this.scene.restart();
       },
-      { width: 168, height: 46, subtitle: '[r]' }
+      { width: 176, height: 48, badge: 'R' }
     );
     const menu = makeButton(
       this,
-      VIEW.width / 2 + 92,
-      y + 150,
+      VIEW.width / 2 + 96,
+      y + 206,
       'Main menu',
       () => {
         sfx.play('click');
         this.scene.start('menu');
       },
-      { width: 168, height: 46, subtitle: '[esc]' }
+      { width: 176, height: 48, badge: 'esc' }
     );
-    rematch.container.setScrollFactor(0);
-    menu.container.setScrollFactor(0);
     container.add([rematch.container, menu.container]);
 
     this.uiRoot.add(container);
@@ -1184,47 +1360,24 @@ export class ArenaScene extends Phaser.Scene {
     const g = this.hudGfx;
     g.clear();
 
-    // Top strip
-    g.fillStyle(0x140f0a, 0.66);
-    g.fillRect(0, 0, VIEW.width, TOP_BAR_HEIGHT);
-    g.lineStyle(2, 0x6b4420, 0.8);
-    g.lineBetween(0, TOP_BAR_HEIGHT, VIEW.width, TOP_BAR_HEIGHT);
-    // Bottom strip
-    g.fillStyle(0x140f0a, 0.8);
-    g.fillRect(0, VIEW.height - HUD_BAR_HEIGHT, VIEW.width, HUD_BAR_HEIGHT);
-    g.lineStyle(2, 0x6b4420, 0.9);
-    g.lineBetween(0, VIEW.height - HUD_BAR_HEIGHT, VIEW.width, VIEW.height - HUD_BAR_HEIGHT);
-
-    // Aggregate team health bars, as in the original HUD, plus a pip per pirate.
-    const barW = 200;
-    const barH = 11;
-    for (const team of TEAMS) {
-      const hp = this.sim.teamHp(team.id);
-      const frac = hp.max === 0 ? 0 : hp.current / hp.max;
-      const x = team.id === 0 ? 18 : VIEW.width - 18 - barW;
-      const y = 30;
-      g.fillStyle(0x000000, 0.5);
-      g.fillRect(x - 1, y - 1, barW + 2, barH + 2);
-      g.fillStyle(0x2c2118, 1);
-      g.fillRect(x, y, barW, barH);
-      g.fillStyle(team.color, 1);
-      const w = barW * frac;
-      g.fillRect(team.id === 0 ? x : x + barW - w, y, w, barH);
-      g.lineStyle(1, 0xf6e7c8, 0.35);
-      g.strokeRect(x, y, barW, barH);
-
-      // One pip per pirate in the original roster, filled while he lives.
-      const roster = this.sim.allEntities.filter((e) => e.kind === 'unit' && e.team === team.id);
-      roster.forEach((u, i) => {
-        const px = team.id === 0 ? x + 6 + i * 13 : x + barW - 6 - i * 13;
-        g.fillStyle(u.dead ? 0x000000 : 0xf6e7c8, u.dead ? 0.5 : 0.9);
-        g.fillCircle(px, y + barH / 2, 3);
-      });
-
-      const alive = this.sim.units(team.id).length;
-      this.teamLabels[team.id]!.setText(`${team.name}  ${alive} left`);
-      this.teamLabels[team.id]!.setAlpha(this.sim.turn.team === team.id ? 1 : 0.5);
+    // A soft scrim rather than a hard strip: the arena is the thing worth looking at, and
+    // the top elements only need enough contrast behind them to stay legible.
+    for (let i = 0; i < 8; i++) {
+      g.fillStyle(0x0b0906, 0.09);
+      g.fillRect(0, 0, VIEW.width, HUD.topBarHeight - i * 5);
     }
+
+    // Bottom bar.
+    const barTop = VIEW.height - HUD.bottomBarHeight;
+    g.fillStyle(0x140f0a, 0.82);
+    g.fillRect(0, barTop, VIEW.width, HUD.bottomBarHeight);
+    g.lineStyle(2, PALETTE.plank, 0.9);
+    g.lineBetween(0, barTop, VIEW.width, barTop);
+    g.lineStyle(1, PALETTE.gold, 0.22);
+    g.lineBetween(0, barTop + 3, VIEW.width, barTop + 3);
+
+    this.drawTeamBars(g);
+    this.drawMinimap();
 
     const t = this.sim.turn;
     const team = TEAMS[t.team]!;
@@ -1245,14 +1398,23 @@ export class ArenaScene extends Phaser.Scene {
       }
     })();
 
-    this.bannerText.setText(`Turn ${t.turnNumber}  ·  ${team.name}  ·  ${phaseLabel}`);
-    this.bannerText.setColor(`#${team.color.toString(16).padStart(6, '0')}`);
+    this.bannerText.setText(
+      `Turn ${t.turnNumber}  \u00b7  P${t.team + 1} ${team.name}  \u00b7  ${phaseLabel}`
+    );
+    this.bannerText.setColor(hex(team.color));
 
     this.updateWeaponBar();
+    this.updateActiveMarker();
 
     const mode = this.inputMode();
     const spec = WEAPONS[this.weapon];
     const moveState = t.canMove() ? 'ready' : 'used';
+    if (t.phase === 'gameOver') {
+      // "drag from your pirate to sling him" is not advice anybody needs now.
+      this.hudText.setText('');
+      this.hintText.setText('');
+      return;
+    }
     const action =
       mode === 'place'
         ? `click a valid spot to drop a crate  (${t.actionsRemaining} left this turn)`
@@ -1262,14 +1424,135 @@ export class ArenaScene extends Phaser.Scene {
             ? `drag from your pirate to throw the ${spec.name.toLowerCase()}`
             : 'drag from your pirate to sling him';
     this.hudText.setText(`${action}          move: ${moveState}`);
-    this.hudText.setColor(
-      mode === 'global' ? '#5ec8f0' : this.armed ? '#ff9c6b' : '#9ce8a8'
-    );
+    this.hudText.setColor(mode === 'global' ? '#5ec8f0' : this.armed ? '#ff9c6b' : '#9ce8a8');
 
     this.hintText.setText(
-      '[1-5] weapon  ·  [space] sling instead  ·  [tab] other pirate  ·  ' +
-        '[enter] end turn  ·  [m] mute  ·  right-click / [esc] cancels'
+      '[1-5] weapon  \u00b7  [space] sling instead  \u00b7  [tab] other pirate  \u00b7  ' +
+        '[enter] end turn  \u00b7  [m] mute  \u00b7  right-click / [esc] cancels'
     );
+  }
+
+  /**
+   * Aggregate team health, bottom corners. The bar fills from the outside in on both
+   * sides, so the two crews mirror each other and the portrait always anchors the full
+   * end of the bar.
+   */
+  private drawTeamBars(g: Phaser.GameObjects.Graphics): void {
+    const bar = HUD.teamBar;
+    const y = VIEW.height - bar.centreFromBottom;
+    const top = y - bar.height / 2;
+
+    for (const team of TEAMS) {
+      const left = team.id === 0;
+      const portraitX = left
+        ? bar.marginX + bar.portraitRadius
+        : VIEW.width - bar.marginX - bar.portraitRadius;
+      const x = left
+        ? portraitX + bar.portraitRadius + bar.gap
+        : portraitX - bar.portraitRadius - bar.gap - bar.width;
+
+      const hp = this.sim.teamHp(team.id);
+      const frac = hp.max === 0 ? 0 : hp.current / hp.max;
+      const filled = bar.width * frac;
+      const active = this.sim.turn.team === team.id;
+
+      g.fillStyle(0x000000, 0.55);
+      g.fillRoundedRect(x - 2, top - 2, bar.width + 4, bar.height + 4, 5);
+      g.fillStyle(0x2c2118, 1);
+      g.fillRoundedRect(x, top, bar.width, bar.height, 4);
+      g.fillStyle(frac < bar.dangerFraction ? 0xff4d4d : team.color, 1);
+      g.fillRoundedRect(left ? x : x + bar.width - filled, top, filled, bar.height, 4);
+      // A highlight along the top of the fill, so it reads as a bar and not a block.
+      g.fillStyle(0xffffff, 0.18);
+      g.fillRoundedRect(left ? x : x + bar.width - filled, top + 2, filled, 4, 2);
+      g.lineStyle(active ? 2 : 1, PALETTE.gold, active ? 0.9 : 0.3);
+      g.strokeRoundedRect(x, top, bar.width, bar.height, 4);
+
+      // One pip per pirate in the original roster, filled while he lives.
+      const roster = this.sim.allEntities.filter((e) => e.kind === 'unit' && e.team === team.id);
+      roster.forEach((u, i) => {
+        const px = left
+          ? x + 8 + i * bar.pipSpacing
+          : x + bar.width - 8 - i * bar.pipSpacing;
+        g.fillStyle(u.dead ? 0x000000 : 0xf6e7c8, u.dead ? 0.55 : 0.95);
+        g.fillCircle(px, y, bar.pipRadius);
+      });
+
+      const alive = this.sim.units(team.id).length;
+      this.teamNameLabels[team.id]!.setText(`${team.name}  \u00b7  ${alive} left`);
+      this.teamNameLabels[team.id]!.setAlpha(active ? 1 : 0.55);
+    }
+  }
+
+  /**
+   * The minimap, top-left.
+   *
+   * It earns its place: the arena is 1440px wide against a 960px viewport that also zooms,
+   * so at any moment a third of the map is off screen — including, often, the crew you are
+   * about to be attacked by. It is also what the original had, down to the colour code:
+   * red for P1, blue for P2, yellow for the loose props (DESIGN.md section 9).
+   */
+  private drawMinimap(): void {
+    const g = this.minimapGfx;
+    const m = HUD.minimap;
+    const r = this.minimapRect;
+    const scale = r.width / this.sim.bounds.width;
+
+    g.clear();
+    g.fillStyle(0x000000, 0.5);
+    g.fillRoundedRect(r.x - 3, r.y - 3 + 2, r.width + 6, r.height + 6, 6);
+    g.fillStyle(0x1d3f63, m.frameAlpha);
+    g.fillRoundedRect(r.x, r.y, r.width, r.height, 4);
+
+    // Water.
+    const waterY = r.y + this.sim.bounds.waterLine * scale;
+    g.fillStyle(0x14486e, 0.95);
+    g.fillRect(r.x, waterY, r.width, r.y + r.height - waterY);
+
+    // Terrain.
+    g.fillStyle(0x6d777e, 1);
+    for (const slab of this.sim.arena.terrain) {
+      g.fillRect(
+        r.x + slab.x * scale,
+        r.y + slab.y * scale,
+        Math.max(1, slab.width * scale),
+        Math.max(1, slab.height * scale)
+      );
+    }
+
+    // Loose props: barrels and crates.
+    for (const e of this.sim.liveEntities) {
+      if (e.kind !== 'barrel' && e.kind !== 'crate') continue;
+      g.fillStyle(m.propColor, 0.9);
+      g.fillCircle(r.x + e.body.position.x * scale, r.y + e.body.position.y * scale, m.propDotRadius);
+    }
+
+    // Crews.
+    for (const e of this.sim.liveEntities) {
+      if (e.kind !== 'unit') continue;
+      const px = r.x + e.body.position.x * scale;
+      const py = r.y + e.body.position.y * scale;
+      const isActive = e.id === this.sim.turn.activeUnitId;
+      if (isActive) {
+        g.lineStyle(1.5, 0xffffff, 0.95);
+        g.strokeCircle(px, py, m.unitDotRadius + 2.5);
+      }
+      g.fillStyle(TEAMS[e.team]!.color, 1);
+      g.fillCircle(px, py, m.unitDotRadius);
+    }
+
+    // What the main camera can currently see.
+    const cam = this.cameras.main;
+    g.lineStyle(1, 0xf6e7c8, 0.65);
+    g.strokeRect(
+      r.x + cam.worldView.x * scale,
+      r.y + cam.worldView.y * scale,
+      cam.worldView.width * scale,
+      cam.worldView.height * scale
+    );
+
+    g.lineStyle(2, PALETTE.gold, 0.75);
+    g.strokeRoundedRect(r.x, r.y, r.width, r.height, 4);
   }
 
   private updateWeaponBar(): void {
@@ -1279,7 +1562,7 @@ export class ArenaScene extends Phaser.Scene {
       const ammo = this.sim.ammoFor(this.sim.turn.team, id);
       button.setEnabled(this.sim.canUseWeapon(id));
       button.setSelected(this.armed && this.weapon === id);
-      button.setSubtitle(ammo === Infinity ? 'unlimited' : `${ammo} left`);
+      button.setSubtitle(ammo === Infinity ? '\u221e' : `${ammo} left`);
     }
     this.endTurnButton.setEnabled(this.sim.turn.canEndTurn());
   }

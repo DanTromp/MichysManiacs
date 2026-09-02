@@ -658,6 +658,98 @@ export const AUDIO = {
   volumeStep: 0.1,
 } as const;
 
+/**
+ * INTERFACE LAYOUT.
+ *
+ * All of it, in one place, in screen pixels against `VIEW`. The HUD is drawn by a second
+ * camera (`uiCam`) precisely so that camera zoom cannot touch it, which means these are
+ * real pixels and stay real pixels.
+ *
+ * The one number here that is a *fix* rather than a layout choice is `hitPaddingPx`.
+ * Playtesting produced "the buttons are hard to click"; measuring the hit areas showed
+ * they were geometrically correct and simply too small and edge-to-edge with the art.
+ * Fitts's law says make the target bigger, so the target is bigger than the art.
+ */
+export const HUD = {
+  /** How far beyond its art a button still counts as clicked. */
+  hitPaddingPx: 8,
+  /** Hover raises a button by this much, and a press pushes it down by half. */
+  hoverLiftPx: 2,
+
+  /** Anything above this is interface, not play field. */
+  topBarHeight: 58,
+  /** Anything below `VIEW.height - this` is interface. */
+  bottomBarHeight: 118,
+
+  minimap: {
+    x: 12,
+    y: 12,
+    width: 168,
+    /** Derived from the arena aspect ratio in `ArenaScene`; this is the cap. */
+    height: 92,
+    /** Radius of a unit dot. The active unit gets a ring on top. */
+    unitDotRadius: 3,
+    propDotRadius: 2,
+    /** Barrels and crates, per DESIGN.md section 9. */
+    propColor: 0xf2c14e,
+    frameAlpha: 0.9,
+  },
+
+  /** Round icon buttons, top-right: sound and menu. */
+  iconButton: {
+    radius: 17,
+    gap: 8,
+    marginRight: 14,
+    y: 30,
+  },
+
+  /** The "End turn" pill that sits left of the icon buttons. */
+  endTurn: { width: 104, height: 34 },
+
+  /** Team health, bottom corners, with a circular portrait as the endcap. */
+  teamBar: {
+    portraitRadius: 27,
+    marginX: 14,
+    width: 152,
+    height: 20,
+    /** Gap between the portrait and the bar. */
+    gap: 8,
+    /** Centre line of the whole block, from the bottom of the view. */
+    centreFromBottom: 64,
+    /** Below this fraction the bar turns red regardless of team colour. */
+    dangerFraction: 0.25,
+    /** One pip per pirate in the original roster, filled while he lives. */
+    pipRadius: 3,
+    pipSpacing: 13,
+  },
+
+  weaponBar: {
+    buttonWidth: 90,
+    buttonHeight: 58,
+    gap: 8,
+    iconSize: 22,
+    /** Centre line, from the bottom of the view. */
+    centreFromBottom: 64,
+  },
+
+  /** The "P1"/"P2" plaque above the active pirate. Drawn in WORLD space. */
+  activeMarker: {
+    width: 30,
+    height: 19,
+    /** Above the unit's centre. Clears his own little health bar, which sits at -33. */
+    riseAbovePx: 56,
+    /** Peak-to-peak bob, and its period in ms. */
+    bobPx: 3,
+    bobPeriodMs: 1400,
+    arrowWidth: 11,
+    arrowHeight: 8,
+  },
+
+  /** Status line (what a click does now) and the keyboard hint, from the bottom. */
+  statusFromBottom: 114,
+  hintFromBottom: 20,
+} as const;
+
 export const TEAMS = [
   { id: 0, name: 'Red Crew', color: 0xd94f4f, accent: 0xffd9d9 },
   { id: 1, name: 'Blue Crew', color: 0x4f8fd9, accent: 0xd9e8ff },

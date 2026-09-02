@@ -8,14 +8,42 @@
  */
 
 import Phaser from 'phaser';
-import { AUDIO, TEAMS, VIEW, WEAPONS, WEAPON_ORDER } from '../config/tuning';
+import { AUDIO, HUD, TEAMS, VIEW, WEAPONS, WEAPON_ORDER } from '../config/tuning';
 import { sfx } from '../audio/sfx';
-import { makeButton, PALETTE, panel, rule, textStyle, type Button } from '../ui/kit';
+import {
+  hex,
+  inset,
+  makeButton,
+  makeIconButton,
+  makePortrait,
+  PALETTE,
+  panel,
+  textStyle,
+  title,
+  type Button,
+  type IconButton,
+} from '../ui/kit';
 import { ensurePlaceholderArt, TEX } from '../render/art';
 
+/** Layout, in one place. The menu is a fixed 960x540 composition. */
+const MENU = {
+  panel: { x: 210, y: 40, width: 540, height: 452 },
+  titleY: 92,
+  portraitRadius: 38,
+  portraitInset: 212,
+  playY: 214,
+  howY: 278,
+  soundY: 338,
+  weaponStripY: 412,
+  weaponGap: 78,
+} as const;
+
 export class MenuScene extends Phaser.Scene {
-  private muteButton!: Button;
+  private soundButton!: IconButton;
+  private muteLabel!: Phaser.GameObjects.Text;
   private volLabel!: Phaser.GameObjects.Text;
+  private volDown!: Button;
+  private volUp!: Button;
 
   constructor() {
     super('menu');
@@ -26,62 +54,85 @@ export class MenuScene extends Phaser.Scene {
     this.drawBackdrop();
 
     const g = this.add.graphics().setDepth(10);
-    panel(g, VIEW.width / 2 - 250, 54, 500, 400);
-    rule(g, VIEW.width / 2 - 200, 152, 400);
+    const p = MENU.panel;
+    panel(g, p.x, p.y, p.width, p.height);
 
+    title(this, VIEW.width / 2, MENU.titleY, "Michy's Maniacs", 42).setDepth(12);
     this.add
-      .text(VIEW.width / 2, 86, "Michy's Maniacs", textStyle(40))
+      .text(
+        VIEW.width / 2,
+        MENU.titleY + 40,
+        'a two-crew pirate artillery scrap',
+        textStyle(15, PALETTE.inkDim)
+      )
       .setOrigin(0.5)
       .setDepth(11);
-    this.add
-      .text(VIEW.width / 2, 126, 'a two-crew pirate artillery scrap', textStyle(15, PALETTE.inkDim))
-      .setOrigin(0.5)
-      .setDepth(11);
 
-    // A pirate from each crew, glaring at each other over the title.
-    this.add.image(VIEW.width / 2 - 200, 104, TEX.pirate(0)).setDisplaySize(38, 60).setDepth(11);
-    this.add
-      .image(VIEW.width / 2 + 200, 104, TEX.pirate(1))
-      .setDisplaySize(38, 60)
-      .setFlipX(true)
-      .setDepth(11);
+    // A pirate from each crew, in large portraits, glaring across the title.
+    TEAMS.forEach((team) => {
+      const x =
+        team.id === 0
+          ? VIEW.width / 2 - MENU.portraitInset
+          : VIEW.width / 2 + MENU.portraitInset;
+      makePortrait(
+        this,
+        x,
+        MENU.titleY + 14,
+        TEX.pirate(team.id),
+        MENU.portraitRadius,
+        team.color
+      ).setDepth(12);
+      this.add
+        .text(x, MENU.titleY + MENU.portraitRadius + 26, team.name, {
+          ...textStyle(12),
+          color: hex(team.color),
+        })
+        .setOrigin(0.5)
+        .setDepth(12);
+    });
 
     const play = makeButton(
       this,
       VIEW.width / 2,
-      196,
-      'Play — hot seat, 2 players',
+      MENU.playY,
+      'Play',
       () => {
         // The gesture that lets the AudioContext start.
         sfx.unlock();
         sfx.play('click');
         this.scene.start('arena');
       },
-      { width: 380, height: 54, fontSize: 21, subtitle: `${TEAMS[0]!.name} vs ${TEAMS[1]!.name}` }
+      {
+        width: 360,
+        height: 56,
+        fontSize: 24,
+        subtitle: `hot seat, 2 players \u00b7 ${TEAMS[0]!.name} vs ${TEAMS[1]!.name}`,
+        badge: '\u21b5',
+      }
     );
     play.container.setDepth(12);
 
     const how = makeButton(
       this,
       VIEW.width / 2,
-      262,
+      MENU.howY,
       'How to play',
       () => {
         sfx.unlock();
         sfx.play('click');
         this.scene.start('instructions');
       },
-      { width: 380, height: 46, fontSize: 17 }
+      { width: 360, height: 44, fontSize: 17 }
     );
     how.container.setDepth(12);
 
-    this.buildSoundControls(324);
-    this.buildWeaponStrip(402);
+    this.buildSoundControls(g, MENU.soundY);
+    this.buildWeaponStrip(g, MENU.weaponStripY);
 
     this.add
       .text(
         VIEW.width / 2,
-        VIEW.height - 24,
+        VIEW.height - 22,
         'Art and audio are original or CC0 — see CREDITS.md. No Nitrome assets.',
         textStyle(11, PALETTE.inkFaint)
       )
@@ -117,43 +168,53 @@ export class MenuScene extends Phaser.Scene {
     }
   }
 
-  private buildSoundControls(y: number): void {
+  private buildSoundControls(g: Phaser.GameObjects.Graphics, y: number): void {
+    const boxW = 360;
+    const boxH = 44;
+    const x = VIEW.width / 2 - boxW / 2;
+    inset(g, x, y - boxH / 2, boxW, boxH);
+
     this.add
-      .text(VIEW.width / 2 - 186, y, 'Sound', textStyle(15, PALETTE.inkDim))
+      .text(x + 16, y, 'Sound', textStyle(14, PALETTE.inkDim))
       .setOrigin(0, 0.5)
       .setDepth(11);
 
-    this.muteButton = makeButton(
+    this.soundButton = makeIconButton(
       this,
-      VIEW.width / 2 - 88,
+      x + 96,
       y,
-      sfx.muted ? 'Off' : 'On',
+      sfx.muted ? TEX.uiSoundOff : TEX.uiSoundOn,
       () => {
         sfx.unlock();
         const muted = sfx.toggleMute();
-        this.muteButton.setLabel(muted ? 'Off' : 'On');
+        this.refreshVolume();
         if (!muted) sfx.play('click');
       },
-      { width: 84, height: 36, fontSize: 15 }
+      { radius: 15, tooltip: '' }
     );
-    this.muteButton.container.setDepth(12);
+    this.soundButton.container.setDepth(12);
 
-    const down = makeButton(
+    this.muteLabel = this.add
+      .text(x + 120, y, '', textStyle(13, PALETTE.ink))
+      .setOrigin(0, 0.5)
+      .setDepth(11);
+
+    this.volDown = makeButton(
       this,
-      VIEW.width / 2 + 10,
+      x + 196,
       y,
-      '−',
+      '\u2212',
       () => {
         sfx.unlock();
         sfx.setVolume(sfx.volume - AUDIO.volumeStep);
         this.refreshVolume();
         sfx.play('click');
       },
-      { width: 44, height: 36, fontSize: 20 }
+      { width: 38, height: 30, fontSize: 20, hitPadding: HUD.hitPaddingPx }
     );
-    const up = makeButton(
+    this.volUp = makeButton(
       this,
-      VIEW.width / 2 + 60,
+      x + 240,
       y,
       '+',
       () => {
@@ -162,14 +223,14 @@ export class MenuScene extends Phaser.Scene {
         this.refreshVolume();
         sfx.play('click');
       },
-      { width: 44, height: 36, fontSize: 20 }
+      { width: 38, height: 30, fontSize: 20, hitPadding: HUD.hitPaddingPx }
     );
-    down.container.setDepth(12);
-    up.container.setDepth(12);
+    this.volDown.container.setDepth(12);
+    this.volUp.container.setDepth(12);
 
     this.volLabel = this.add
-      .text(VIEW.width / 2 + 130, y, '', textStyle(15, PALETTE.ink))
-      .setOrigin(0.5)
+      .text(x + boxW - 16, y, '', textStyle(14, PALETTE.ink))
+      .setOrigin(1, 0.5)
       .setDepth(11);
     this.refreshVolume();
   }
@@ -177,19 +238,26 @@ export class MenuScene extends Phaser.Scene {
   private refreshVolume(): void {
     const steps = Math.round(1 / AUDIO.volumeStep);
     const bars = Math.round(sfx.volume * steps);
-    this.volLabel.setText(`${'|'.repeat(bars)}${'·'.repeat(Math.max(0, steps - bars))}`);
-    this.muteButton.setLabel(sfx.muted ? 'Off' : 'On');
+    this.volLabel.setText(`${'|'.repeat(bars)}${'\u00b7'.repeat(Math.max(0, steps - bars))}`);
+    this.volLabel.setColor(sfx.muted ? PALETTE.inkFaint : PALETTE.ink);
+    this.muteLabel.setText(sfx.muted ? 'off' : 'on');
+    this.soundButton.setTexture(sfx.muted ? TEX.uiSoundOff : TEX.uiSoundOn);
+    this.volDown.setEnabled(!sfx.muted);
+    this.volUp.setEnabled(!sfx.muted);
   }
 
   /** A row of weapon icons, so the menu shows what the game actually contains. */
-  private buildWeaponStrip(y: number): void {
-    const gap = 76;
-    const startX = VIEW.width / 2 - ((WEAPON_ORDER.length - 1) * gap) / 2;
+  private buildWeaponStrip(g: Phaser.GameObjects.Graphics, y: number): void {
+    const boxW = 440;
+    const boxH = 62;
+    inset(g, VIEW.width / 2 - boxW / 2, y - boxH / 2 - 4, boxW, boxH, PALETTE.goldDim);
+
+    const startX = VIEW.width / 2 - ((WEAPON_ORDER.length - 1) * MENU.weaponGap) / 2;
     WEAPON_ORDER.forEach((id, i) => {
-      const x = startX + i * gap;
-      this.add.image(x, y, TEX.icon(id)).setDisplaySize(26, 26).setDepth(11);
+      const x = startX + i * MENU.weaponGap;
+      this.add.image(x, y - 10, TEX.icon(id)).setDisplaySize(26, 26).setDepth(11);
       this.add
-        .text(x, y + 20, WEAPONS[id].name, textStyle(10, PALETTE.inkFaint))
+        .text(x, y + 10, WEAPONS[id].name, textStyle(10, PALETTE.inkDim))
         .setOrigin(0.5)
         .setDepth(11);
     });
