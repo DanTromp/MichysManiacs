@@ -14,7 +14,7 @@
     "typecheck": "tsc --noEmit",
     "spike": "node tools/stage0/run-spike.mjs",
     "spike:json": "node tools/stage0/run-spike.mjs --json",
-    "feel": "node tools/feel.mjs",
+    "feel": "vite-node tools/feel.ts",
     "verify:release": "node tools/verify-release.mjs"
   },
   "dependencies": {
@@ -24,6 +24,7 @@
     "@types/node": "^26.4.1",
     "typescript": "^7.0.2",
     "vite": "^8.2.2",
+    "vite-node": "^6.0.0",
     "vite-plugin-singlefile": "^2.3.3",
     "vitest": "^4.1.11"
   }

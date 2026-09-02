@@ -312,7 +312,9 @@ describe('#9 surface-distance damage falloff applies to boxes, not just circles'
       { x: dist - MATERIALS.barrel.radius, y: 0 },
       spec
     );
-    expect(damageAt('barrel', dist)).toBeCloseTo(barrelSurface, 4);
+    expect(damageAt('barrel', dist)).toBeCloseTo(Math.min(MATERIALS.barrel.hp, barrelSurface), 4);
+    // ...and the surface model is still the one being applied, capped or not.
+    expect(barrelSurface).toBeGreaterThan(blastDamage({ x: 0, y: 0 }, { x: dist, y: 0 }, spec));
   });
 
   it('a pirate is a taller target than he is wide, and the model knows it', () => {

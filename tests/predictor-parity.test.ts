@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { Matter } from './helpers/matter';
 import { Simulation } from '../src/game/simulation';
 import { createRng } from '../src/core/rng';
-import { predictTrajectory, solveSling } from '../src/core/ballistics';
+import { predictTrajectory } from '../src/core/ballistics';
 import { SLING, UNIT, WEAPONS, PHYSICS, TURN, WORLD } from '../src/config/tuning';
 import { createArena, type Arena } from '../src/game/arena';
 
@@ -17,13 +17,6 @@ import { createArena, type Arena } from '../src/game/arena';
  *     mid-air, outside every slab, so the resting-contact path was never exercised);
  *  2. compare the predictor against live Matter, launch for launch.
  */
-
-const slingOpts = {
-  deadZonePx: SLING.deadZonePx,
-  maxDragPx: SLING.maxDragPx,
-  powerCurve: SLING.powerCurve,
-  invertDrag: SLING.invertDrag,
-};
 
 function makeSim(seed = 'predictor') {
   return new Simulation({ matter: Matter, rng: createRng(seed) });
