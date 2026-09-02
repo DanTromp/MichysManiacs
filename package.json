@@ -1,0 +1,30 @@
+{
+  "name": "michys-maniacs",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A local 2D turn-based pirate artillery game.",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "build:release": "tsc --noEmit && node tools/build-release.mjs",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit",
+    "spike": "node tools/stage0/run-spike.mjs",
+    "spike:json": "node tools/stage0/run-spike.mjs --json",
+    "feel": "node tools/feel.mjs",
+    "verify:release": "node tools/verify-release.mjs"
+  },
+  "dependencies": {
+    "phaser": "4.2.1"
+  },
+  "devDependencies": {
+    "@types/node": "^26.4.1",
+    "typescript": "^7.0.2",
+    "vite": "^8.2.2",
+    "vite-plugin-singlefile": "^2.3.3",
+    "vitest": "^4.1.11"
+  }
+}
