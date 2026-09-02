@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+# A newer push to the same branch supersedes an in-flight run.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: typecheck · test · release build
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Test
+        run: npm test
+
+      # `build:release` is what the player actually receives, and it has its own verifier
+      # baked in (single file, classic script, nothing fetched at runtime). Building it
+      # here is what stops a merge from silently breaking distribution.
+      - name: Build the single-file release
+        run: npm run build:release
+
+      - name: Check the release artifact is a single self-contained file
+        run: |
+          test -f release/PirateGame.html
+          test "$(find release -type f | wc -l)" -eq 1
+          ls -lh release/PirateGame.html
+
+      - name: Upload the release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PirateGame
+          path: release/PirateGame.html
+          if-no-files-found: error

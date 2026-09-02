@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { blastDamage, blastKnockback, blastT, applyDamage } from '../src/game/combat';
+import { blastDamage, blastKnockback, blastT, applyDamage, wavePush } from '../src/game/combat';
 import { WEAPONS, UNIT } from '../src/config/tuning';
 
 const spec = WEAPONS.cherryBomb.blast;
@@ -84,5 +84,37 @@ describe('damage application', () => {
 
   it('ignores negative damage', () => {
     expect(applyDamage(10, -5).hp).toBe(10);
+  });
+});
+
+describe('wave push direction', () => {
+  const spec = { pushX: 6.5, pushY: -3.2 };
+
+  it('"sweep" pushes along the front, wherever the victim is standing', () => {
+    expect(wavePush(100, 1, 1440, spec, 'sweep').x).toBeGreaterThan(0);
+    expect(wavePush(1300, 1, 1440, spec, 'sweep').x).toBeGreaterThan(0);
+    expect(wavePush(100, -1, 1440, spec, 'sweep').x).toBeLessThan(0);
+    expect(wavePush(1300, -1, 1440, spec, 'sweep').x).toBeLessThan(0);
+  });
+
+  it('"outward" pushes away from the middle, whichever way the front is going', () => {
+    expect(wavePush(100, 1, 1440, spec, 'outward').x).toBeLessThan(0);
+    expect(wavePush(1300, 1, 1440, spec, 'outward').x).toBeGreaterThan(0);
+    expect(wavePush(100, -1, 1440, spec, 'outward').x).toBeLessThan(0);
+    expect(wavePush(1300, -1, 1440, spec, 'outward').x).toBeGreaterThan(0);
+  });
+
+  it('always lifts, never presses down', () => {
+    for (const mode of ['sweep', 'outward'] as const) {
+      for (const x of [0, 400, 720, 1000, 1440]) {
+        expect(wavePush(x, 1, 1440, spec, mode).y).toBeLessThan(0);
+      }
+    }
+  });
+
+  it('the shipped mode is the one that was measured to trade evenly', () => {
+    // Changing this without re-running `npm run feel` is how the wave became a
+    // self-punishing trap the first time.
+    expect(WEAPONS.tidalWave.pushMode).toBe('sweep');
   });
 });

@@ -10,15 +10,20 @@
  */
 
 import Phaser from 'phaser';
-import { MATERIALS, TEAMS, UNIT, WEAPONS } from '../config/tuning';
+import { MATERIALS, TEAMS, UNIT, WEAPONS, WEAPON_ORDER, type WeaponId } from '../config/tuning';
 
 export const TEX = {
   pirate: (team: number) => `pirate-${team}`,
   crate: 'crate',
   barrel: 'barrel',
-  bomb: 'bomb',
+  /** Per-weapon projectile art, keyed off the weapon id. */
+  projectile: (weapon: WeaponId) => `proj-${weapon}`,
+  /** Per-weapon icon for the weapon bar. */
+  icon: (weapon: WeaponId) => `icon-${weapon}`,
+  bomb: 'proj-cherryBomb',
   skull: 'skull',
   spark: 'spark',
+  foam: 'foam',
 } as const;
 
 /**
@@ -42,9 +47,13 @@ export function ensurePlaceholderArt(scene: Phaser.Scene): void {
   for (const team of TEAMS) makePirate(scene, team.id, team.color, team.accent);
   makeCrate(scene);
   makeBarrel(scene);
-  makeBomb(scene);
+  makeCherryBomb(scene);
+  makeDynamite(scene);
+  makeBoulder(scene);
   makeSkull(scene);
   makeSpark(scene);
+  makeFoam(scene);
+  for (const id of WEAPON_ORDER) makeIcon(scene, id);
 }
 
 function draw(
@@ -149,10 +158,10 @@ function makeBarrel(scene: Phaser.Scene): void {
   });
 }
 
-function makeBomb(scene: Phaser.Scene): void {
+function makeCherryBomb(scene: Phaser.Scene): void {
   const r = WEAPONS.cherryBomb.radius;
   const d = r * 2 + 8;
-  draw(scene, TEX.bomb, d, d, (g) => {
+  draw(scene, TEX.projectile('cherryBomb'), d, d, (g) => {
     const cx = d / 2;
     const cy = d / 2 + 2;
     g.fillStyle(0x1c1c22, 1);
@@ -164,6 +173,145 @@ function makeBomb(scene: Phaser.Scene): void {
     g.lineBetween(cx + 2, cy - r, cx + 5, cy - r - 5);
     g.fillStyle(0xffcf5c, 1);
     g.fillCircle(cx + 6, cy - r - 6, 2.5);
+  });
+}
+
+/** A bundled stick of dynamite: red sticks, a band, and a lit fuse. */
+function makeDynamite(scene: Phaser.Scene): void {
+  const r = WEAPONS.dynamite.radius;
+  const d = r * 2 + 10;
+  draw(scene, TEX.projectile('dynamite'), d, d, (g) => {
+    const cx = d / 2;
+    const cy = d / 2 + 2;
+    g.fillStyle(0x8c2f2f, 1);
+    g.fillRoundedRect(cx - r, cy - r * 0.8, r * 2, r * 1.6, 3);
+    g.fillStyle(0xc4443f, 1);
+    g.fillRoundedRect(cx - r + 1.5, cy - r * 0.8 + 1.5, r * 2 - 3, r * 1.6 - 3, 2.5);
+    // Individual sticks.
+    g.lineStyle(1, 0x7a2626, 0.9);
+    g.lineBetween(cx - r * 0.33, cy - r * 0.7, cx - r * 0.33, cy + r * 0.7);
+    g.lineBetween(cx + r * 0.33, cy - r * 0.7, cx + r * 0.33, cy + r * 0.7);
+    // Binding.
+    g.fillStyle(0x3a2a1d, 1);
+    g.fillRect(cx - r, cy - 2, r * 2, 4);
+    // Fuse.
+    g.lineStyle(2, 0xb08040, 1);
+    g.lineBetween(cx, cy - r * 0.8, cx + 4, cy - r - 4);
+    g.fillStyle(0xffd166, 1);
+    g.fillCircle(cx + 5, cy - r - 5, 2.6);
+    g.fillStyle(0xfff3c4, 0.9);
+    g.fillCircle(cx + 5, cy - r - 5, 1.3);
+  });
+}
+
+/** A grey lump with facets, so its rotation reads as rolling. */
+function makeBoulder(scene: Phaser.Scene): void {
+  const r = WEAPONS.boulder.radius;
+  const d = r * 2 + 2;
+  draw(scene, TEX.projectile('boulder'), d, d, (g) => {
+    const c = d / 2;
+    g.fillStyle(0x4e565c, 1);
+    g.fillCircle(c, c, r);
+    g.fillStyle(0x6d777e, 1);
+    g.fillCircle(c, c, r - 1.5);
+    // Facets — the thing that makes the spin visible.
+    g.fillStyle(0x59636a, 1);
+    g.fillTriangle(c - r * 0.8, c - r * 0.2, c - r * 0.1, c - r * 0.85, c + r * 0.1, c - r * 0.1);
+    g.fillTriangle(c + r * 0.15, c + r * 0.15, c + r * 0.85, c - r * 0.1, c + r * 0.5, c + r * 0.7);
+    g.fillStyle(0x8b959c, 0.85);
+    g.fillCircle(c - r * 0.35, c - r * 0.4, r * 0.22);
+    g.lineStyle(1.5, 0x3b4247, 0.9);
+    g.strokeCircle(c, c, r - 1);
+  });
+}
+
+function makeFoam(scene: Phaser.Scene): void {
+  draw(scene, TEX.foam, 12, 12, (g) => {
+    g.fillStyle(0xffffff, 1);
+    g.fillCircle(6, 6, 6);
+    g.fillStyle(0xd8f3ff, 1);
+    g.fillCircle(4, 4, 3);
+  });
+}
+
+/**
+ * Weapon-bar icons, drawn at a fixed size so the bar is uniform regardless of how big the
+ * projectile itself is.
+ */
+function makeIcon(scene: Phaser.Scene, id: WeaponId): void {
+  const s = 30;
+  draw(scene, TEX.icon(id), s, s, (g) => {
+    const c = s / 2;
+    switch (id) {
+      case 'cherryBomb':
+        g.fillStyle(0x1c1c22, 1);
+        g.fillCircle(c, c + 2, 9);
+        g.fillStyle(0x3a3a46, 1);
+        g.fillCircle(c - 3, c - 1, 3);
+        g.lineStyle(2, 0xb08040, 1);
+        g.lineBetween(c + 2, c - 7, c + 6, c - 12);
+        g.fillStyle(0xffcf5c, 1);
+        g.fillCircle(c + 7, c - 13, 2.5);
+        break;
+
+      case 'dynamite':
+        g.fillStyle(0xc4443f, 1);
+        g.fillRoundedRect(c - 8, c - 5, 16, 13, 2);
+        g.fillStyle(0x3a2a1d, 1);
+        g.fillRect(c - 8, c, 16, 3);
+        g.lineStyle(2, 0xb08040, 1);
+        g.lineBetween(c, c - 5, c + 4, c - 11);
+        g.fillStyle(0xffd166, 1);
+        g.fillCircle(c + 5, c - 12, 2.4);
+        break;
+
+      case 'boulder':
+        g.fillStyle(0x4e565c, 1);
+        g.fillCircle(c, c + 1, 10);
+        g.fillStyle(0x6d777e, 1);
+        g.fillCircle(c, c + 1, 8.5);
+        g.fillStyle(0x59636a, 1);
+        g.fillTriangle(c - 7, c, c - 1, c - 7, c + 1, c);
+        g.fillStyle(0x8b959c, 0.9);
+        g.fillCircle(c - 3, c - 3, 2);
+        break;
+
+      case 'crates':
+        g.fillStyle(0x8a5a2b, 1);
+        g.fillRect(c - 10, c - 4, 12, 12);
+        g.fillStyle(0xa5712f, 1);
+        g.fillRect(c - 9, c - 3, 10, 10);
+        g.lineStyle(1.5, 0x6b4420, 1);
+        g.lineBetween(c - 9, c - 3, c + 1, c + 7);
+        g.fillStyle(0x8a5a2b, 1);
+        g.fillRect(c - 1, c - 9, 11, 11);
+        g.fillStyle(0xb87f38, 1);
+        g.fillRect(c, c - 8, 9, 9);
+        g.lineStyle(1.5, 0x6b4420, 1);
+        g.lineBetween(c, c - 8, c + 9, c + 1);
+        break;
+
+      case 'tidalWave': {
+        g.fillStyle(0x1d5d8a, 1);
+        g.fillRect(2, c + 3, s - 4, c - 4);
+        g.fillStyle(0x2f86bd, 1);
+        // A curling crest.
+        g.beginPath();
+        g.moveTo(2, c + 5);
+        g.lineTo(2, c - 4);
+        for (let x = 2; x <= s - 2; x += 2) {
+          g.lineTo(x, c - 4 + Math.sin((x / (s - 4)) * Math.PI * 1.4) * -6);
+        }
+        g.lineTo(s - 2, c + 5);
+        g.closePath();
+        g.fillPath();
+        g.fillStyle(0xa9e4ff, 1);
+        g.fillCircle(s - 8, c - 8, 3.2);
+        g.fillCircle(s - 13, c - 6, 2.2);
+        g.fillCircle(s - 4, c - 5, 2);
+        break;
+      }
+    }
   });
 }
 
@@ -187,7 +335,7 @@ function makeSpark(scene: Phaser.Scene): void {
 }
 
 /** Sprite display size for an entity kind, so collision boxes and art stay in sync. */
-export function spriteSize(kind: string): { w: number; h: number } {
+export function spriteSize(kind: string, weapon?: WeaponId): { w: number; h: number } {
   switch (kind) {
     case 'unit':
       return { w: 24 * UNIT.spriteScale, h: 38 * UNIT.spriteScale };
@@ -195,6 +343,13 @@ export function spriteSize(kind: string): { w: number; h: number } {
       return { w: MATERIALS.crate.width, h: MATERIALS.crate.height };
     case 'barrel':
       return { w: MATERIALS.barrel.radius * 2, h: MATERIALS.barrel.radius * 2 };
+    case 'projectile': {
+      const spec = weapon ? WEAPONS[weapon] : WEAPONS.cherryBomb;
+      // The art is drawn slightly larger than the collider so the fuse and highlights are
+      // readable; the collider is still what the physics and the aim line use.
+      const r = spec.kind === 'thrown' ? spec.radius : WEAPONS.cherryBomb.radius;
+      return { w: r * 2 + 6, h: r * 2 + 6 };
+    }
     default:
       return { w: 16, h: 16 };
   }

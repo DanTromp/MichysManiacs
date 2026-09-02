@@ -4,6 +4,14 @@
  * The Matter namespace is injected so this whole file runs headlessly in Node under
  * vitest. Nothing here touches Phaser or the DOM. The renderer observes this; it never
  * mutates it except through the documented action methods.
+ *
+ * Five weapons, deliberately five different code paths:
+ *
+ *   cherryBomb  detonate-on-impact           -> `onContact` queues a detonation
+ *   dynamite    bounce, detonate-at-rest     -> `updateProjectiles` settle detection
+ *   boulder     roll, damage-by-displacement -> the shove ledger
+ *   crates      click-to-place, validated    -> `placementAt` + a turn burst
+ *   tidalWave   global sweep, hits everyone  -> `activeWave`, stepped per frame
  */
 
 import {
@@ -14,10 +22,14 @@ import {
   MATERIALS,
   PHYSICS,
   SLING,
+  startingAmmo,
   TURN,
   UNIT,
   WEAPONS,
   WORLD,
+  type BlastTuning,
+  type ThrownWeapon,
+  type WavePushMode,
   type WeaponId,
 } from '../config/tuning';
 import {
@@ -29,12 +41,23 @@ import {
   type Vec2,
 } from '../core/matter';
 import type { Rng } from '../core/rng';
-import { predictTrajectory, solveSling, type Rect, type Trajectory } from '../core/ballistics';
-import { applyDamage, blastDamage, blastKnockback, type BlastSpec } from './combat';
+import { predictTrajectory, solveSling, clearOffsetAlong, type Rect, type Trajectory } from '../core/ballistics';
+import {
+  applyDamage,
+  blastDamage,
+  blastKnockback,
+  shoveDamage,
+  shoveImpulse,
+  wavePush,
+  type BlastSpec,
+} from './combat';
 import { createArena, validateArena, type Arena } from './arena';
 import { TurnController, type TurnHost } from './turn';
 
 export type EntityKind = 'unit' | 'crate' | 'barrel' | 'projectile' | 'terrain';
+
+/** Anything that can be the origin of a blast. Barrels are not weapons but explode alike. */
+export type BlastSource = WeaponId | 'barrel';
 
 export interface Entity {
   id: number;
@@ -48,13 +71,45 @@ export interface Entity {
   weapon?: WeaponId;
   ownerId?: number;
   fuse?: number;
+  /** Frames since the projectile was launched; drives arming and settle detection. */
+  age?: number;
+  /** Consecutive near-still frames, for `detonate: 'rest'` and `'never'`. */
+  stillFrames?: number;
+  /**
+   * Boulder only. Where each victim stood when this boulder first touched it. Damage is
+   * settled against these positions once the boulder stops.
+   */
+  shoveOrigins?: Map<number, Vec2>;
+}
+
+export interface WaveState {
+  /** Current x of the wave front. */
+  x: number;
+  /** +1 sweeps left-to-right. */
+  dir: 1 | -1;
+  /** Everything whose centre is at or below this y is caught. */
+  crestY: number;
+  /** The team that called it, which takes slightly less damage than everyone else. */
+  team: number;
 }
 
 export type SimEvent =
-  | { type: 'explosion'; x: number; y: number; radius: number; weapon: WeaponId }
+  | { type: 'explosion'; x: number; y: number; radius: number; source: BlastSource }
   | { type: 'damage'; entityId: number; amount: number; x: number; y: number; team: number }
-  | { type: 'death'; entityId: number; kind: EntityKind; team: number; x: number; y: number; cause: 'blast' | 'water' }
-  | { type: 'launch'; entityId: number; kind: 'move' | 'throw'; power: number }
+  | {
+      type: 'death';
+      entityId: number;
+      kind: EntityKind;
+      team: number;
+      x: number;
+      y: number;
+      cause: 'blast' | 'water' | 'smashed' | 'wave';
+    }
+  | { type: 'launch'; entityId: number; kind: 'move' | 'throw'; weapon?: WeaponId; power: number }
+  | { type: 'place'; entityId: number; x: number; y: number }
+  | { type: 'shove'; entityId: number; distance: number; x: number; y: number }
+  | { type: 'settle'; entityId: number; weapon: WeaponId; x: number; y: number }
+  | { type: 'wave'; stage: 'start' | 'end'; crestY: number; dir: 1 | -1 }
   | { type: 'phase'; phase: string }
   | { type: 'gameOver'; winner: number | null; draw: boolean };
 
@@ -69,6 +124,28 @@ export interface SimOptions {
 interface PendingDetonation {
   projectile: Entity;
   directHitEntityId?: number;
+}
+
+/** A prop that has been destroyed and owes the world an explosion a few frames from now. */
+interface PendingChainBlast {
+  at: Vec2;
+  frame: number;
+  blast: BlastTuning;
+  source: BlastSource;
+  originRadius: number;
+}
+
+export type PlacementRejection =
+  | 'ok'
+  | 'noAmmo'
+  | 'notYourTurn'
+  | 'outOfRange'
+  | 'outOfBounds'
+  | 'blocked';
+
+export interface PlacementCheck {
+  ok: boolean;
+  reason: PlacementRejection;
 }
 
 export class Simulation {
@@ -93,9 +170,31 @@ export class Simulation {
   private events: SimEvent[] = [];
   private quietFrames = new Map<number, number>();
   private pendingDetonations: PendingDetonation[] = [];
+  private pendingChain: PendingChainBlast[] = [];
   private frame = 0;
   /** Per-instance, so entity ids are reproducible from a seed. */
   private nextEntityId = 1;
+
+  /** Per-team inventories. In multiplayer both crews get identical loadouts. */
+  private ammo: Record<WeaponId, number>[] = [];
+  /**
+   * The weapon that opened a multi-shot burst, if any. While set, no other weapon may be
+   * used — otherwise placing one crate would buy you a free cherry bomb.
+   */
+  private burstWeapon: WeaponId | null = null;
+
+  private wave: WaveState | null = null;
+  private waveHit = new Set<number>();
+  /**
+   * Overridable purely so `npm run feel` can measure the alternative push rule against the
+   * shipped one. Gameplay never changes it; the default is the tuning value.
+   */
+  private wavePushMode: WavePushMode = WEAPONS.tidalWave.pushMode;
+
+  /** Measurement hook for tools/feel.ts. Not used by the game. */
+  setWavePushMode(mode: WavePushMode): void {
+    this.wavePushMode = mode;
+  }
 
   constructor(opts: SimOptions) {
     this.M = opts.matter;
@@ -103,6 +202,8 @@ export class Simulation {
     this.arena = opts.arena ?? createArena();
     validateArena(this.arena);
     assertWeaponsAreSafe();
+
+    this.ammo = [startingAmmo(), startingAmmo()];
 
     this.engine = this.M.Engine.create({
       enableSleeping: PHYSICS.enableSleeping,
@@ -137,6 +238,9 @@ export class Simulation {
           if (e.kind === 'unit' && !e.dead) alive.add(e.team);
         }
         return [...alive].sort();
+      },
+      onTurnStart: () => {
+        this.burstWeapon = null;
       },
     };
 
@@ -213,51 +317,56 @@ export class Simulation {
 
   private buildProps(): void {
     for (const prop of this.arena.props) {
-      if (prop.kind === 'crate') {
-        const m = MATERIALS.crate;
-        const body = this.M.Bodies.rectangle(prop.x, prop.y, m.width, m.height, {
-          label: 'crate',
-          friction: m.friction,
-          frictionStatic: m.frictionStatic,
-          restitution: m.restitution,
-          density: m.density,
-          frictionAir: m.frictionAir,
-          slop: 0.05,
-          sleepThreshold: PHYSICS.sleepThreshold,
-          collisionFilter: { category: CATEGORY.prop, mask: 0xffff, group: 0 },
-        });
-        this.addEntity({
-          id: this.nextEntityId++,
-          kind: 'crate',
-          body,
-          hp: m.hp,
-          maxHp: m.hp,
-          team: -1,
-          dead: false,
-        });
-      } else {
-        const m = MATERIALS.barrel;
-        const body = this.M.Bodies.circle(prop.x, prop.y, m.radius, {
-          label: 'barrel',
-          friction: m.friction,
-          frictionStatic: m.frictionStatic,
-          restitution: m.restitution,
-          density: m.density,
-          frictionAir: m.frictionAir,
-          sleepThreshold: PHYSICS.sleepThreshold,
-          collisionFilter: { category: CATEGORY.prop, mask: 0xffff, group: 0 },
-        });
-        this.addEntity({
-          id: this.nextEntityId++,
-          kind: 'barrel',
-          body,
-          hp: m.hp,
-          maxHp: m.hp,
-          team: -1,
-          dead: false,
-        });
-      }
+      if (prop.kind === 'crate') this.spawnCrate(prop.x, prop.y);
+      else this.spawnBarrel(prop.x, prop.y);
     }
+  }
+
+  private spawnCrate(x: number, y: number): Entity {
+    const m = MATERIALS.crate;
+    const body = this.M.Bodies.rectangle(x, y, m.width, m.height, {
+      label: 'crate',
+      friction: m.friction,
+      frictionStatic: m.frictionStatic,
+      restitution: m.restitution,
+      density: m.density,
+      frictionAir: m.frictionAir,
+      slop: 0.05,
+      sleepThreshold: PHYSICS.sleepThreshold,
+      collisionFilter: { category: CATEGORY.prop, mask: 0xffff, group: 0 },
+    });
+    return this.addEntity({
+      id: this.nextEntityId++,
+      kind: 'crate',
+      body,
+      hp: m.hp,
+      maxHp: m.hp,
+      team: -1,
+      dead: false,
+    });
+  }
+
+  private spawnBarrel(x: number, y: number): Entity {
+    const m = MATERIALS.barrel;
+    const body = this.M.Bodies.circle(x, y, m.radius, {
+      label: 'barrel',
+      friction: m.friction,
+      frictionStatic: m.frictionStatic,
+      restitution: m.restitution,
+      density: m.density,
+      frictionAir: m.frictionAir,
+      sleepThreshold: PHYSICS.sleepThreshold,
+      collisionFilter: { category: CATEGORY.prop, mask: 0xffff, group: 0 },
+    });
+    return this.addEntity({
+      id: this.nextEntityId++,
+      kind: 'barrel',
+      body,
+      hp: m.hp,
+      maxHp: m.hp,
+      team: -1,
+      dead: false,
+    });
   }
 
   // ---------------------------------------------------------------- queries
@@ -289,6 +398,35 @@ export class Simulation {
     );
   }
 
+  /** Live wave, for the renderer and for settle detection. Null when nothing is sweeping. */
+  get activeWave(): WaveState | null {
+    return this.wave;
+  }
+
+  /** The y of the tidal wave crest in this arena. Everything at or below it is caught. */
+  get waveCrestY(): number {
+    return this.arena.waterLine - WEAPONS.tidalWave.crestHeightPx;
+  }
+
+  ammoFor(team: number, weapon: WeaponId): number {
+    return this.ammo[team]?.[weapon] ?? 0;
+  }
+
+  /** Snapshot of a team's whole inventory, for the HUD. */
+  inventory(team: number): Record<WeaponId, number> {
+    return { ...(this.ammo[team] ?? startingAmmo()) };
+  }
+
+  /**
+   * Whether the active team could commit this weapon right now. Ammo, the turn rules and
+   * the multi-shot burst lock all have to agree.
+   */
+  canUseWeapon(weapon: WeaponId): boolean {
+    if (!this.turn.canFire()) return false;
+    if (this.burstWeapon !== null && this.burstWeapon !== weapon) return false;
+    return this.ammoFor(this.turn.team, weapon) > 0;
+  }
+
   /**
    * Current and maximum HP for a team.
    *
@@ -318,10 +456,21 @@ export class Simulation {
    * A body counts as settled when Matter says it is sleeping, or when it has been slower
    * than the settle threshold for enough consecutive frames. The second test is a
    * backstop: a body resting on a slope can creep below the sleep motion bias forever.
+   *
+   * A sweeping tidal wave also counts as "not settled" — the turn must not hand over
+   * while the wave is still crossing the map.
    */
   isWorldSettled(): boolean {
+    if (this.wave !== null) return false;
+    if (this.pendingChain.length > 0) return false;
     for (const e of this.entities.values()) {
       if (e.dead || e.body.isStatic) continue;
+      // Live ordnance is unfinished business, however still it looks. A weapon's own
+      // `restFrames` is deliberately allowed to differ from `TURN.settleFrames`, and a
+      // boulder (restFrames 30) was being declared settled by the world at 24 — so the
+      // turn handed over before its shove ledger was ever paid out, and the stone stayed
+      // in the world for the rest of the match blocking shots.
+      if (e.kind === 'projectile') return false;
       if (e.body.isSleeping) continue;
       const speed = Math.hypot(e.body.velocity.x, e.body.velocity.y);
       const quiet = this.quietFrames.get(e.id) ?? 0;
@@ -330,42 +479,99 @@ export class Simulation {
     return true;
   }
 
-  // ---------------------------------------------------------------- actions
+  // ---------------------------------------------------------------- aiming
 
-  /** Where a launch originates for the active unit, along the given direction. */
-  muzzle(unit: Entity, dir: Vec2): Vec2 {
+  /**
+   * Where a launch originates for the active unit, along the given direction.
+   *
+   * The offset is CLAMPED back so the projectile never spawns inside static terrain.
+   * Without that, a pirate stood against a wall throwing into it spawned ordnance up to
+   * `muzzleOffsetPx - UNIT.width/2 + radius` = 28px inside solid rock — well past the
+   * 12px half-thickness of a minimum-thickness slab. Matter, fighting a 15px/frame launch
+   * velocity while ejecting an overlapping body, then frequently ejected it out the FAR
+   * side, so the shot passed through the wall.
+   *
+   * The aim line was simultaneously telling the exact opposite story: the predictor
+   * correctly saw the overlap and reported a terrain impact at frame 0, i.e. a
+   * zero-length "blocked here" line. That divergence is worse for the Stage 4 AI than for
+   * a human — it would score the shot as blocked and then land the blast on the other
+   * side — so the clamp shares `clearOffsetAlong` with the predictor rather than
+   * reimplementing the geometry.
+   */
+  muzzle(unit: Entity, dir: Vec2, radius = WEAPONS.cherryBomb.radius): Vec2 {
+    const offset = this.muzzleOffset(unit, dir, radius);
     return {
-      x: unit.body.position.x + dir.x * SLING.muzzleOffsetPx,
-      y: unit.body.position.y + dir.y * SLING.muzzleOffsetPx,
+      x: unit.body.position.x + dir.x * offset,
+      y: unit.body.position.y + dir.y * offset,
     };
+  }
+
+  /** The clamped offset itself, so callers can tell a blocked direction from a clear one. */
+  private muzzleOffset(unit: Entity, dir: Vec2, radius: number): number {
+    return clearOffsetAlong(
+      { x: unit.body.position.x, y: unit.body.position.y },
+      dir,
+      SLING.muzzleOffsetPx,
+      radius,
+      this.terrainRects,
+      { allowance: SLING.muzzleOverlapAllowancePx }
+    );
   }
 
   /**
    * Resolve a drag into a preview. `drag` is anchor -> pointer, in world space.
    * Used for the aim line, and by the AI in a later stage.
+   *
+   * The velocity handed back here is exactly the velocity `performMove`/`performThrow`
+   * will hand to Matter, including the per-weapon `throwSpeedScale`, so the aim line and
+   * the shot can never disagree about what the drag meant.
    */
-  previewSling(mode: 'move' | 'throw', drag: Vec2): {
+  previewSling(
+    mode: 'move' | 'throw',
+    drag: Vec2,
+    weaponId: WeaponId = 'cherryBomb'
+  ): {
     solution: ReturnType<typeof solveSling>;
     trajectory: Trajectory;
     origin: Vec2;
+    /**
+     * True when terrain leaves no room to place the muzzle, and the throw would be
+     * refused. `performThrow` enforces it, so anything that scores shots from this preview
+     * — the renderer today, the Stage 4 AI later — sees exactly what the game will do.
+     */
+    blocked: boolean;
   } | null {
     const unit = this.activeUnit;
     if (!unit) return null;
 
+    const weapon = this.thrownWeapon(weaponId);
     const profile = mode === 'move' ? SLING.move : SLING.throw;
-    const solution = solveSling(drag, profile, {
+    const solved = solveSling(drag, profile, {
       deadZonePx: SLING.deadZonePx,
       maxDragPx: SLING.maxDragPx,
       powerCurve: SLING.powerCurve,
       invertDrag: SLING.invertDrag,
     });
 
+    const scale = mode === 'throw' ? weapon.throwSpeedScale : 1;
+    const solution =
+      scale === 1
+        ? solved
+        : {
+            ...solved,
+            velocity: { x: solved.velocity.x * scale, y: solved.velocity.y * scale },
+          };
+
     const dir = { x: Math.cos(solution.angleRad), y: Math.sin(solution.angleRad) };
-    const weapon = WEAPONS.cherryBomb;
+    const offset = mode === 'move' ? 0 : this.muzzleOffset(unit, dir, weapon.radius);
+    const blocked = mode === 'throw' && offset < SLING.minMuzzleClearancePx;
     const origin =
       mode === 'move'
         ? { x: unit.body.position.x, y: unit.body.position.y }
-        : this.muzzle(unit, dir);
+        : {
+            x: unit.body.position.x + dir.x * offset,
+            y: unit.body.position.y + dir.y * offset,
+          };
 
     const trajectory = predictTrajectory(origin, solution.velocity, {
       frictionAir: mode === 'move' ? UNIT.frictionAir : weapon.frictionAir,
@@ -377,13 +583,33 @@ export class Simulation {
         mode === 'move'
           ? { x: UNIT.width / 2, y: UNIT.height / 2 }
           : { x: weapon.radius, y: weapon.radius },
+      // A pirate is a box (box-vs-box inflation is exact); ordnance is a circle, whose
+      // Minkowski sum with a slab has rounded corners.
+      shape: mode === 'move' ? 'box' : 'circle',
+      // A thrown weapon's muzzle may legally graze terrain by up to the clamp's start-point
+      // allowance (a pirate flush against a wall lobbing something straight up). At the
+      // predictor's default resting tolerance those launches reported a terrain impact at
+      // frame 0 — a zero-length aim line with the blast circle drawn on the thrower — for
+      // shots the game fires happily. The two tolerances have to agree or the preview and
+      // the shot disagree, which is the whole thing `blocked` exists to prevent.
+      contactTolerance: mode === 'throw' ? SLING.muzzleOverlapAllowancePx : undefined,
       terrain: this.terrainRects,
       waterLine: this.arena.waterLine,
       stopAtImpact: AIM.stopAtImpact,
     });
 
-    return { solution, trajectory, origin };
+    return { solution, trajectory, origin, blocked };
   }
+
+  private thrownWeapon(id: WeaponId): ThrownWeapon {
+    const weapon = WEAPONS[id];
+    if (weapon.kind !== 'thrown') {
+      throw new Error(`${weapon.name} is not a thrown weapon`);
+    }
+    return weapon;
+  }
+
+  // ---------------------------------------------------------------- actions
 
   /** Fling the active unit. Throws if the turn rules forbid it. */
   performMove(drag: Vec2): void {
@@ -407,17 +633,31 @@ export class Simulation {
     });
   }
 
-  /** Throw the active unit's weapon. Throws if the turn rules forbid it. */
+  /** Throw one of the active unit's thrown weapons. Throws if the rules forbid it. */
   performThrow(drag: Vec2, weaponId: WeaponId = 'cherryBomb'): void {
     const unit = this.activeUnit;
     if (!unit) throw new Error('No active unit');
-    const preview = this.previewSling('throw', drag);
+    const weapon = this.thrownWeapon(weaponId);
+    if (!this.canUseWeapon(weaponId)) {
+      throw new Error(`${weapon.name} is not available this turn`);
+    }
+    const preview = this.previewSling('throw', drag, weaponId);
     if (!preview) throw new Error('No active unit');
     if (preview.solution.inDeadZone) return;
+    if (preview.blocked) {
+      // Terrain leaves nowhere to put the muzzle. Refusing costs nothing — no ammo, no
+      // turn — and is what the aim line has already been showing. The alternative was
+      // spawning ordnance inside a wall and letting the resolver decide which side of it
+      // to eject the shot from.
+      throw new Error(
+        `${weapon.name} cannot be thrown that way: there is no room between the pirate ` +
+          `and the terrain to release it`
+      );
+    }
 
     this.turn.beginAction();
+    this.spendAmmo(unit.team, weaponId);
 
-    const weapon = WEAPONS[weaponId];
     const body = this.M.Bodies.circle(preview.origin.x, preview.origin.y, weapon.radius, {
       label: 'projectile',
       restitution: weapon.restitution,
@@ -439,6 +679,9 @@ export class Simulation {
       weapon: weaponId,
       ownerId: unit.id,
       fuse: weapon.fuseFrames,
+      age: 0,
+      stillFrames: 0,
+      shoveOrigins: weapon.shove ? new Map() : undefined,
     });
 
     this.M.Body.setVelocity(body, preview.solution.velocity);
@@ -447,12 +690,129 @@ export class Simulation {
       type: 'launch',
       entityId: projectile.id,
       kind: 'throw',
+      weapon: weaponId,
       power: preview.solution.power,
     });
   }
 
+  /**
+   * Is this a legal spot for a crate? The renderer calls this every frame to decide
+   * between a ghost crate and the invalid-placement cursor, and `placeCrate` calls it
+   * again before committing — the UI is never the authority.
+   */
+  placementAt(pos: Vec2): PlacementCheck {
+    const weapon = WEAPONS.crates;
+    const unit = this.activeUnit;
+    if (!unit || !this.turn.canFire()) return { ok: false, reason: 'notYourTurn' };
+    if (this.burstWeapon !== null && this.burstWeapon !== 'crates') {
+      return { ok: false, reason: 'notYourTurn' };
+    }
+    if (this.ammoFor(unit.team, 'crates') <= 0) return { ok: false, reason: 'noAmmo' };
+
+    const range = Math.hypot(pos.x - unit.body.position.x, pos.y - unit.body.position.y);
+    if (range > weapon.maxRangePx) return { ok: false, reason: 'outOfRange' };
+
+    const halfW = MATERIALS.crate.width / 2 + weapon.clearancePx;
+    const halfH = MATERIALS.crate.height / 2 + weapon.clearancePx;
+    if (
+      pos.x - halfW < 0 ||
+      pos.x + halfW > this.arena.width ||
+      pos.y - halfH < 0 ||
+      // A crate dropped into the sea is just a wasted crate.
+      pos.y + halfH > this.arena.waterLine
+    ) {
+      return { ok: false, reason: 'outOfBounds' };
+    }
+
+    for (const slab of this.arena.terrain) {
+      if (
+        pos.x + halfW > slab.x &&
+        pos.x - halfW < slab.x + slab.width &&
+        pos.y + halfH > slab.y &&
+        pos.y - halfH < slab.y + slab.height
+      ) {
+        return { ok: false, reason: 'blocked' };
+      }
+    }
+
+    for (const e of this.liveEntities) {
+      if (e.body.isStatic) continue;
+      const b = e.body.bounds;
+      if (
+        pos.x + halfW > b.min.x &&
+        pos.x - halfW < b.max.x &&
+        pos.y + halfH > b.min.y &&
+        pos.y - halfH < b.max.y
+      ) {
+        return { ok: false, reason: 'blocked' };
+      }
+    }
+
+    return { ok: true, reason: 'ok' };
+  }
+
+  /**
+   * Place one crate. A crate weapon action is worth `burst` placements, so the turn
+   * extends until they are spent or the player ends the turn early.
+   */
+  placeCrate(pos: Vec2): Entity {
+    const unit = this.activeUnit;
+    if (!unit) throw new Error('No active unit');
+    const check = this.placementAt(pos);
+    if (!check.ok) throw new Error(`Cannot place a crate here: ${check.reason}`);
+
+    const weapon = WEAPONS.crates;
+    // The burst is only honoured on the first sub-action, so it has to be trimmed to the
+    // stock on hand here — otherwise a team with two crates left would be handed three
+    // placements and left staring at a cursor that could never be satisfied.
+    const burst = Math.min(weapon.burst, this.ammoFor(unit.team, 'crates'));
+    this.turn.beginAction(burst);
+    this.burstWeapon = 'crates';
+    this.spendAmmo(unit.team, 'crates');
+
+    const crate = this.spawnCrate(pos.x, pos.y);
+    this.resetQuiet(crate.id);
+    this.events.push({ type: 'place', entityId: crate.id, x: pos.x, y: pos.y });
+    return crate;
+  }
+
+  /**
+   * TIDAL WAVE. No aiming: it sweeps the low ground and hits everyone, the caster's own
+   * crew included. It starts at the active unit's side of the map and travels away from
+   * him, so the crew he shoves towards the middle is his own.
+   */
+  performTidalWave(): void {
+    const unit = this.activeUnit;
+    if (!unit) throw new Error('No active unit');
+    if (!this.canUseWeapon('tidalWave')) {
+      throw new Error('Tidal Wave is not available this turn');
+    }
+
+    this.turn.beginAction();
+    this.spendAmmo(unit.team, 'tidalWave');
+
+    const weapon = WEAPONS.tidalWave;
+    const dir: 1 | -1 = unit.body.position.x < this.arena.width / 2 ? 1 : -1;
+    const crestY = this.waveCrestY;
+    this.waveHit.clear();
+    this.wave = {
+      x: dir === 1 ? -weapon.crestHeightPx : this.arena.width + weapon.crestHeightPx,
+      dir,
+      crestY,
+      team: unit.team,
+    };
+    this.events.push({ type: 'wave', stage: 'start', crestY, dir });
+  }
+
   endTurnEarly(): void {
     this.turn.endTurnEarly();
+  }
+
+  private spendAmmo(team: number, weapon: WeaponId): void {
+    const store = this.ammo[team];
+    if (!store) return;
+    if (store[weapon] === Infinity) return;
+    store[weapon] = Math.max(0, store[weapon] - 1);
   }
 
   // ---------------------------------------------------------------- stepping
@@ -476,7 +836,9 @@ export class Simulation {
     this.M.Engine.update(this.engine, FIXED_DT_MS);
 
     this.resolvePendingDetonations();
-    this.updateFuses();
+    this.resolveChainBlasts();
+    this.stepWave();
+    this.updateProjectiles();
     this.updateQuietFrames();
     this.cullDrowned();
 
@@ -506,13 +868,38 @@ export class Simulation {
     }
   }
 
-  private updateFuses(): void {
+  /**
+   * Ages every projectile and resolves the ones whose rule says it is time.
+   *
+   *  - `impact` weapons are resolved by `onContact`; here they only ever hit their fuse.
+   *  - `rest` weapons (dynamite) detonate once they have armed and then stopped moving.
+   *    That is the whole weapon: it may bounce as far as it likes first.
+   *  - `never` weapons (boulder) do the same, but settle their shove ledger instead of
+   *    exploding.
+   */
+  private updateProjectiles(): void {
     for (const e of this.entities.values()) {
-      if (e.kind !== 'projectile' || e.dead || e.fuse === undefined) continue;
-      e.fuse--;
-      if (e.fuse <= 0 && !this.pendingDetonations.some((pending) => pending.projectile.id === e.id)) {
-        this.pendingDetonations.push({ projectile: e });
-      }
+      if (e.kind !== 'projectile' || e.dead) continue;
+      const weapon = this.thrownWeapon(e.weapon ?? 'cherryBomb');
+
+      e.age = (e.age ?? 0) + 1;
+      if (e.fuse !== undefined) e.fuse--;
+
+      const speed = Math.hypot(e.body.velocity.x, e.body.velocity.y);
+      if (speed > TURN.settleSpeed) e.stillFrames = 0;
+      else e.stillFrames = (e.stillFrames ?? 0) + 1;
+
+      const alreadyQueued = this.pendingDetonations.some((p) => p.projectile.id === e.id);
+      if (alreadyQueued) continue;
+
+      const fuseOut = (e.fuse ?? Infinity) <= 0;
+      const armed = e.age >= weapon.armFrames;
+      const atRest =
+        weapon.detonate !== 'impact' &&
+        armed &&
+        ((e.stillFrames ?? 0) >= weapon.restFrames || e.body.isSleeping);
+
+      if (fuseOut || atRest) this.pendingDetonations.push({ projectile: e });
     }
   }
 
@@ -524,23 +911,30 @@ export class Simulation {
       const entity = this.bodyToEntity.get(self.id);
       if (!entity || entity.kind !== 'projectile' || entity.dead) continue;
 
-      const weapon = WEAPONS[entity.weapon ?? 'cherryBomb'];
-      if (!weapon.detonateOnImpact) continue;
-
-      // Don't detonate on the thrower while the bomb is still clearing his body.
+      const weapon = this.thrownWeapon(entity.weapon ?? 'cherryBomb');
       const otherEntity = this.bodyToEntity.get(other.id);
-      const framesSinceLaunch = weapon.fuseFrames - (entity.fuse ?? 0);
-      if (
-        otherEntity &&
+
+      // Don't resolve on the thrower while the ordnance is still clearing his body.
+      const ownGrace =
+        otherEntity !== undefined &&
         otherEntity.id === entity.ownerId &&
-        framesSinceLaunch < weapon.ownerGraceFrames
-      ) {
+        (entity.age ?? 0) < weapon.ownerGraceFrames;
+      if (ownGrace) continue;
+
+      if (weapon.shove) {
+        this.recordShove(entity, weapon, otherEntity);
         continue;
       }
 
+      if (!weapon.detonate || weapon.detonate !== 'impact') continue;
+
       const queued = this.pendingDetonations.find((pending) => pending.projectile.id === entity.id);
       if (queued) {
-        if (queued.directHitEntityId === undefined && otherEntity && otherEntity.id !== entity.ownerId) {
+        if (
+          queued.directHitEntityId === undefined &&
+          otherEntity &&
+          otherEntity.id !== entity.ownerId
+        ) {
           queued.directHitEntityId = otherEntity.id;
         }
         continue;
@@ -551,6 +945,73 @@ export class Simulation {
           otherEntity && otherEntity.id !== entity.ownerId ? otherEntity.id : undefined,
       });
     }
+  }
+
+  /**
+   * A boulder has touched something. Note where the victim was standing (once — the first
+   * touch is what the damage is measured from), shove it along, and smash straight through
+   * crates and barrels if it is still moving fast enough.
+   */
+  private recordShove(boulder: Entity, weapon: ThrownWeapon, victim: Entity | undefined): void {
+    const shove = weapon.shove;
+    if (!shove || !victim || victim.dead || victim.body.isStatic) return;
+    if (victim.kind === 'projectile') return;
+
+    const speed = Math.hypot(boulder.body.velocity.x, boulder.body.velocity.y);
+    if (speed < TURN.settleSpeed) return;
+
+    const ledger = boulder.shoveOrigins;
+    if (ledger && !ledger.has(victim.id)) {
+      ledger.set(victim.id, { x: victim.body.position.x, y: victim.body.position.y });
+    }
+
+    addClampedVelocity(
+      this.M,
+      victim.body,
+      shoveImpulse(boulder.body.position, victim.body.position, speed, shove),
+      PHYSICS.maxSpeed
+    );
+    this.resetQuiet(victim.id);
+
+    // The boulder's other identity: it clears cover by going *through* it, in a line,
+    // rather than by blowing it up in a circle.
+    const smashable = victim.kind === 'crate' || victim.kind === 'barrel';
+    if (smashable && speed >= shove.smashSpeed) this.destroyProp(victim, 'smashed');
+  }
+
+  /**
+   * Settle a boulder's ledger: everything it touched takes damage proportional to how far
+   * it ended up from where it was first struck. Victims that drowned on the way are
+   * already dead and are skipped — the water got there first, which is the point.
+   */
+  private resolveShoveLedger(boulder: Entity): void {
+    const weapon = this.thrownWeapon(boulder.weapon ?? 'boulder');
+    const shove = weapon.shove;
+    const ledger = boulder.shoveOrigins;
+    if (!shove || !ledger) return;
+
+    for (const [victimId, from] of ledger) {
+      const victim = this.entities.get(victimId);
+      if (!victim || victim.dead) continue;
+      const distance = Math.hypot(
+        victim.body.position.x - from.x,
+        victim.body.position.y - from.y
+      );
+      const dmg = shoveDamage(distance, shove);
+      this.events.push({
+        type: 'shove',
+        entityId: victimId,
+        distance,
+        x: victim.body.position.x,
+        y: victim.body.position.y,
+      });
+      if (dmg <= 0) continue;
+      // 'smashed', not 'blast': nothing exploded. A boulder that bowls a crate along
+      // until it comes apart is the same kind of kill as one that rolls straight
+      // through it, and the renderer should not draw a fireball for either.
+      this.applyHit(victim, dmg, 'smashed');
+    }
+    ledger.clear();
   }
 
   /**
@@ -565,24 +1026,45 @@ export class Simulation {
     for (const pending of queue) {
       const { projectile, directHitEntityId } = pending;
       if (projectile.dead) continue;
-      const weapon = WEAPONS[projectile.weapon ?? 'cherryBomb'];
+      const weaponId = projectile.weapon ?? 'cherryBomb';
+      const weapon = this.thrownWeapon(weaponId);
       const origin = { x: projectile.body.position.x, y: projectile.body.position.y };
+
+      if (weapon.shove) this.resolveShoveLedger(projectile);
+
       this.removeEntity(projectile);
-      this.explode(
-        origin,
-        weapon.blast,
-        projectile.weapon ?? 'cherryBomb',
-        weapon.radius,
-        directHitEntityId
-      );
+      this.events.push({ type: 'settle', entityId: projectile.id, weapon: weaponId, ...origin });
+
+      if (weapon.blast) {
+        this.explode(origin, weapon.blast, weaponId, weapon.radius, directHitEntityId);
+      }
     }
   }
 
-  /** Public so later weapons (and barrel chain reactions) can reuse it. */
+  /**
+   * Chain reactions. A barrel caught in a blast does not go off in the same instant — it
+   * is queued a few frames later, so a chain reads as a chain rather than as one
+   * simultaneous bang, and so `explode()` never recurses into itself.
+   *
+   * Termination is structural: a barrel is dead before it is queued, and a dead prop is
+   * never queued again. `BLAST.maxChainDepth` bounds the work per frame regardless.
+   */
+  private resolveChainBlasts(): void {
+    if (this.pendingChain.length === 0) return;
+    const due = this.pendingChain.filter((c) => c.frame <= this.frame);
+    if (due.length === 0) return;
+    this.pendingChain = this.pendingChain.filter((c) => c.frame > this.frame);
+
+    for (const blast of due.slice(0, BLAST.maxChainDepth)) {
+      this.explode(blast.at, blast.blast, blast.source, blast.originRadius);
+    }
+  }
+
+  /** Public so weapons, props and tests can all reuse the one blast implementation. */
   explode(
     origin: Vec2,
     blast: BlastSpec,
-    weapon: WeaponId,
+    source: BlastSource,
     originRadius = 0,
     directHitEntityId?: number
   ): void {
@@ -591,7 +1073,7 @@ export class Simulation {
       x: origin.x,
       y: origin.y,
       radius: blast.radius,
-      weapon,
+      source,
     });
 
     // Snapshot: applying damage can kill entities mid-loop.
@@ -613,30 +1095,71 @@ export class Simulation {
 
       if (e.kind === 'projectile') continue;
 
+      const direct = directHitEntityId === e.id;
+
+      // "Destroyed by any hit, no explosion of their own" — for barrels, read "no
+      // explosion of their own until they go off, which they very much do".
+      if (direct && (e.kind === 'crate' || e.kind === 'barrel')) {
+        const material = e.kind === 'crate' ? MATERIALS.crate : MATERIALS.barrel;
+        if (material.destroyedByDirectHit) {
+          this.destroyProp(e, 'blast');
+          continue;
+        }
+      }
+
       // Friendly fire is fully on, exactly as in the original.
       const damagePoint = this.damagePoint(origin, e, originRadius);
-      const dmg =
-        directHitEntityId === e.id ? blast.maxDamage : blastDamage(origin, damagePoint, blast);
+      const dmg = direct ? blast.maxDamage : blastDamage(origin, damagePoint, blast);
       if (dmg <= 0) continue;
-      const result = applyDamage(e.hp, dmg);
-      e.hp = result.hp;
-      this.events.push({
-        type: 'damage',
-        entityId: e.id,
-        amount: result.applied,
-        x: pos.x,
-        y: pos.y,
-        team: e.team,
-      });
-      if (result.died) this.kill(e, 'blast');
+      this.applyHit(e, dmg, 'blast');
     }
   }
 
+  /** Damage anything, and route props through the destruction path so barrels chain. */
+  private applyHit(e: Entity, amount: number, cause: 'blast' | 'wave' | 'smashed'): void {
+    const result = applyDamage(e.hp, amount);
+    e.hp = result.hp;
+    this.events.push({
+      type: 'damage',
+      entityId: e.id,
+      amount: result.applied,
+      x: e.body.position.x,
+      y: e.body.position.y,
+      team: e.team,
+    });
+    if (!result.died) return;
+    if (e.kind === 'crate' || e.kind === 'barrel') this.destroyProp(e, cause);
+    else this.kill(e, cause);
+  }
+
+  /**
+   * Destroy a placed prop. Crates simply break; barrels are gunpowder, and queue a blast
+   * of their own a few frames later — which is what makes a line of barrels worth aiming
+   * at, and what makes standing beside one a mistake.
+   */
+  private destroyProp(e: Entity, cause: 'blast' | 'water' | 'smashed' | 'wave'): void {
+    if (e.dead) return;
+    if (e.kind === 'barrel') {
+      this.pendingChain.push({
+        at: { x: e.body.position.x, y: e.body.position.y },
+        frame: this.frame + MATERIALS.barrel.chainDelayFrames,
+        blast: MATERIALS.barrel.blast,
+        source: 'barrel',
+        originRadius: MATERIALS.barrel.radius,
+      });
+    }
+    this.kill(e, cause);
+  }
+
   private damagePoint(origin: Vec2, entity: Entity, originRadius: number): Vec2 {
-    const circleRadius =
-      entity.body.circleRadius ??
-      (entity.kind === 'barrel' ? MATERIALS.barrel.radius : undefined);
-    if (circleRadius !== undefined) {
+    // Matter's `Bodies.rectangle` sets `circleRadius` to 0, NOT undefined, so a `??` here
+    // silently sent every box body down the circle branch with radius 0 — which collapses
+    // to plain centre-distance falloff and made the AABB branch below dead code. Units
+    // and crates were consequently under-damaged at range (~18% at mid radius
+    // horizontally, more vertically, where the half-extent is 15 and not 10) while
+    // barrels, being genuine circles, quietly got the intended surface-distance model.
+    const circleRadius = entity.body.circleRadius;
+    if (circleRadius !== undefined && circleRadius > 0) {
       const dx = origin.x - entity.body.position.x;
       const dy = origin.y - entity.body.position.y;
       const dist = Math.hypot(dx, dy);
@@ -667,12 +1190,68 @@ export class Simulation {
     };
   }
 
+  /**
+   * Advance the tidal wave one frame. Everything whose centre is at or below the crest
+   * takes damage the moment the front reaches it — your own crew included, at only one
+   * point less. High ground is completely safe, which is the entire decision.
+   */
+  private stepWave(): void {
+    const wave = this.wave;
+    if (!wave) return;
+
+    const weapon = WEAPONS.tidalWave;
+    wave.x += wave.dir * weapon.sweepSpeed;
+
+    for (const e of this.liveEntities) {
+      if (e.body.isStatic || this.waveHit.has(e.id)) continue;
+      if (e.body.position.y < wave.crestY) continue;
+      const reached =
+        wave.dir === 1 ? e.body.position.x <= wave.x : e.body.position.x >= wave.x;
+      if (!reached) continue;
+
+      this.waveHit.add(e.id);
+      addClampedVelocity(
+        this.M,
+        e.body,
+        wavePush(e.body.position.x, wave.dir, this.arena.width, weapon, this.wavePushMode),
+        PHYSICS.maxSpeed
+      );
+      this.resetQuiet(e.id);
+
+      if (e.kind !== 'unit') continue;
+      // Props are tumbled, not destroyed. Obliterating them would set off every barrel on
+      // the low ground, which dwarfs the wave's designed 23/24 and — because the front
+      // reaches the caster's own crew BEFORE their barrels, and the enemy's barrels before
+      // their crew — reliably killed the caster's own pirate while the enemy's survived.
+      // Measured both ways in docs/decisions/0004-weapon-identity.md. Water soaking
+      // gunpowder rather than igniting it is also the less silly reading.
+      const amount = e.team === wave.team ? weapon.ownDamage : weapon.damage;
+      this.applyHit(e, amount, 'wave');
+    }
+
+    const done =
+      wave.dir === 1
+        ? wave.x > this.arena.width + weapon.crestHeightPx
+        : wave.x < -weapon.crestHeightPx;
+    if (done) {
+      this.events.push({ type: 'wave', stage: 'end', crestY: wave.crestY, dir: wave.dir });
+      this.wave = null;
+      this.waveHit.clear();
+    }
+  }
+
   private cullDrowned(): void {
     for (const e of this.liveEntities) {
       if (e.body.isStatic) continue;
       if (e.body.position.y < this.arena.waterLine) continue;
       // Water is instant death, and bottomless. Culling also guards the original game's
       // "anchor falls forever so the turn never ends" bug.
+      if (e.kind === 'projectile') {
+        const weapon = this.thrownWeapon(e.weapon ?? 'cherryBomb');
+        // A boulder that rolls into the sea still owes damage for everyone it bowled
+        // over on the way, and that ledger has to be settled before it is removed.
+        if (weapon.shove) this.resolveShoveLedger(e);
+      }
       this.kill(e, 'water');
     }
   }
@@ -680,12 +1259,35 @@ export class Simulation {
   /**
    * Last-resort settlement, used only when a resolve phase hits its timeout.
    *
-   * Anything past the cull line is unrecoverable and is drowned; anything else still
-   * moving is stopped. This exists so the game-over check never runs against a world with
-   * bodies still in flight — otherwise a team could be declared the winner while its last
-   * pirate is still falling towards the water.
+   * Everything that still owes the world something is made to pay up first: a wave still
+   * crossing is run to the far edge, live ordnance is resolved where it lies, and queued
+   * chain blasts go off. Only then is anything still moving stopped.
+   *
+   * Resolving the ordnance matters more than it looks. Abandoning a live projectile here
+   * would leave a boulder's shove ledger unsettled (so a pirate who had just been bowled
+   * across the beach would take no damage at all) and would leave its body in the world
+   * permanently, blocking shots and absorbing explosions for the rest of the match.
+   *
+   * This exists so the game-over check never runs against a world with bodies still in
+   * flight — otherwise a team could be declared the winner while its last pirate is still
+   * falling towards the water.
    */
   forceSettle(): void {
+    while (this.wave !== null) this.stepWave();
+
+    for (const e of this.liveEntities) {
+      if (e.kind !== 'projectile') continue;
+      if (this.pendingDetonations.some((p) => p.projectile.id === e.id)) continue;
+      this.pendingDetonations.push({ projectile: e });
+    }
+    this.resolvePendingDetonations();
+
+    for (let guard = 0; this.pendingChain.length > 0 && guard < BLAST.maxChainDepth; guard++) {
+      const due = this.pendingChain.splice(0, BLAST.maxChainDepth);
+      for (const c of due) this.explode(c.at, c.blast, c.source, c.originRadius);
+    }
+    this.pendingChain = [];
+
     for (const e of this.liveEntities) {
       if (e.body.isStatic) continue;
       if (e.body.position.y >= WORLD.cullLine) {
@@ -699,7 +1301,7 @@ export class Simulation {
     }
   }
 
-  private kill(e: Entity, cause: 'blast' | 'water'): void {
+  private kill(e: Entity, cause: 'blast' | 'water' | 'smashed' | 'wave'): void {
     if (e.dead) return;
     const x = e.body.position.x;
     const y = e.body.position.y;

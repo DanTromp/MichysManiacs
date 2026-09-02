@@ -15,11 +15,20 @@ Companion pack, also CC0, available for later stages:
 Any placeholder shapes currently in the game are generated procedurally in code and are
 original to this repository.
 
+## Audio
+
+All sound effects are **synthesised at runtime** from oscillators and noise buffers
+(`src/audio/sfx.ts`). No audio assets are used, sampled or bundled. This is partly a
+licensing convenience and mostly a technical necessity: the release is a single HTML file
+opened from `file://`, where `fetch` and `decodeAudioData` on a local asset both fail.
+
 ## Code
 
 - **Phaser 4.2.1** — MIT. https://phaser.io
 - **matter-js 0.20.0** — MIT, vendored inside Phaser.
-- **Vite**, **Vitest**, **TypeScript**, **vite-plugin-singlefile** — MIT.
+- **Vite**, **Vitest**, **vite-node**, **TypeScript**, **vite-plugin-singlefile** — MIT.
+- **Playwright** — Apache-2.0. Used only by `npm run verify:release`, and deliberately
+  *not* a repository dependency.
 
 ## Design
 

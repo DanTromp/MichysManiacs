@@ -20,7 +20,7 @@ npm run dev            # http://localhost:5173
 Or build the thing you can actually give someone:
 
 ```
-npm run build:release  # -> release/PirateGame.html   (1.34 MB, no server needed)
+npm run build:release  # -> release/PirateGame.html   (1.38 MB, no server needed)
 ```
 
 Copy `PirateGame.html` anywhere and double-click it.
@@ -30,46 +30,69 @@ Copy `PirateGame.html` anywhere and double-click it.
 | | |
 |---|---|
 | **drag & release** | pull away from your pirate — the further you pull, the harder he goes |
-| `space` | arm the sling (move) |
-| `1` | arm the cherry bomb |
+| `1`–`5` | pick a weapon (or click it in the bar) |
+| `space` | forget the weapon, just sling yourself |
 | `tab` | switch to your other pirate (before you act) |
 | `enter` | end your turn |
-| right-click / `esc` | cancel a drag |
+| `m` | mute |
+| right-click / `esc` | cancel |
 | `R` | rematch, once the game is over |
 
 ### The rule
 
 **One free throw to move → one weapon action → your turn ends.**
 You cannot move after you have fired. This is enforced by the simulation, not the UI.
+(Crates are the one documented exception: one action places three, and the turn extends
+until they are spent — but firing still costs you your move.)
+
+### The five weapons
+
+| | | |
+|---|---|---|
+| **Cherry bomb** | unlimited | Explodes on impact. Stops exactly where the aim line says. |
+| **Dynamite** | 3 | **Bounces**, and goes off when it comes to *rest*. Biggest blast in the game. Throw it past cover. |
+| **Boulder** | 3 | **Rolls.** No explosion at all — damage scales with how far it shoves you, so the real kill is the water. |
+| **Crates** | 6 | Place three solid, stackable, destructible boxes. The only defensive item. |
+| **Tidal wave** | 1 | Sweeps the low ground and hits **everyone**, your own crew included. High platforms are safe. |
+
+Gunpowder barrels lying around the arena chain-explode when caught in any blast, and crates
+break on any direct hit. Both are worth aiming at.
 
 ## Current state
 
-Stages 0 and 1 of the [plan](docs/DESIGN.md) are done.
+Stages 0–3 of the [plan](docs/DESIGN.md) are done: **there is a complete, playable
+two-player game.**
 
 - **Stage 0 — physics gate: GO.** Phaser 4's vendored Matter was measured against every
   stacking, sleeping, tunnelling and determinism criterion before any game code was
-  written. Numbers and reasoning: [docs/decisions/0001-physics-engine.md](docs/decisions/0001-physics-engine.md).
-- **Stage 1 — the turn loop.** One arena, two pirates per crew, slingshot movement with a
-  predictive aim line, cherry bombs with blast falloff and knockback, 28 HP, water is
-  instant death, hot-seat two-player, last crew standing wins.
+  written: [docs/decisions/0001-physics-engine.md](docs/decisions/0001-physics-engine.md).
+- **Stage 1 — the turn loop.** Slingshot movement with a predictive aim line, cherry bombs,
+  28 HP, water is instant death, hot-seat two-player, last crew standing wins.
+- **Stage 2 — combat feel.** Dynamite, boulder, crates; barrel chain reactions; crate
+  destruction. Every number measured rather than guessed:
+  [docs/decisions/0004-weapon-identity.md](docs/decisions/0004-weapon-identity.md).
+- **Stage 3 — a complete game.** Tidal wave, weapon selection UI with live ammo, HUD,
+  menu, instructions, rematch, sound.
 
 Knockback is clamped rather than applied as a force, so blasts cannot stack past the speed
 ceiling: [docs/decisions/0003-impulse-clamping.md](docs/decisions/0003-impulse-clamping.md).
+The aim line's agreement with the real solver is now measured in CI, not assumed:
+[docs/decisions/0005-predictor-resting-contact.md](docs/decisions/0005-predictor-resting-contact.md).
 
-Not built yet: the other four weapons, the AI, sound, menus. See `docs/DESIGN.md` for
-stages 2–5.
-
+Not built yet: the AI (Stage 4). See `docs/DESIGN.md`.
 ## Layout
 
 ```
 src/config/tuning.ts     every physics and weapon number, in one place
 src/core/                rng, ballistics, Matter bindings — no game rules
 src/game/                arena, turn machine, combat, simulation — no rendering
-src/scenes/              Phaser rendering, input, camera, HUD
+src/scenes/              Phaser scenes: menu, instructions, arena
 src/render/              art pipeline (procedural placeholders for now)
+src/ui/                  the wood-and-paper button and panel kit
+src/audio/               procedural WebAudio — nothing to fetch under file://
 tools/stage0/            the physics gate harness
-tools/                   feel profiler, release build + browser smoke test
-tests/                   113 tests, all headless
+tools/                   feel bench, release build + full-match browser smoke test
+tests/                   174 tests, all headless
 docs/decisions/          why things are the way they are
 ```
 
@@ -93,9 +116,9 @@ so the whole game logic runs headlessly under vitest.
 | `npm test` | full test suite, including the Stage 0 physics gate |
 | `npm run typecheck` | TypeScript, strict |
 | `npm run spike` | re-run the physics gate and print the measured numbers |
-| `npm run feel` | print the slingshot response curve (range, apex, hang time) |
+| `npm run feel` | measure the slingshot curve AND every weapon: carry, bounces, shove, chains |
 | `npm run build:release` | build and validate `release/PirateGame.html` |
-| `npm run verify:release` | open the built file from `file://` in a real browser and play a turn |
+| `npm run verify:release` | open the built file from `file://` in a real browser and play a whole match |
 
 `verify:release` needs Playwright, which is deliberately not a dependency:
 

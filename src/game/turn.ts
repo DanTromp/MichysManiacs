@@ -10,6 +10,11 @@
  * a fire, and `beginMove()` throws if called illegally. The renderer asks this object what
  * is permitted; it never decides for itself.
  *
+ * The one documented exception is multi-shot weapons, which "extend the turn"
+ * (DESIGN.md section 2 — Pieces of Eight is eight sequential sub-throws; here it is the
+ * crate weapon's three placements). A burst grants extra *actions*, never a second move:
+ * `_hasFired` latches on the first sub-action and is never cleared within a turn.
+ *
  * This file is deliberately free of Matter, Phaser and DOM so it can be exhaustively
  * tested headlessly.
  */
@@ -37,6 +42,8 @@ export interface TurnSnapshot {
   canMove: boolean;
   canFire: boolean;
   canEndTurn: boolean;
+  /** Weapon actions still available this turn (>1 only mid-burst). */
+  actionsRemaining: number;
 }
 
 export interface TurnHost {
@@ -52,6 +59,8 @@ export interface TurnHost {
   forceSettle(): void;
   /** Called when a team has no living units left. */
   teamsAlive(): number[];
+  /** Fired once when a new team takes control, so per-turn state can be cleared. */
+  onTurnStart?(team: number): void;
 }
 
 export class TurnController {
@@ -63,6 +72,12 @@ export class TurnController {
   private _turnNumber = 1;
   private _resolveFrames = 0;
   private _handoverMs = 0;
+  /**
+   * Weapon actions left this turn. Normally 1, then 0. A multi-shot weapon replaces it
+   * with its burst size on the first sub-action, which is how "multi-shot weapons extend
+   * the turn" is expressed without ever un-latching `_hasFired`.
+   */
+  private _actionsRemaining = 1;
   /** Round-robin cursor per team, so each unit gets a turn before any repeats. */
   private _cursor = new Map<number, number>();
   private _winner: number | null = null;
@@ -99,15 +114,27 @@ export class TurnController {
   get isDraw(): boolean {
     return this._draw;
   }
+  get actionsRemaining(): number {
+    return this._actionsRemaining;
+  }
+  /** True while a multi-shot weapon still owes the player sub-actions. */
+  get inBurst(): boolean {
+    return this._hasFired && this._actionsRemaining > 0;
+  }
 
   /** The unit may fling itself: only before it has moved and before it has fired. */
   canMove(): boolean {
     return this._phase === 'awaitMove' && !this._hasMoved && !this._hasFired;
   }
 
-  /** The unit may fire: before or after moving, but only once, and never after firing. */
+  /**
+   * The unit may fire: before or after moving, and again for each sub-action a multi-shot
+   * weapon granted. Never after the last one.
+   */
   canFire(): boolean {
-    return (this._phase === 'awaitMove' || this._phase === 'awaitAction') && !this._hasFired;
+    return (
+      (this._phase === 'awaitMove' || this._phase === 'awaitAction') && this._actionsRemaining > 0
+    );
   }
 
   canEndTurn(): boolean {
@@ -125,6 +152,7 @@ export class TurnController {
       canMove: this.canMove(),
       canFire: this.canFire(),
       canEndTurn: this.canEndTurn(),
+      actionsRemaining: this._actionsRemaining,
     };
   }
 
@@ -140,21 +168,31 @@ export class TurnController {
     this._resolveFrames = 0;
   }
 
-  beginAction(): void {
+  /**
+   * `burst` is the total number of sub-actions this weapon is worth, and is only honoured
+   * on the FIRST weapon action of a turn — a player cannot chain bursts to get more.
+   * `_hasFired` latches here and is never cleared within a turn, so the
+   * no-move-after-firing rule survives multi-shot weapons untouched.
+   */
+  beginAction(burst = 1): void {
     if (!this.canFire()) {
       throw new Error(
-        `Illegal weapon action in phase "${this._phase}" (hasFired=${this._hasFired}): ` +
-          `one weapon action per turn.`
+        `Illegal weapon action in phase "${this._phase}" ` +
+          `(hasFired=${this._hasFired}, actionsRemaining=${this._actionsRemaining}): ` +
+          `one weapon action per turn, plus any sub-actions a multi-shot weapon granted.`
       );
     }
+    if (!this._hasFired) this._actionsRemaining = Math.max(1, Math.floor(burst));
+    this._actionsRemaining--;
     this._hasFired = true;
     this._phase = 'resolvingAction';
     this._resolveFrames = 0;
   }
 
-  /** Voluntarily forfeit the rest of the turn. */
+  /** Voluntarily forfeit the rest of the turn, including any unspent burst sub-actions. */
   endTurnEarly(): void {
     if (!this.canEndTurn()) return;
+    this._actionsRemaining = 0;
     this._phase = 'handover';
     this._handoverMs = 0;
   }
@@ -175,9 +213,12 @@ export class TurnController {
 
         if (ready) {
           if (this.checkGameOver()) break;
-          // After a move the unit may still fire. After firing, the turn is over.
+          // After a move the unit may still fire. After firing it may only fire again if
+          // a multi-shot weapon left sub-actions owing; otherwise the turn is over.
           this._phase =
-            this._phase === 'resolvingMove' && !this._hasFired ? 'awaitAction' : 'handover';
+            this._actionsRemaining > 0 && (this._phase === 'resolvingAction' || !this._hasFired)
+              ? 'awaitAction'
+              : 'handover';
           this._handoverMs = 0;
           this._resolveFrames = 0;
         }
@@ -251,8 +292,10 @@ export class TurnController {
     this._turnNumber++;
     this._hasMoved = false;
     this._hasFired = false;
+    this._actionsRemaining = 1;
     this._phase = 'awaitMove';
     this.selectUnitForCurrentTeam();
+    this.host.onTurnStart?.(this._team);
     if (this._unitId === null) {
       // The whole team drowned while it wasn't looking.
       this.checkGameOver();
