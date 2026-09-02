@@ -361,6 +361,18 @@ export interface GlobalWeapon extends WeaponCommon {
 
 export type Weapon = ThrownWeapon | PlacedWeapon | GlobalWeapon;
 
+/**
+ * The weapon table typed as the interface union rather than as its literal shape.
+ *
+ * `WEAPONS.dynamite.blast` is known to exist and is convenient in tests and tuning docs,
+ * but `WEAPONS[someId]` is a union in which only *some* members carry a blast. Going
+ * through here gives callers `blast?: BlastTuning` and forces them to handle the boulder,
+ * which is the one weapon that does not explode.
+ */
+export function weaponOf(id: WeaponId): Weapon {
+  return WEAPONS[id];
+}
+
 export const WEAPONS = {
   /**
    * The floor of the game. Infinite, weak, instant. Everything else is measured by how it

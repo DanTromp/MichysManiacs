@@ -330,7 +330,7 @@ anyone spends a crate item.
 
 ## Staged plan
 
-### Stage 0 — Physics spike (go/no-go gate)
+### Stage 0 — Physics spike (go/no-go gate)  ✅ DONE — GO
 Prove Matter before building on it. Harness: 6 stacked crates + a unit body, hit with an explosion
 impulse, fixed timestep, run 60 s.
 
@@ -345,20 +345,23 @@ impulse, fixed timestep, run 60 s.
 **No-go → switch to PixiJS 8.20.1 + planck.js 1.5.0 before writing any game code.**
 Record the outcome in the repo (`docs/decisions/0001-physics-engine.md`) either way.
 
-### Stage 1 — The turn loop (the spine)
+### Stage 1 — The turn loop (the spine)  ✅ DONE
 Single arena, 2 units per side, throw-to-move with aim line and power feedback, water death,
 turn handover on settle, **cherry bomb only**. Proves move→act→end end-to-end and that the rules
 cannot be bypassed. Hot-seat from the start — it costs nothing extra at this point.
 
-### Stage 2 — Combat feel
+### Stage 2 — Combat feel  ✅ DONE
 Dynamite, boulder, crates. Blast falloff, knockback, barrel chains, crate destruction. Tune until
 priority 1 and 2 are satisfied. **This is where the game becomes fun or doesn't.**
 
-### Stage 3 — Complete hot-seat game
+Measured rather than guessed — see
+[decisions/0004-weapon-identity.md](decisions/0004-weapon-identity.md).
+
+### Stage 3 — Complete hot-seat game  ✅ DONE
 Tidal wave, win/lose detection, HUD (per-unit HP + per-team bar), weapon selection UI, rematch and
 restart. **← A complete, playable 2P game exists here.**
 
-### Stage 4 — AI
+### Stage 4 — AI  ← next
 Standalone ballistic predictor against static terrain, coarse grid + hill-climb refine,
 outcome-scored with a friendly-fire penalty, difficulty as injected noise. Reuse the same solver
 for movement throws. Pace it 1.2–1.9 s so it doesn't read as broken.

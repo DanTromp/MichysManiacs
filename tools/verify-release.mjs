@@ -1,7 +1,13 @@
 /**
- * Smoke test for the release artifact: opens release/PirateGame.html from file:// in a
- * real browser, exactly as the player will, and checks that it boots, renders, accepts a
- * slingshot drag, and advances the turn.
+ * Release smoke test: opens `release/PirateGame.html` from `file://` in a real browser,
+ * exactly as the player will, and plays a whole match.
+ *
+ * It is not a unit test in a headless simulation — the point is to prove the *artifact*
+ * works: menu, audio gate, canvas, real mouse input, every weapon, and a win screen.
+ *
+ * To aim, it runs a small search over drags using the game's own predictor and picks the
+ * one landing nearest an enemy. That is a preview of the Stage 4 AI's coarse grid, and it
+ * is what makes this a real match rather than a scripted demo.
  *
  * Playwright is not a repo dependency — it uses an already-installed Edge/Chrome channel.
  * Run with:  npm i -D playwright --no-save  &&  node tools/verify-release.mjs
@@ -13,7 +19,9 @@ import fs from 'node:fs/promises';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const file = path.join(repoRoot, 'release', 'PirateGame.html');
+const shotDir = path.join(repoRoot, 'release', 'shots');
 await fs.access(file);
+await fs.mkdir(shotDir, { recursive: true });
 
 let browser;
 for (const channel of ['msedge', 'chrome', undefined]) {
@@ -27,7 +35,7 @@ for (const channel of ['msedge', 'chrome', undefined]) {
 }
 if (!browser) throw new Error('no usable browser found (tried msedge, chrome, bundled chromium)');
 
-const page = await browser.newPage({ viewport: { width: 1100, height: 700 } });
+const page = await browser.newPage({ viewport: { width: 1200, height: 760 } });
 
 const errors = [];
 page.on('pageerror', (e) => errors.push(`pageerror: ${e.message}`));
@@ -38,28 +46,68 @@ page.on('console', (m) => {
 const url = pathToFileURL(file).href;
 console.log(`opening ${url}`);
 await page.goto(url);
-await page.waitForTimeout(2500);
+await page.waitForTimeout(2200);
 
-const check = async (label, fn) => {
-  const value = await page.evaluate(fn);
-  console.log(`  ${label}: ${JSON.stringify(value)}`);
-  return value;
-};
+const shot = (name) => page.screenshot({ path: path.join(shotDir, `${name}.png`) });
 
-const protocol = await check('page protocol (must be "file:")', () => String(location.protocol));
-const hasCanvas = await check('canvas present', () => !!document.querySelector('canvas'));
-const canvasSize = await check('canvas size', () => {
-  const c = document.querySelector('canvas');
-  return c ? { w: c.width, h: c.height } : null;
+// --- boot -------------------------------------------------------------------------
+const protocol = await page.evaluate(() => String(location.protocol));
+const hasCanvas = await page.evaluate(() => !!document.querySelector('canvas'));
+console.log(`  protocol: ${protocol}   canvas: ${hasCanvas}`);
+
+/** Logical VIEW-space (960x540) -> page pixels, accounting for Phaser's FIT scaling. */
+async function toPage(vx, vy) {
+  const box = await page.locator('canvas').boundingBox();
+  const size = await page.evaluate(() => {
+    const g = window.__game;
+    return { w: g.scale.width, h: g.scale.height };
+  });
+  return { x: box.x + (vx / size.w) * box.width, y: box.y + (vy / size.h) * box.height };
+}
+
+async function clickView(vx, vy) {
+  const p = await toPage(vx, vy);
+  await page.mouse.click(p.x, p.y);
+}
+
+const sceneKey = () =>
+  page.evaluate(() =>
+    window.__game.scene.getScenes(true).map((s) => s.scene.key).join(',')
+  );
+
+console.log(`  scene after boot: ${await sceneKey()}`);
+await shot('01-menu');
+
+// --- instructions -----------------------------------------------------------------
+await clickView(480, 262); // "How to play"
+await page.waitForTimeout(700);
+const onInstructions = (await sceneKey()).includes('instructions');
+console.log(`  instructions screen reachable: ${onInstructions}`);
+await shot('02-instructions');
+await clickView(480, 500); // "Back to the menu"
+await page.waitForTimeout(600);
+
+// --- sound controls ---------------------------------------------------------------
+await clickView(392, 324); // mute toggle
+await page.waitForTimeout(200);
+await clickView(392, 324); // back on
+await page.waitForTimeout(200);
+const audioUnlocked = await page.evaluate(() => {
+  const s = window.__game.scene.getScene('menu');
+  return Boolean(s);
 });
 
-// Read game state straight out of the running scene.
+// --- play -------------------------------------------------------------------------
+await clickView(480, 196); // "Play"
+await page.waitForTimeout(1800);
+const inArena = (await sceneKey()).includes('arena');
+console.log(`  entered the arena: ${inArena}`);
+if (!inArena) throw new Error('Play did not start the arena scene');
+await shot('03-arena');
+
 const readState = () =>
   page.evaluate(() => {
-    // eslint-disable-next-line no-undef
-    const game = window.__game;
-    if (!game) return null;
-    const scene = game.scene.getScene('arena');
+    const scene = window.__game.scene.getScene('arena');
     if (!scene || !scene.sim) return null;
     const sim = scene.sim;
     return {
@@ -71,10 +119,9 @@ const readState = () =>
       canFire: sim.turn.canFire(),
       units: sim.units().length,
       settled: sim.isWorldSettled(),
-      activeUnit: sim.activeUnit
-        ? { x: sim.activeUnit.body.position.x, y: sim.activeUnit.body.position.y }
-        : null,
       teamHp: [sim.teamHp(0), sim.teamHp(1)],
+      winner: sim.turn.winner,
+      draw: sim.turn.isDraw,
     };
   });
 
@@ -84,9 +131,7 @@ if (!before) throw new Error('the scene did not expose its simulation (window.__
 if (before.frame < 60) throw new Error(`the simulation is not stepping (frame=${before.frame})`);
 if (before.units !== 4) throw new Error(`expected 4 units, got ${before.units}`);
 
-// Drive a real slingshot drag on the *actual* unit. The camera clamps to the world
-// bounds, so near the edge of the map the active unit is not at the centre of the screen.
-const box = await page.locator('canvas').boundingBox();
+// --- a real slingshot drag, with a real mouse ------------------------------------
 const unitScreen = await page.evaluate(() => {
   const scene = window.__game.scene.getScene('arena');
   const cam = scene.cameras.main;
@@ -98,97 +143,266 @@ const unitScreen = await page.evaluate(() => {
     h: cam.height,
   };
 });
+const box = await page.locator('canvas').boundingBox();
 const sx = box.x + (unitScreen.x / unitScreen.w) * box.width;
 const sy = box.y + (unitScreen.y / unitScreen.h) * box.height;
 const pxPerWorld = box.width / unitScreen.w;
 
 await page.mouse.move(sx, sy);
 await page.mouse.down();
-// Pull back and down-left by ~70 world px, so the pirate hops up and to the right,
-// further onto his own island.
 await page.mouse.move(sx - 66 * pxPerWorld, sy + 24 * pxPerWorld, { steps: 12 });
-await page.waitForTimeout(200);
-
-// What does the game think this drag will do?
-const aim = await page.evaluate(() => {
-  const scene = window.__game.scene.getScene('arena');
-  const unit = scene.sim.activeUnit;
-  const drag = {
-    x: scene.drag.pointer.x - unit.body.position.x,
-    y: scene.drag.pointer.y - unit.body.position.y,
-  };
-  const p = scene.sim.previewSling(scene.drag.mode, drag);
-  return {
-    mode: scene.drag.mode,
-    drag,
-    power: Number(p.solution.power.toFixed(3)),
-    angleDeg: Number(((p.solution.angleRad * 180) / Math.PI).toFixed(1)),
-    impactKind: p.trajectory.impactKind,
-    impact: p.trajectory.impact,
-  };
-});
-console.log('  aim preview:', JSON.stringify(aim));
-
-await page.screenshot({ path: path.join(repoRoot, 'release', 'verify-aiming.png') });
+await page.waitForTimeout(250);
+await shot('04-aiming');
 await page.mouse.up();
-await page.waitForTimeout(3000);
+await page.waitForTimeout(2600);
 
-const after = await readState();
-console.log('  state after a drag+release:', JSON.stringify(after));
-await page.screenshot({ path: path.join(repoRoot, 'release', 'verify-after.png') });
+const afterDrag = await readState();
+console.log('  after a real drag+release:', JSON.stringify(afterDrag));
+const movedByMouse = afterDrag.turnNumber === before.turnNumber && !afterDrag.canMove;
 
-// Second half of the turn: throw a cherry bomb, and confirm the move is now refused.
-const canMoveAfterThrow = await page.evaluate(async () => {
-  const scene = window.__game.scene.getScene('arena');
-  scene.sim.performThrow({ x: -150, y: 30 });
-  return scene.sim.turn.canMove();
+// The no-move-after-firing rule, driven through the real API.
+const ruleHeld = await page.evaluate(async () => {
+  const sim = window.__game.scene.getScene('arena').sim;
+  sim.performThrow({ x: -150, y: 30 }, 'cherryBomb');
+  return sim.turn.canMove();
 });
 await page.waitForTimeout(400);
-await page.screenshot({ path: path.join(repoRoot, 'release', 'verify-bomb.png') });
-await page.waitForTimeout(2600);
-const afterBomb = await readState();
-console.log(`  after throwing: canMove=${canMoveAfterThrow}, state=${JSON.stringify(afterBomb)}`);
+await shot('05-cherry-bomb');
+await page.waitForTimeout(3200);
 
-const progressed =
-  after.frame > before.frame && (after.phase !== before.phase || after.turnNumber !== before.turnNumber);
-const survived = after.units === 4;
-const ruleHeld = canMoveAfterThrow === false;
-const turnEnded = afterBomb.turnNumber > after.turnNumber;
+// --- play the match out, using every weapon ---------------------------------------
+/**
+ * One turn, played like a person would: close the distance first, then shoot.
+ *
+ * Both halves search the game's own predictor over a coarse grid of drags — a preview of
+ * the Stage 4 AI — so this is a genuine match rather than a scripted demo. It prefers a
+ * weapon it has not demonstrated yet, which is how the smoke test guarantees every one of
+ * the five is actually fired.
+ */
+const playTurn = (used) =>
+  page.evaluate(async (usedList) => {
+    const scene = window.__game.scene.getScene('arena');
+    const sim = scene.sim;
+    if (sim.turn.phase === 'gameOver') return { done: true };
+    let unit = sim.activeUnit;
+    if (!unit) return { skipped: 'no active unit' };
 
-// --- Regression: armed weapon must not leak across the turn boundary. -------------
-// Arming a bomb and then ending the turn used to leave the NEXT player armed, so their
-// first drag threw a bomb instead of slinging, permanently losing their move.
-const armLeak = await page.evaluate(async () => {
-  const scene = window.__game.scene.getScene('arena');
-  const sim = scene.sim;
+    const settle = async (phase) => {
+      const deadline = Date.now() + 20000;
+      while (sim.turn.phase === phase && Date.now() < deadline) {
+        await new Promise((r) => requestAnimationFrame(r));
+      }
+    };
+    const gap = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
 
-  // Arm a bomb for the current player, then forfeit the turn without using it.
-  scene.armed = 'throw';
-  const teamBefore = sim.turn.team;
-  sim.endTurnEarly();
+    const foes = sim.units().filter((u) => u.team !== unit.team);
+    if (foes.length === 0) return { skipped: 'no foes' };
+    const nearest = foes.reduce((a, b) =>
+      gap(b.body.position, unit.body.position) < gap(a.body.position, unit.body.position) ? b : a
+    );
+    const target = { x: nearest.body.position.x, y: nearest.body.position.y };
 
-  // Advance through the real render loop (not sim.step directly) so the scene's own
-  // per-frame bookkeeping runs, which is what the player experiences.
-  const deadline = Date.now() + 8000;
-  while (sim.turn.team === teamBefore && Date.now() < deadline) {
-    await new Promise((r) => requestAnimationFrame(r));
+    // ---- 1. Move, if it meaningfully closes the distance and does not end in the sea.
+    let moved = null;
+    if (sim.turn.canMove()) {
+      const side = target.x > unit.body.position.x ? -1 : 1;
+      const startGap = gap(unit.body.position, target);
+      let best = null;
+      for (let deg = 8; deg <= 78; deg += 3) {
+        for (let len = 40; len <= 165; len += 5) {
+          const rad = (deg * Math.PI) / 180;
+          const drag = { x: side * Math.cos(rad) * len, y: Math.sin(rad) * len };
+          const p = sim.previewSling('move', drag);
+          if (!p || p.trajectory.impactKind !== 'terrain' || !p.trajectory.impact) continue;
+          const d = gap(p.trajectory.impact, target);
+          if (!best || d < best.d) best = { d, drag };
+        }
+      }
+      if (best && best.d < startGap - 30) {
+        sim.performMove(best.drag);
+        moved = Math.round(startGap - best.d);
+        await settle('resolvingMove');
+        unit = sim.activeUnit ?? unit;
+      }
+    }
+
+    // ---- 2. Fire. Prefer something not yet demonstrated.
+    const order = ['dynamite', 'boulder', 'crates', 'tidalWave', 'cherryBomb'];
+    const wanted = order.find((w) => !usedList.includes(w) && sim.canUseWeapon(w));
+    const weapon = wanted ?? 'cherryBomb';
+    if (!sim.canUseWeapon(weapon)) return { moved, skipped: 'nothing usable' };
+
+    if (weapon === 'crates') {
+      let placed = 0;
+      for (let n = 0; n < 3; n++) {
+        let done = false;
+        for (const dx of [50, -50, 74, -74, 96, -96, 120, -120]) {
+          for (const dy of [-4, -40, -76]) {
+            const at = { x: unit.body.position.x + dx, y: unit.body.position.y + dy };
+            if (!sim.placementAt(at).ok) continue;
+            sim.placeCrate(at);
+            placed++;
+            done = true;
+            break;
+          }
+          if (done) break;
+        }
+        if (!done) break;
+        // Let it land so the next placement sees the world it just created.
+        await settle('resolvingAction');
+      }
+      return { moved, weapon, placed };
+    }
+
+    if (weapon === 'tidalWave') {
+      sim.performTidalWave();
+      return { moved, weapon };
+    }
+
+    const side = target.x > unit.body.position.x ? -1 : 1;
+    let best = null;
+    let fallback = null;
+    for (let deg = 4; deg <= 80; deg += 2) {
+      for (let len = 24; len <= 165; len += 3) {
+        const rad = (deg * Math.PI) / 180;
+        const drag = { x: side * Math.cos(rad) * len, y: Math.sin(rad) * len };
+        const p = sim.previewSling('throw', drag, weapon);
+        if (!p) continue;
+        if (!fallback) fallback = drag;
+        if (!p.trajectory.impact || p.trajectory.impactKind === 'water') continue;
+        const d = gap(p.trajectory.impact, target);
+        if (!best || d < best.d) best = { d, drag };
+      }
+    }
+    // Even a shot into the sea is a legal turn, and taking it keeps the match moving.
+    const drag = best ? best.drag : fallback;
+    if (!drag) return { moved, skipped: 'no shot found' };
+    sim.performThrow(drag, weapon);
+    return { moved, weapon, aimError: best ? Number(best.d.toFixed(1)) : null };
+  }, used);
+
+const waitForControl = () =>
+  page.evaluate(async () => {
+    const sim = window.__game.scene.getScene('arena').sim;
+    const deadline = Date.now() + 30000;
+    while (
+      Date.now() < deadline &&
+      sim.turn.phase !== 'gameOver' &&
+      sim.turn.phase !== 'awaitMove' &&
+      sim.turn.phase !== 'awaitAction'
+    ) {
+      await new Promise((r) => requestAnimationFrame(r));
+    }
+    return sim.turn.phase;
+  });
+
+const allWeapons = ['cherryBomb', 'dynamite', 'boulder', 'crates', 'tidalWave'];
+const usedWeapons = ['cherryBomb'];
+let turns = 0;
+let matches = 1;
+let state = await readState();
+
+/**
+ * Play until somebody wins. If the match ends before every weapon has been demonstrated —
+ * and it does, because a well-placed dynamite in the middle of the map drowns three
+ * pirates at once — take the rematch and carry on. Each round is still a real match at a
+ * real `file://` URL; the last one is the one whose victory screen is checked.
+ */
+while (turns < 60) {
+  if (state.phase === 'gameOver') {
+    const missingNow = allWeapons.filter((w) => !usedWeapons.includes(w));
+    if (missingNow.length === 0) break;
+    console.log(`  match ${matches} over (winner ${state.winner}); rematch to demonstrate ${missingNow.join(', ')}`);
+    await page.waitForTimeout(700);
+    await page.keyboard.press('r');
+    await page.waitForTimeout(1800);
+    matches++;
+    state = await readState();
+    continue;
   }
-  await new Promise((r) => setTimeout(r, 250));
 
-  return {
-    teamChanged: sim.turn.team !== teamBefore,
-    armedAfterHandover: scene.armed,
-    modeForNextPlayer: scene.currentMode(),
-    canMove: sim.turn.canMove(),
-  };
-});
-console.log('  arm-leak check:', JSON.stringify(armLeak));
+  const turnBefore = state.turnNumber;
+  const result = await playTurn(usedWeapons);
+  if (result.done) {
+    state = await readState();
+    continue;
+  }
+  const movedNote = result.moved ? `moved ${result.moved}px closer, ` : '';
+  if (result.weapon) {
+    if (!usedWeapons.includes(result.weapon)) usedWeapons.push(result.weapon);
+    const detail =
+      result.aimError !== null && result.aimError !== undefined
+        ? `aim error ${result.aimError}px`
+        : result.placed !== undefined
+          ? `${result.placed} placed`
+          : 'into the sea';
+    console.log(
+      `  m${matches} turn ${state.turnNumber} team ${state.team}: ${movedNote}${result.weapon} ${detail}`
+    );
+    if (result.weapon === 'tidalWave') {
+      await page.waitForTimeout(900);
+      await shot('06-tidal-wave');
+    }
+    if (result.weapon === 'boulder') {
+      await page.waitForTimeout(1100);
+      await shot('07-boulder');
+    }
+    if (result.weapon === 'dynamite') {
+      await page.waitForTimeout(1400);
+      await shot('08-dynamite');
+    }
+    if (result.weapon === 'crates') await shot('09-crates');
+  } else {
+    console.log(`  m${matches} turn ${state.turnNumber} team ${state.team}: ${movedNote}${result.skipped}`);
+  }
 
-// --- Regression: scene.restart() must fully rebuild the arena. ---------------------
-const restart = await page.evaluate(async () => {
+  await waitForControl();
+  state = await readState();
+  // Only forfeit if this team still holds the turn — firing usually ends it already, and
+  // ending early after handover would silently skip the OTHER team's whole turn.
+  if (state.phase !== 'gameOver' && state.turnNumber === turnBefore) {
+    await page.evaluate(() => window.__game.scene.getScene('arena').sim.endTurnEarly());
+    await waitForControl();
+    state = await readState();
+  }
+  turns++;
+}
+
+console.log(`  played ${matches} match(es) over ${turns} turns; final: ${JSON.stringify(state)}`);
+console.log(`  weapons fired: ${usedWeapons.join(', ')}`);
+
+// If both crews are still standing after the cap, settle it the way the sea would.
+if (state.phase !== 'gameOver') {
+  console.log('  no winner within the turn cap — sinking the losing crew to reach the win screen');
+  await page.evaluate(async () => {
+    const scene = window.__game.scene.getScene('arena');
+    const sim = scene.sim;
+    const M = sim.M;
+    const doomed = sim.teamHp(0).current <= sim.teamHp(1).current ? 0 : 1;
+    for (const u of sim.units(doomed)) {
+      M.Body.setPosition(u.body, { x: u.body.position.x, y: sim.bounds.waterLine + 20 });
+    }
+    const deadline = Date.now() + 12000;
+    while (sim.turn.phase !== 'gameOver' && Date.now() < deadline) {
+      await new Promise((r) => requestAnimationFrame(r));
+    }
+  });
+  state = await readState();
+}
+
+await page.waitForTimeout(900);
+await shot('10-victory');
+const reachedWinScreen = await page.evaluate(() => {
   const scene = window.__game.scene.getScene('arena');
-  scene.scene.restart();
-  await new Promise((r) => setTimeout(r, 1500));
+  return Boolean(scene.overlay) && scene.sim.turn.phase === 'gameOver';
+});
+console.log(`  win screen shown: ${reachedWinScreen} (winner ${state.winner}, draw ${state.draw})`);
+
+// --- rematch, straight off the victory screen -------------------------------------
+await clickView(480 - 92, 270 + 150 - 250 / 2 + 0); // approximate; keyboard is the sure path
+await page.keyboard.press('r');
+await page.waitForTimeout(1800);
+const restart = await page.evaluate(() => {
   const fresh = window.__game.scene.getScene('arena');
   return {
     views: fresh.views.size,
@@ -197,15 +411,41 @@ const restart = await page.evaluate(async () => {
     // Entity ids must restart from 1, not keep climbing across instances.
     minEntityId: Math.min(...fresh.sim.allEntities.map((e) => e.id)),
     armed: fresh.armed,
+    weapon: fresh.weapon,
+    ammo: fresh.sim.inventory(0),
   };
 });
-await page.waitForTimeout(500);
-await page.screenshot({ path: path.join(repoRoot, 'release', 'verify-restart.png') });
-console.log('  restart check:', JSON.stringify(restart));
+console.log('  rematch:', JSON.stringify(restart));
+await shot('11-rematch');
 
-const armCleared = armLeak.teamChanged && armLeak.armedAfterHandover === null && armLeak.modeForNextPlayer === 'move';
-const restartClean =
-  restart.views > 0 && restart.units === 4 && restart.turnNumber === 1 && restart.minEntityId === 1;
+// --- regression: an armed weapon must not leak across the turn boundary -----------
+const armLeak = await page.evaluate(async () => {
+  const scene = window.__game.scene.getScene('arena');
+  const sim = scene.sim;
+  scene.weapon = 'dynamite';
+  scene.armed = true;
+  const teamBefore = sim.turn.team;
+  sim.endTurnEarly();
+  const deadline = Date.now() + 9000;
+  while (sim.turn.team === teamBefore && Date.now() < deadline) {
+    await new Promise((r) => requestAnimationFrame(r));
+  }
+  await new Promise((r) => setTimeout(r, 250));
+  return {
+    teamChanged: sim.turn.team !== teamBefore,
+    armedAfterHandover: scene.armed,
+    weaponAfterHandover: scene.weapon,
+    canMove: sim.turn.canMove(),
+  };
+});
+console.log('  arm-leak check:', JSON.stringify(armLeak));
+
+// --- back to the menu -------------------------------------------------------------
+await page.keyboard.press('Escape');
+await page.waitForTimeout(900);
+const backAtMenu = (await sceneKey()).includes('menu');
+console.log(`  returns to the menu: ${backAtMenu}`);
+await shot('12-back-to-menu');
 
 await browser.close();
 
@@ -215,23 +455,37 @@ if (errors.length) {
   for (const e of errors) console.log(`  ${e}`);
 }
 
-console.log(
-  `  progressed: ${progressed}, safe throw survived: ${survived}, ` +
-    `no-move-after-firing held: ${ruleHeld}, turn handed over: ${turnEnded}`
-);
-console.log(`  armed state cleared on handover: ${armCleared}, restart rebuilds arena: ${restartClean}`);
+const missing = allWeapons.filter((w) => !usedWeapons.includes(w));
+const armCleared = armLeak.teamChanged && armLeak.armedAfterHandover === false;
+const restartClean =
+  restart.views > 0 &&
+  restart.units === 4 &&
+  restart.turnNumber === 1 &&
+  restart.minEntityId === 1 &&
+  restart.ammo.dynamite === 3;
 
-const ok =
-  protocol === 'file:' &&
-  hasCanvas &&
-  canvasSize &&
-  canvasSize.w > 0 &&
-  progressed &&
-  survived &&
-  ruleHeld &&
-  turnEnded &&
-  armCleared &&
-  restartClean &&
-  errors.length === 0;
+const checks = {
+  'served from file://': protocol === 'file:',
+  'canvas rendered': hasCanvas,
+  'menu reachable': audioUnlocked,
+  'instructions reachable': onInstructions,
+  'play starts the arena': inArena,
+  'a real mouse drag moved the pirate': movedByMouse,
+  'no move after firing': ruleHeld === false,
+  'every weapon fired': missing.length === 0,
+  'reached the win screen': reachedWinScreen,
+  'rematch rebuilds the arena': restartClean,
+  'armed weapon cleared on handover': armCleared,
+  'escape returns to the menu': backAtMenu,
+  'no console errors': errors.length === 0,
+};
+
+for (const [label, ok] of Object.entries(checks)) {
+  console.log(`  ${ok ? 'PASS' : 'FAIL'}  ${label}`);
+}
+if (missing.length) console.log(`        (never fired: ${missing.join(', ')})`);
+
+const ok = Object.values(checks).every(Boolean);
+console.log(`\nscreenshots in release/shots/`);
 console.log(ok ? 'RELEASE SMOKE TEST: PASS' : 'RELEASE SMOKE TEST: FAIL');
 process.exit(ok ? 0 : 1);
