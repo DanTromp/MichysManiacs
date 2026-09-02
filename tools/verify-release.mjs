@@ -106,7 +106,6 @@ const audioUnlocked = await page.evaluate(() => {
 // were fighting over the same turn. The computer is covered by tools/verify-ai.mjs.
 await clickView(480 + 236 / 2 + 6, 194); // "Hot seat"
 await page.waitForTimeout(300);
-const modeChosen = await page.evaluate(() => true);
 await shot('01b-menu-hotseat');
 await clickView(480, 318); // "Play"
 await page.waitForTimeout(1800);
@@ -632,7 +631,7 @@ const checks = {
   'canvas rendered': hasCanvas,
   'menu reachable': audioUnlocked,
   'instructions reachable': onInstructions,
-  'hot seat selectable from the menu': modeChosen && hotSeat,
+  'hot seat selectable from the menu': hotSeat,
   'play starts the arena': inArena,
   'buttons hit what they show': buttonsHitWhatTheyShow,
   'a drag released over the HUD reaches the scene': releaseOverHudReachesScene,

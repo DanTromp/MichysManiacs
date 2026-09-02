@@ -110,7 +110,7 @@ src/ui/                  the wood-and-paper button and panel kit
 src/audio/               procedural WebAudio — nothing to fetch under file://
 tools/stage0/            the physics gate harness
 tools/                   feel bench, AI bench, release build + browser smoke tests
-tests/                   218 tests, all headless
+tests/                   224 tests, all headless
 docs/decisions/          why things are the way they are
 ```
 
@@ -159,7 +159,8 @@ does, with the pauses skipped, so what it reports is what ships. Over 12 matches
 from both sides of the board:
 
 ```
-Hard   vs Easy     24 / 24
+Hard   vs Easy     23 / 24
 Normal vs Easy     21 / 24
-Hard   vs Normal   12 / 24     — even, because whoever shoots first is a long way ahead
+Hard   vs Normal   15 / 24
+mirror matchups     6 / 6  — dead even, which is what says this measures skill, not seed
 ```

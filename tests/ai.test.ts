@@ -27,6 +27,7 @@ import {
   WEAPONS,
   WORLD,
   type Difficulty,
+  type WeaponId,
 } from '../src/config/tuning';
 
 function makeSim(seed = 'ai-test', arena?: Arena): Simulation {
@@ -45,6 +46,10 @@ function dragFor(side: 1 | -1, deg: number, len: number): { x: number; y: number
   return { x: side * Math.cos(rad) * len, y: Math.sin(rad) * len };
 }
 
+function dist(a: { x: number; y: number }, b: { x: number; y: number }): number {
+  return Math.hypot(a.x - b.x, a.y - b.y);
+}
+
 /** A pirate boxed in by terrain on both sides and above, at x = 300. */
 function pocketArena(): Arena {
   return {
@@ -61,6 +66,27 @@ function pocketArena(): Arena {
     spawns: [
       { team: 0, x: 300, y: 420 },
       { team: 0, x: 500, y: 400 },
+      { team: 1, x: 1200, y: 400 },
+      { team: 1, x: 1320, y: 400 },
+    ],
+    props: [],
+  };
+}
+
+/** Team 0 up on a platform, team 1 down on the sand: the wave's ideal board. */
+function waveArena(): Arena {
+  return {
+    name: 'wave-yes',
+    width: WORLD.width,
+    height: WORLD.height,
+    waterLine: WORLD.waterLine,
+    terrain: [
+      { x: 0, y: 440, width: WORLD.width, height: 120, style: 'rock' },
+      { x: 120, y: 300, width: 240, height: 28, style: 'wood' },
+    ],
+    spawns: [
+      { team: 0, x: 180, y: 260 },
+      { team: 0, x: 300, y: 260 },
       { team: 1, x: 1200, y: 400 },
       { team: 1, x: 1320, y: 400 },
     ],
@@ -444,6 +470,78 @@ describe('the AI predicts what the game will actually do', () => {
     expect(p50).toBeLessThanOrEqual(AI.dynamite.expectedDriftPx);
     expect(p90).toBeLessThanOrEqual(AI.dynamite.safetyDriftPx);
   }, 60_000);
+  /**
+   * THE BOULDER'S DOUBLE CREDIT.
+   *
+   * A unit struck in flight is credited once for the shove, and the corridor walk then
+   * starts from the body-hit point. The victim's centre sits ~22px beyond that entry point
+   * on his own inflated AABB — inside `probeStepPx` and well inside the corridor's height
+   * — so he was caught by the walk as well and credited a SECOND time.
+   *
+   * PROVEN TO FAIL: changing the seed back to `const seen: Entity[] = []` in
+   * `scoreShoveWeapon` makes this fail. Measured on this board with the bug present:
+   * **54 of the swept shots credit 29.2 damage to a single 28 HP pirate** — more than he
+   * has — and the flattest of them are exactly the low arcs the boulder search favours.
+   * With the seed in place it is 0.
+   *
+   * The geometry matters, and finding it took two attempts. The first version of this test
+   * swept the AI's coarse grid on the shipped arena and compared against the SUM of both
+   * enemies' HP, which masked the over-credit completely; it passed with the bug present
+   * and was decoration. What is needed is a flat board with exactly one enemy in reach, a
+   * fine sweep, and a comparison against THAT enemy's health.
+   */
+  it('credits a boulder victim once, not once in flight and again on the roll', () => {
+    const arena: Arena = {
+      name: 'shove',
+      width: WORLD.width,
+      height: WORLD.height,
+      waterLine: WORLD.waterLine,
+      terrain: [{ x: 0, y: 440, width: WORLD.width, height: 120, style: 'rock' }],
+      spawns: [
+        { team: 0, x: 200, y: 380 },
+        { team: 0, x: 100, y: 380 },
+        // One enemy in reach, one parked at the far edge of the map and out of every
+        // corridor, so `foeDamage` can be compared against a single pirate's health.
+        { team: 1, x: 420, y: 400 },
+        { team: 1, x: 1380, y: 380 },
+      ],
+      props: [],
+    };
+    const sim = makeSim('shove', arena);
+    const ai = brain('hard', 'shove');
+    const board = ai.makeBoard(sim)!;
+    const me = sim.activeUnit!;
+    const near = sim
+      .units(1)
+      .reduce((a, b) =>
+        dist(b.body.position, me.body.position) < dist(a.body.position, me.body.position) ? b : a
+      );
+    expect(near.hp).toBe(UNIT.maxHp);
+
+    let scored = 0;
+    let worstDamage = 0;
+    let worstKills = 0;
+    for (const side of [1, -1] as const) {
+      for (let deg = 1; deg <= 89; deg += 2) {
+        for (let len = 14; len <= 165; len += 4) {
+          const rad = (deg * Math.PI) / 180;
+          const drag = { x: side * Math.cos(rad) * len, y: Math.sin(rad) * len };
+          const outcome = ai.evaluateThrow(sim, board, 'boulder', drag);
+          if (!outcome) continue;
+          scored++;
+          worstDamage = Math.max(worstDamage, outcome.foeDamage);
+          worstKills = Math.max(worstKills, outcome.foeKills);
+        }
+      }
+    }
+
+    // Not vacuous: the sweep has to have produced real scored shots.
+    expect(scored).toBeGreaterThan(200);
+    // No single reachable pirate can be hurt for more than he has, and one pirate is one
+    // kill. Both were violated by the double credit.
+    expect(worstDamage).toBeLessThanOrEqual(near.hp + 0.001);
+    expect(worstKills).toBeLessThanOrEqual(1);
+  }, 60_000);
 });
 
 // ---------------------------------------------------------------- friendly fire
@@ -523,24 +621,7 @@ describe('the AI does not kill its own crew', () => {
    * an AI that never fires it has simply lost a weapon.
    */
   it('does cast the tidal wave when only the enemy is on the low ground', () => {
-    const arena: Arena = {
-      name: 'wave-yes',
-      width: WORLD.width,
-      height: WORLD.height,
-      waterLine: WORLD.waterLine,
-      terrain: [
-        { x: 0, y: 440, width: WORLD.width, height: 120, style: 'rock' },
-        { x: 120, y: 300, width: 240, height: 28, style: 'wood' },
-      ],
-      spawns: [
-        { team: 0, x: 180, y: 260 },
-        { team: 0, x: 300, y: 260 },
-        { team: 1, x: 1200, y: 400 },
-        { team: 1, x: 1320, y: 400 },
-      ],
-      props: [],
-    };
-    const sim = makeSim('wave-yes', arena);
+    const sim = makeSim('wave-yes', waveArena());
     const crest = sim.waveCrestY;
     for (const u of sim.units(0)) expect(u.body.position.y).toBeLessThan(crest);
     for (const u of sim.units(1)) {
@@ -551,6 +632,76 @@ describe('the AI does not kill its own crew', () => {
 
     const action = brain('hard', 'wave-yes').planAction(sim);
     expect(action.kind).toBe('wave');
+  });
+
+  /**
+   * THE WEAPON LADDER. `DifficultyTuning.weapons` is what makes "Easy: cherry bomb only"
+   * true, and it was being ignored by the two weapons that are not thrown.
+   *
+   * PROVEN TO FAIL: this is a real defect that shipped in the first push of this branch.
+   * `usableWeapons()` consults `cfg.weapons`, but `evaluateWave` and `evaluateCrates`
+   * gated on `sim.canUseWeapon(...)` alone — a SIMULATION check (turn rules, burst lock,
+   * ammo), and every team starts with a tidal wave and six crates, so it says yes at every
+   * difficulty. Measured on this exact board before the fix:
+   *
+   *   easy    -> wave (tidal wave: 2 enemy drowned on the low ground, 0 of ours)
+   *   normal  -> wave (tidal wave: 2 enemy drowned on the low ground, 0 of ours)
+   *   hard    -> wave (tidal wave: 2 enemy drowned on the low ground, 0 of ours)
+   *
+   * Worse than a scoring slip: the wave is not aimed, so `addNoise` never touches it and
+   * `AI.wave.minEnemyDeaths` means it only fires as an outright multi-kill. It was the one
+   * weapon where Easy played at exactly Hard's strength. Reverting either `mayUse` call
+   * brings this straight back.
+   */
+  it('keeps the tidal wave to the difficulties that are given it', () => {
+    for (const difficulty of DIFFICULTIES) {
+      const sim = makeSim('wave-ladder', waveArena());
+      for (const u of sim.units(1)) u.hp = 20;
+      const action = brain(difficulty, `ladder-${difficulty}`).planAction(sim);
+      const allowed: readonly WeaponId[] = AI.levels[difficulty].weapons;
+      if (!allowed.includes('tidalWave')) expect(action.kind, difficulty).not.toBe('wave');
+    }
+    // Not vacuous: exactly one difficulty has the wave, and it does cast it here.
+    expect(
+      DIFFICULTIES.filter((d) => (AI.levels[d].weapons as readonly WeaponId[]).includes('tidalWave'))
+    ).toEqual([
+      'hard',
+    ]);
+  });
+
+  it('keeps crates to the difficulties that are given them', () => {
+    for (const difficulty of DIFFICULTIES) {
+      const sim = makeSim('crate-ladder');
+      // A wounded pirate with a foe in range and nothing worth shooting at — the exact
+      // situation `evaluateCrates` exists for.
+      for (const u of sim.units(sim.turn.team)) u.hp = 8;
+      const me = sim.activeUnit!;
+      const foe = sim.units(1 - sim.turn.team)[0]!;
+      Matter.Body.setPosition(foe.body, {
+        x: me.body.position.x + 260,
+        y: me.body.position.y,
+      });
+      const action = brain(difficulty, `crates-${difficulty}`).planAction(sim);
+      if (!(AI.levels[difficulty].weapons as readonly WeaponId[]).includes('crates')) {
+        expect(action.kind, difficulty).not.toBe('place');
+      }
+    }
+    expect(AI.levels.easy.weapons).not.toContain('crates');
+  });
+
+  /**
+   * PROVEN TO FAIL: giving Easy the tidal wave in `AI.levels` throws at startup with
+   * "hard must have at least normal's arsenal" if the ladder is broken the other way, and
+   * removing `crates` from Hard throws the same. Confirmed by editing tuning.ts.
+   */
+  it('demands the arsenal is a ladder too', () => {
+    for (let i = 1; i < DIFFICULTIES.length; i++) {
+      const lower = AI.levels[DIFFICULTIES[i - 1]!].weapons;
+      const upper: readonly string[] = AI.levels[DIFFICULTIES[i]!].weapons;
+      for (const w of lower) expect(upper).toContain(w);
+    }
+    // And strictly growing, or "the whole arsenal" means nothing.
+    expect(AI.levels.hard.weapons.length).toBeGreaterThan(AI.levels.easy.weapons.length);
   });
 });
 

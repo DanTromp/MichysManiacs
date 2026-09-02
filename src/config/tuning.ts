@@ -1213,6 +1213,16 @@ export function assertAiIsSane(): void {
     if (hi.cfg.fluffChance > lo.cfg.fluffChance) {
       problems.push(`${hi.id} must fluff no more often than ${lo.id}`);
     }
+    // The ARSENAL is a ladder too, and it is the one axis nothing else would notice:
+    // every team starts with a tidal wave and six crates, so the simulation says yes to
+    // both at every difficulty and only this table says otherwise.
+    const above: readonly WeaponId[] = hi.cfg.weapons;
+    const missing = lo.cfg.weapons.filter((w) => !above.includes(w));
+    if (missing.length > 0) {
+      problems.push(
+        `${hi.id} must have at least ${lo.id}'s arsenal, but is missing ${missing.join(', ')}`
+      );
+    }
   }
 
   if (AI.search.minDragPx <= SLING.deadZonePx) {

@@ -169,6 +169,37 @@ legal, shoves the pirate against a pillar so that it is not, and requires the AI
 the moment of firing. With the re-check removed it fails with the original message. The
 match-level population check is kept alongside it, but as a supplement, not as the guard.
 
+### The ninth, and the tenth hiding behind it
+
+The CI check for "the player cannot act during the computer's turn" read `scene.armed` and
+`scene.drag` **after** `mouse.up()`. Both are always false at that point: the pointerup
+handler opens with `if (!this.drag?.active) return; const drag = this.drag; this.drag = null;`
+and its success path sets `armed = false`. So the check could not distinguish a lock that
+worked from one that did not, and it printed PASS with every `cpuTurn()` guard deleted.
+
+Sampling **mid-drag** is the fix — with the lock, `scene.drag` is never created; without it,
+it is `{ active: true }` — and the discriminator the old code had already computed and thrown
+away, `blueCanMove`, is now part of the verdict rather than only the log line.
+
+Proving *that* exposed a second, larger problem in the same probe, and this one no choice of
+field would have fixed. The probe clicks on the computer's active pirate. Handover has just
+moved the turn to the far side of a 1440px arena, and the camera lerps at `CAMERA.lerp` per
+frame — so for the first second the pirate is off the right-hand edge of the 960px viewport.
+The computed click landed at **x = 1620 on a 1200px canvas**: outside it. The press never
+reached Phaser at all, so *the drag path was never exercised in the first place*, with or
+without the lock. It now waits for the pirate to come on screen and fails loudly if he never
+does.
+
+Measured both ways, after both fixes:
+
+```
+guards in place  -> {"dragCreated":false,"blueCanMove":true}   PASS
+guards removed   -> {"dragCreated":true, "blueCanMove":false}  FAIL
+```
+
+The second line is the player stealing the computer's move, which is exactly the defect the
+check is for.
+
 ## Two things the AI can do to itself
 
 **Drowning during its own move.** `scoreLanding` penalises landing near a slab edge, but the
@@ -184,6 +215,18 @@ back onto the lip, which is how the test found the second half of the bug.
 "tosses a cherry bomb right into the ocean" — but a 0.455 rad fluff was dropping bombs on its
 own pirates in three of four benched games. The perturbed drag is now scored, and reverted if
 it would kill one of its own. Missing is the charm; conceding the match is not.
+
+**Crediting the same victim twice with a boulder.** A unit struck in flight is credited for
+the shove, and the corridor walk then starts from the body-hit point — but the victim's
+centre sits ~22px beyond that entry point on his own inflated AABB, inside `probeStepPx` and
+well inside the corridor's height, so he was caught by the walk as well. `credit()` adds a
+kill per call. Swept finely on a flat board with one enemy in reach: **54 shots credited
+29.2 damage to a 28 HP pirate**, and across eight boards 329 did. The walk's exclusion list
+is now seeded with the mid-air victim, and kept separate from the list it pays out, since the
+seeded entry must be excluded from both. `impactVelocity` was also wrong here — it is taken
+from the end of the whole trajectory, which is the terrain impact somewhere past the body
+hit, so both the roll direction and the `minRollSpeed` gate were using the wrong velocity;
+`velocityAtFrame` is used when there is a body hit.
 
 ## Pacing, and why the search is sliced
 
@@ -233,18 +276,48 @@ from both sides of the board (24 matches per matchup):
 
 | matchup | wins for the stronger side |
 |---|---|
-| Hard vs Easy | **24 / 24** |
+| Hard vs Easy | **23 / 24** |
 | Normal vs Easy | **21 / 24** |
-| Hard vs Normal | 12 / 24 |
+| Hard vs Normal | 15 / 24 |
 
-Hard against Normal is even, and that is mostly the board rather than the AI. A good turn
-removes ~20 of a crew's 56 HP, so whoever shoots first is a long way ahead: the mirror
-matchups (`hard vs hard`, `normal vs normal`) go 7–5 to the first mover on their own.
+Hard against Normal is the narrowest gap, and that is mostly the board rather than the AI. A
+good turn removes ~20 of a crew's 56 HP, so whoever shoots first is a long way ahead: the
+mirror matchups (`hard vs hard`, `normal vs normal`) come out 6–6, i.e. exactly even, which
+is the sanity check that says these numbers are measuring skill and not seed.
+
+> These were re-measured after the weapon-ladder fix below. The first set was taken while
+> Easy and Normal could still cast the tidal wave, so "Easy is beatable" had never actually
+> been measured against the Easy that was designed.
 
 The gradient a *person* feels is clearer, because a human opponent is a fixed quantity.
 `npm run verify:ai` plays the shipped artifact against all three with the same scripted
 player. Those are single matches with a lot of variance, so read them as anecdotes and the
 table above as the measurement.
+
+## The weapon ladder, and the axis nothing was watching
+
+`DifficultyTuning.weapons` is what makes "Easy: cherry bomb only" true. It was consulted by
+`usableWeapons()` — and *only* by `usableWeapons()*, which the planner then filters down to
+`kind === 'thrown'`. The two weapons that are not thrown never saw it: `evaluateWave` and
+`evaluateCrates` gated on `sim.canUseWeapon(...)` alone.
+
+That is a *simulation* check — turn rules, burst lock, ammunition — and every team starts
+with `tidalWave: 1` and `crates: 6`, so it says yes at every difficulty. Measured on the
+`wave-yes` board before the fix:
+
+```
+easy    -> wave (tidal wave: 2 enemy drowned on the low ground, 0 of ours)
+normal  -> wave (tidal wave: 2 enemy drowned on the low ground, 0 of ours)
+hard    -> wave (tidal wave: 2 enemy drowned on the low ground, 0 of ours)
+```
+
+Worse than an ordinary scoring slip. The wave is **not aimed**, so no amount of hand tremor
+degrades it, and `AI.wave.minEnemyDeaths` means it only ever fires as an outright multi-kill.
+It was the one weapon on which Easy played at *exactly* Hard's strength.
+
+Both now go through `mayUse()`, which requires the difficulty's arsenal **and** the
+simulation's permission, and `assertAiIsSane` gained a subset check: level *n*'s weapons must
+contain level *n−1*'s, so the arsenal is a ladder that fails at startup if it stops being one.
 
 ## Consequences
 

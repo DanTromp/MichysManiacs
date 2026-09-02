@@ -280,13 +280,33 @@ for (const [index, difficulty] of ['easy', 'normal', 'hard'].entries()) {
     }
   });
 
-  const lockProbe = await page.evaluate(() => {
+  const lockProbe = await page.evaluate(async () => {
     const scene = window.__game.scene.getScene('arena');
+    // WAIT FOR THE CAMERA. It lerps towards the active pirate at CAMERA.lerp per frame, and
+    // handover has just moved the turn to the far side of a 1440px arena — so for the first
+    // second or so the computer's pirate is off the right-hand edge of the 960px viewport.
+    // Without this wait the probe below computed a click at x=1620 on a 1200px canvas, i.e.
+    // OUTSIDE it, so the press never reached Phaser at all and the check passed whatever
+    // the lock did. That is the same class of defect as the one this test exists to catch.
+    const deadline = Date.now() + 15000;
+    const onScreen = () => {
+      const c = scene.cameras.main;
+      const u = scene.sim.activeUnit;
+      if (!u) return false;
+      const x = (u.body.position.x - c.scrollX) * c.zoom;
+      const y = (u.body.position.y - c.scrollY) * c.zoom;
+      return x > 60 && x < c.width - 60 && y > 60 && y < c.height - 60;
+    };
+    while (!onScreen() && Date.now() < deadline) {
+      await new Promise((r) => requestAnimationFrame(r));
+    }
+
     const cam = scene.cameras.main;
     const u = scene.sim.activeUnit;
     return {
       team: scene.sim.turn.team,
       turnNumber: scene.sim.turn.turnNumber,
+      onScreen: onScreen(),
       hp: [scene.sim.teamHp(0).current, scene.sim.teamHp(1).current],
       x: u ? (u.body.position.x - cam.scrollX) * cam.zoom : 0,
       y: u ? (u.body.position.y - cam.scrollY) * cam.zoom : 0,
@@ -294,13 +314,48 @@ for (const [index, difficulty] of ['easy', 'normal', 'hard'].entries()) {
       h: cam.height,
     };
   });
+  if (!lockProbe.onScreen) {
+    throw new Error('the computer pirate never came on screen; the lock probe cannot aim at him');
+  }
   const box = await page.locator('canvas').boundingBox();
   const sx = box.x + (lockProbe.x / lockProbe.w) * box.width;
   const sy = box.y + (lockProbe.y / lockProbe.h) * box.height;
   const pxPerWorld = box.width / lockProbe.w;
+
   await page.mouse.move(sx, sy);
   await page.mouse.down();
   await page.mouse.move(sx - 90 * pxPerWorld, sy + 40 * pxPerWorld, { steps: 10 });
+
+  /**
+   * THE DISCRIMINATOR, sampled WHILE THE BUTTON IS STILL DOWN.
+   *
+   * The first version of this check read `armed` and `drag` *after* `mouse.up()`. That
+   * cannot fail. `ArenaScene`'s pointerup handler opens with `if (!this.drag?.active)
+   * return; const drag = this.drag; this.drag = null;` and its success path sets
+   * `this.armed = false` — so after ANY release both are false, whether or not the drag
+   * reached the simulation.
+   *
+   * Mid-drag is the only moment the two states differ: with the lock, pointerdown returns
+   * early and `scene.drag` is never created; without it, `scene.drag` is
+   * `{ active: true, ... }` and the computer's move is spent.
+   *
+   * PROVEN, by deleting every `cpuTurn()` layer gating the drag path in `ArenaScene`
+   * (pointerdown, pointerup, `inputMode`, `slingMode`), rebuilding, and re-running:
+   *
+   *   guards in place  -> {"dragCreated":false,"blueCanMove":true}   PASS
+   *   guards removed   -> {"dragCreated":true, "blueCanMove":false}  FAIL
+   *
+   * Doing that also exposed a SECOND way this check measured nothing, which no amount of
+   * choosing the right field would have fixed — see the camera wait in `lockProbe` above.
+   */
+  const midDrag = await page.evaluate(() => {
+    const scene = window.__game.scene.getScene('arena');
+    return {
+      dragCreated: Boolean(scene.drag),
+      dragActive: Boolean(scene.drag && scene.drag.active),
+      team: scene.sim.turn.team,
+    };
+  });
   await shot(`ai-${index}1-locked-${difficulty}`);
   await page.mouse.up();
   await page.waitForTimeout(400);
@@ -314,15 +369,31 @@ for (const [index, difficulty] of ['easy', 'normal', 'hard'].entries()) {
     const scene = window.__game.scene.getScene('arena');
     return {
       team: scene.sim.turn.team,
+      turnNumber: scene.sim.turn.turnNumber,
       armed: scene.armed,
-      dragActive: Boolean(scene.drag),
-      // If the drag had reached the simulation, blue's move would be spent.
+      // If the drag had reached the simulation, the computer's move would be spent.
       blueCanMove: scene.sim.turn.canMove(),
     };
   });
+
   const lockHeld =
-    afterLock.armed === false && afterLock.dragActive === false && lockProbe.team === 1;
-  console.log(`  input locked during the computer's turn: ${lockHeld} ${JSON.stringify(afterLock)}`);
+    // The computer really did hold the turn throughout, or none of this measured anything.
+    lockProbe.team === 1 &&
+    midDrag.team === 1 &&
+    afterLock.team === 1 &&
+    // The press never became a drag.
+    midDrag.dragCreated === false &&
+    // The drag never reached the simulation: the move is unspent...
+    afterLock.blueCanMove === true &&
+    // ...and [enter] did not end the computer's turn out from under it.
+    afterLock.turnNumber === lockProbe.turnNumber &&
+    // And [2] did not arm a weapon on the player's behalf.
+    afterLock.armed === false;
+
+  console.log(
+    `  input locked during the computer's turn: ${lockHeld} ` +
+      `${JSON.stringify({ ...midDrag, ...afterLock })}`
+  );
 
   // --- watch it think, and watch it aim ----------------------------------------------
   const watched = await page.evaluate(async () => {

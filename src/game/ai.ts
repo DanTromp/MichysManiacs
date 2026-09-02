@@ -174,6 +174,14 @@ function segmentHitsBody(a: Vec2, b: Vec2, e: Entity, pad: number): Vec2 | null 
   return { x: a.x + dx * tMin, y: a.y + dy * tMin };
 }
 
+/** The first solid body a flight path passes through, and the frame it happens on. */
+interface BodyHit {
+  at: Vec2;
+  entity: Entity;
+  /** Index into `Trajectory.points`. The velocity there is not the velocity at the end. */
+  frame: number;
+}
+
 /**
  * The first solid body the flight path passes through, if any, and the frame it happens on.
  *
@@ -190,7 +198,7 @@ function firstBodyHit(
   pad: number,
   owner: Entity,
   ownerGraceFrames: number
-): { at: Vec2; entity: Entity } | null {
+): BodyHit | null {
   const pts = traj.points;
   for (let i = 1; i < pts.length; i++) {
     const a = pts[i - 1]!;
@@ -204,7 +212,7 @@ function firstBodyHit(
       const d = dist(a, at);
       if (!best || d < best.d) best = { at, entity: e, d };
     }
-    if (best) return { at: best.at, entity: best.entity };
+    if (best) return { at: best.at, entity: best.entity, frame: i };
   }
   return null;
 }
@@ -245,6 +253,21 @@ function impactVelocity(traj: Trajectory): Vec2 {
   }
   if (pts.length === 2) return { x: pts[1]!.x - pts[0]!.x, y: pts[1]!.y - pts[0]!.y };
   return { x: 0, y: 0 };
+}
+
+/**
+ * Free-flight velocity at a given frame of a trajectory.
+ *
+ * Needed because the trajectory's *end* is the terrain impact, which is not where a
+ * mid-air body hit happened. Using the end velocity for a body hit picks the wrong roll
+ * direction and tests the wrong speed against `minRollSpeed` — the stone can be
+ * travelling one way when it clips a pirate and quite another by the time it reaches the
+ * ground.
+ */
+function velocityAtFrame(traj: Trajectory, frame: number): Vec2 {
+  const pts = traj.points;
+  const i = Math.max(1, Math.min(frame, pts.length - 1));
+  return { x: pts[i]!.x - pts[i - 1]!.x, y: pts[i]!.y - pts[i - 1]!.y };
 }
 
 /** Is there terrain directly under this point, within `reach` px? */
@@ -539,7 +562,7 @@ export class AiBrain {
     board: Board,
     weapon: ThrownWeapon,
     traj: Trajectory,
-    bodyHit: { at: Vec2; entity: Entity } | null
+    bodyHit: BodyHit | null
   ): ShotOutcome {
     const blast = weapon.blast;
     // A body on the path is hit before the terrain behind it.
@@ -579,7 +602,7 @@ export class AiBrain {
     board: Board,
     weapon: ThrownWeapon,
     traj: Trajectory,
-    bodyHit: { at: Vec2; entity: Entity } | null
+    bodyHit: BodyHit | null
   ): ShotOutcome {
     const blast = weapon.blast;
     const impact = traj.impact;
@@ -631,7 +654,7 @@ export class AiBrain {
     board: Board,
     weapon: ThrownWeapon,
     traj: Trajectory,
-    bodyHit: { at: Vec2; entity: Entity } | null
+    bodyHit: BodyHit | null
   ): ShotOutcome {
     const shove = weapon.shove;
     const impact = traj.impact;
@@ -679,7 +702,12 @@ export class AiBrain {
       );
     }
 
-    const v = impactVelocity(traj);
+    // The velocity that matters is the one at the point the roll starts from, which is the
+    // BODY HIT when there is one — not the end of the trajectory, which is the terrain
+    // impact somewhere past it. The stone can be travelling one way when it clips a pirate
+    // and quite another by the time it reaches the ground, and both the roll direction and
+    // the `minRollSpeed` gate depend on getting this right.
+    const v = bodyHit ? velocityAtFrame(traj, bodyHit.frame) : impactVelocity(traj);
     const landing = topFaceLanding(
       at,
       board.terrain,
@@ -694,7 +722,21 @@ export class AiBrain {
       // Walk the corridor forwards until the ground runs out or the reach does.
       let travelled = 0;
       let ranOff = false;
-      const caught: Entity[] = [];
+      /**
+       * Everyone the corridor has accounted for, seeded with the mid-air victim.
+       *
+       * He has ALREADY been credited above, and his centre sits ~22px beyond the entry
+       * point on his own inflated AABB — inside `probeStepPx` and well inside the
+       * corridor's height — so without this seed he is caught again and credited a second
+       * time. `credit()` increments `foeKills` per call, so one pirate scored as TWO kills
+       * (+68) plus ~29 damage against a 28 HP unit, which outbids a genuinely better
+       * cherry bomb.
+       *
+       * Kept separate from `toCredit` because this list is the exclusion set: the seeded
+       * victim must be excluded from the walk AND from the payout below.
+       */
+      const seen: Entity[] = bodyHit?.entity ? [bodyHit.entity] : [];
+      const toCredit: Entity[] = [];
       while (travelled < AI.boulder.rollReachPx) {
         travelled += AI.boulder.probeStepPx;
         const x = at.x + dir * travelled;
@@ -707,16 +749,17 @@ export class AiBrain {
           break;
         }
         for (const e of [...board.foes, ...board.allies, ...board.props]) {
-          if (caught.includes(e)) continue;
+          if (seen.includes(e)) continue;
           const p = e.body.position;
           if (Math.sign(p.x - at.x) !== dir) continue;
           if (Math.abs(p.x - x) > AI.boulder.probeStepPx) continue;
           if (Math.abs(p.y - surfaceY) > AI.boulder.corridorHalfHeightPx * 2) continue;
-          caught.push(e);
+          seen.push(e);
+          toCredit.push(e);
         }
       }
 
-      for (const e of caught) {
+      for (const e of toCredit) {
         if (e.kind !== 'unit') {
           props++;
           continue;
@@ -851,11 +894,30 @@ export class AiBrain {
   }
 
   /**
+   * Is this weapon in this difficulty's arsenal, AND available in the game right now?
+   *
+   * Both halves are required and they answer different questions. `sim.canUseWeapon` is
+   * the SIMULATION's answer — turn rules, burst lock, ammunition — and every team starts
+   * with a tidal wave and six crates, so it says yes to both on turn one at every
+   * difficulty. `cfg.weapons` is the DIFFICULTY's answer, and it is the only thing that
+   * makes "Easy: cherry bomb only" true.
+   *
+   * Missing the second half is not a small thing for the wave in particular: it is not
+   * aimed, so no amount of hand tremor degrades it, and `AI.wave.minEnemyDeaths` means it
+   * only ever fires as an outright multi-kill. Easy was casting it at exactly Hard's
+   * strength — measured on the `wave-yes` board, all three difficulties drowned two
+   * pirates with it.
+   */
+  private mayUse(sim: Simulation, weapon: WeaponId): boolean {
+    return this.cfg.weapons.includes(weapon) && sim.canUseWeapon(weapon);
+  }
+
+  /**
    * TIDAL WAVE. It hits EVERYONE below a fixed crest, its own crew included, and there is
    * exactly one of them. A naive AI fires it on turn one and kills its own pirate.
    */
   private evaluateWave(sim: Simulation, board: Board): AiAction | null {
-    if (!sim.canUseWeapon('tidalWave')) return null;
+    if (!this.mayUse(sim, 'tidalWave')) return null;
     const crest = sim.waveCrestY;
     const w = WEAPONS.tidalWave;
 
@@ -895,7 +957,7 @@ export class AiBrain {
    * turn when there is no shot worth taking and somebody is close enough to be shooting.
    */
   private evaluateCrates(sim: Simulation, board: Board): AiAction | null {
-    if (!sim.canUseWeapon('crates')) return null;
+    if (!this.mayUse(sim, 'crates')) return null;
     if (board.foes.length === 0) return null;
 
     // Cover is for pirates who are being hit. Two healthy AIs with no shot both reach for
