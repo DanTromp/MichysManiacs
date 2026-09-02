@@ -35,26 +35,17 @@ export default defineConfig({
         }
       : {},
   },
-  plugins: RELEASE
-    ? [
-        viteSingleFile({ removeViteModuleLoader: true }),
-        {
-          // vite-plugin-singlefile keeps type="module" on the inlined tag; strip it
-          // so the file:// CORS module restriction never applies.
-          name: 'classic-script-tag',
-          enforce: 'post',
-          generateBundle(_options, bundle) {
-            for (const file of Object.values(bundle)) {
-              if (file.type === 'asset' && file.fileName.endsWith('.html')) {
-                file.source = String(file.source)
-                  .replace(/<script type="module"/g, '<script')
-                  .replace(/ crossorigin(=".*?")?/g, '');
-              }
-            }
-          },
-        },
-      ]
-    : [],
+  /**
+   * `removeViteModuleLoader` must stay OFF. It strips the first
+   * `(function(){ ... })();` it finds after the inlined script tag, intending to remove
+   * Vite's module-preload polyfill — but our bundle is emitted as an IIFE, so it starts
+   * with exactly that pattern and the plugin eats the beginning of the game. The polyfill
+   * is not emitted here anyway (`modulePreload: false`, format `iife`).
+   *
+   * The leftover `type="module"` / `crossorigin` attributes are stripped afterwards in
+   * tools/build-release.mjs, which also verifies the result would actually run.
+   */
+  plugins: RELEASE ? [viteSingleFile({ removeViteModuleLoader: false })] : [],
   test: {
     environment: 'node',
     include: ['tests/**/*.test.ts'],

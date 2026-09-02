@@ -145,6 +145,12 @@ export const SLING = {
 
   /** Player must grab within this radius of the active unit to start a drag. */
   grabRadiusPx: 46,
+  /**
+   * When false the player can start the drag anywhere on screen and the band is still
+   * anchored to the unit. This is noticeably better with a mouse — precise grabbing is
+   * fiddly and adds nothing — but `grabRadiusPx` is kept so it can be turned back on.
+   */
+  requireGrab: false,
 
   /** If true the unit flies *along* the drag instead of opposite to it. */
   invertDrag: false,
