@@ -206,6 +206,34 @@ export const SLING = {
 
   /** How far in front of the unit's centre a projectile spawns, along the launch axis. */
   muzzleOffsetPx: 26,
+  /**
+   * The muzzle is clamped back out of static terrain (`Simulation.muzzle()`). If the
+   * clamp has to pull it closer to the unit's centre than this, the direction is treated
+   * as BLOCKED and the throw is refused.
+   *
+   * Without a floor, a pirate stood flush against a wall spawned ordnance at his own
+   * centre, where the resolver ejected it in an essentially arbitrary direction — a cherry
+   * bomb aimed into the wall detonated 68px behind him. Refusing instead makes the aim
+   * line and the shot agree by construction: the preview reports the direction blocked,
+   * and a blocked direction cannot be fired. That matters most for the Stage 4 AI, which
+   * scores shots from the preview and must never be handed a different outcome.
+   *
+   * `UNIT.width / 2`, so the muzzle must at least reach the edge of the thrower's own
+   * footprint. Overlapping the thrower *slightly* is expected and is what
+   * `ownerGraceFrames` is for; being buried at his centre is not.
+   */
+  minMuzzleClearancePx: 10,
+  /**
+   * Projectile-vs-terrain overlap tolerated at the muzzle, in px.
+   *
+   * Zero tolerance is wrong: a boulder released beside a pillar it grazes by 1.8px is
+   * completely safe, and refusing it would stop a pirate lobbing anything straight up
+   * merely for standing next to something. What must never happen is *deep* burial, where
+   * the resolver's separation axis flips and ejects the shot out the far side — that
+   * starts at the slab half-thickness, `PHYSICS.minTerrainThickness / 2` = 12px.
+   * `assertWeaponsAreSafe` holds this well below it.
+   */
+  muzzleOverlapAllowancePx: 2.5,
 
   /** Player must grab within this radius of the active unit to start a drag. */
   grabRadiusPx: 46,
@@ -240,6 +268,9 @@ export const AIM = {
 } as const;
 
 // ---------------------------------------------------------------------------- weapons
+
+/** How the tidal wave's shove is oriented. Implemented by `wavePush` in game/combat.ts. */
+export type WavePushMode = 'sweep' | 'outward';
 
 export type WeaponId = 'cherryBomb' | 'dynamite' | 'boulder' | 'crates' | 'tidalWave';
 
@@ -357,6 +388,11 @@ export interface GlobalWeapon extends WeaponCommon {
   /** Velocity delta handed to anything the front passes over. */
   pushX: number;
   pushY: number;
+  /**
+   * Which way that push points. See `wavePush` in `game/combat.ts`; the choice was made
+   * by measurement, not taste (docs/decisions/0004-weapon-identity.md).
+   */
+  pushMode: WavePushMode;
 }
 
 export type Weapon = ThrownWeapon | PlacedWeapon | GlobalWeapon;
@@ -552,6 +588,22 @@ export const WEAPONS = {
     damage: 24,
     pushX: 6.5,
     pushY: -3.2,
+    /**
+     * [S2] MEASURED, not chosen by taste, on the shipped arena with both crews casting —
+     * see docs/decisions/0004-weapon-identity.md.
+     *
+     * `sweep` (push along the front's travel) shoves the low crew inland, and lands on the
+     * designed 23/24 exactly: caster's crew 5 HP, enemy's 4 HP, nobody drowns, either way
+     * round. `outward` sounds more physical but is worse here — the low spawns sit only
+     * ~104px from their own island's outer edge, so it pushes the caster's own pirate off
+     * the map.
+     *
+     * The asymmetry originally blamed on this knob was not this knob: the wave was
+     * *destroying* every prop it washed over, detonating both beaches' barrels, and the
+     * front reaches the caster's crew before their barrels but the enemy's barrels before
+     * their crew. Fixed at the source in `stepWave`.
+     */
+    pushMode: 'sweep',
   },
 } satisfies Record<WeaponId, Weapon>;
 
@@ -653,6 +705,16 @@ export function assertWeaponsAreSafe(): void {
         if (weapon.shove.fullImpulseSpeed <= 0) {
           problems.push(`${weapon.name}: shove fullImpulseSpeed must be positive`);
         }
+        // "The boulder can never kill alone; the water does that part" is a stated design
+        // property (DESIGN.md, and docs/decisions/0004-weapon-identity.md), not a
+        // coincidence of the current numbers.
+        if (weapon.shove.maxDamage >= UNIT.maxHp) {
+          problems.push(
+            `${weapon.name}: shove maxDamage ${weapon.shove.maxDamage} would kill a ` +
+              `full-health ${UNIT.maxHp} HP pirate outright — a shove weapon is meant to ` +
+              `kill by pushing its victim somewhere fatal, not by the push itself`
+          );
+        }
       }
 
       if (!weapon.blast && !weapon.shove) {
@@ -712,6 +774,55 @@ export function assertWeaponsAreSafe(): void {
   // Exploding props go through the same `explode()` path as weapons, so they get the same
   // budget check. A barrel chain is the exact case that motivated the clamp.
   checkBlast('Gunpowder barrel', MATERIALS.barrel.blast);
+
+  /*
+   * MUZZLE BURIAL.
+   *
+   * `SLING.muzzleOffsetPx` (26) exceeds the pirate's half-width (10), so an unclamped
+   * muzzle put ordnance up to `26 - 10 + radius` = 28px inside a wall the thrower was
+   * touching — well past the 12px half-thickness of a minimum slab, which is where
+   * Matter's resolver starts ejecting bodies out the FAR side.
+   *
+   * That is fixed structurally rather than by tuning: `Simulation.muzzle()` clamps the
+   * offset back out of terrain, and a direction with no room left is refused outright.
+   * Asserting the raw `26 - 10 + 12 <= 12` here would therefore be a false alarm — it can
+   * only be satisfied by `muzzleOffsetPx <= 10`, which puts the muzzle inside the pirate
+   * on every throw and makes the game worse.
+   *
+   * What IS worth asserting is the residual. The clamp will not place a muzzle overlapping
+   * terrain by more than `muzzleOverlapAllowancePx`, and will not pull it closer to the
+   * thrower than `minMuzzleClearancePx` (closer than that, the direction is refused
+   * outright). Both must stay inside the half-thickness even if the clamp were bypassed.
+   */
+  const thrown = (Object.values(WEAPONS) as Weapon[]).filter(
+    (w): w is ThrownWeapon => w.kind === 'thrown'
+  );
+  const widest = thrown.reduce((a, b) => (b.radius > a.radius ? b : a), thrown[0]!);
+  const halfThickness = PHYSICS.minTerrainThickness / 2;
+
+  if (SLING.muzzleOverlapAllowancePx * 2 > halfThickness) {
+    problems.push(
+      `muzzle overlap allowance ${SLING.muzzleOverlapAllowancePx}px (worst case twice ` +
+        `that, for a start point already grazing) is at or past the ${halfThickness}px ` +
+        `half-thickness of the thinnest legal slab, where the resolver starts ejecting ` +
+        `bodies out the FAR side`
+    );
+  }
+  const residual =
+    SLING.minMuzzleClearancePx + widest.radius - Math.min(UNIT.width, UNIT.height) / 2;
+  if (residual > halfThickness) {
+    problems.push(
+      `${widest.name}: a muzzle at the minimum clearance (${SLING.minMuzzleClearancePx}px) ` +
+        `reaches ${residual.toFixed(1)}px past the thrower's own edge, beyond the ` +
+        `${halfThickness}px half-thickness of the thinnest legal slab`
+    );
+  }
+  if (SLING.minMuzzleClearancePx >= SLING.muzzleOffsetPx) {
+    problems.push(
+      `muzzle clearance floor (${SLING.minMuzzleClearancePx}px) must be below the offset ` +
+        `(${SLING.muzzleOffsetPx}px), or every throw is either blocked or unclamped`
+    );
+  }
 
   // Design invariant from DESIGN.md section 4: dynamite has the largest blast in the game.
   // If tuning ever breaks this, dynamite has lost its identity and is just a big cherry bomb.

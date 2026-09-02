@@ -222,7 +222,11 @@ const playTurn = (used) =>
         sim.performMove(best.drag);
         moved = Math.round(startGap - best.d);
         await settle('resolvingMove');
-        unit = sim.activeUnit ?? unit;
+        // The greedy "get as close as possible" move sometimes flings him into the sea
+        // between the islands — he lands on terrain as predicted, then slides off. That
+        // is a real (if daft) play, not a bug; report it as what it is.
+        if (!sim.activeUnit) return { moved, skipped: 'drowned during his own move' };
+        unit = sim.activeUnit;
       }
     }
 
@@ -267,7 +271,9 @@ const playTurn = (used) =>
         const rad = (deg * Math.PI) / 180;
         const drag = { x: side * Math.cos(rad) * len, y: Math.sin(rad) * len };
         const p = sim.previewSling('throw', drag, weapon);
-        if (!p) continue;
+        // A blocked direction is one the game will refuse, and the preview says so. This
+        // is the contract the Stage 4 AI will rely on: never score a shot you cannot take.
+        if (!p || p.blocked) continue;
         if (!fallback) fallback = drag;
         if (!p.trajectory.impact || p.trajectory.impactKind === 'water') continue;
         const d = gap(p.trajectory.impact, target);
@@ -276,7 +282,7 @@ const playTurn = (used) =>
     }
     // Even a shot into the sea is a legal turn, and taking it keeps the match moving.
     const drag = best ? best.drag : fallback;
-    if (!drag) return { moved, skipped: 'no shot found' };
+    if (!drag) return { moved, skipped: 'every direction blocked' };
     sim.performThrow(drag, weapon);
     return { moved, weapon, aimError: best ? Number(best.d.toFixed(1)) : null };
   }, used);

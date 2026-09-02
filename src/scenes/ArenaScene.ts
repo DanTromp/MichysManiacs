@@ -769,10 +769,25 @@ export class ArenaScene extends Phaser.Scene {
     const preview = this.sim.previewSling(this.drag.mode, vector, weaponId);
     if (!preview) return;
 
-    const { solution, trajectory, origin } = preview;
+    const { solution, trajectory, origin, blocked } = preview;
     if (solution.inDeadZone) {
       g.lineStyle(1.5, 0xffffff, 0.35);
       g.strokeCircle(anchor.x, anchor.y, SLING.deadZonePx);
+      return;
+    }
+
+    // Terrain leaves no room to release it this way, and `performThrow` will refuse.
+    // Say so loudly rather than drawing a zero-length arc the player has to interpret.
+    if (blocked) {
+      g.lineStyle(3, 0xff4d4d, 0.95);
+      const r = 15;
+      const bx = anchor.x + Math.cos(solution.angleRad) * (SLING.minMuzzleClearancePx + r);
+      const by = anchor.y + Math.sin(solution.angleRad) * (SLING.minMuzzleClearancePx + r);
+      g.strokeCircle(bx, by, r);
+      g.lineBetween(bx - r * 0.7, by - r * 0.7, bx + r * 0.7, by + r * 0.7);
+      g.lineBetween(bx + r * 0.7, by - r * 0.7, bx - r * 0.7, by + r * 0.7);
+      g.lineStyle(2, 0xff4d4d, 0.5);
+      g.lineBetween(anchor.x, anchor.y, bx, by);
       return;
     }
 

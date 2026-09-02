@@ -2,7 +2,7 @@
  * Blast maths. Pure functions, no engine dependency, fully testable.
  */
 
-import { BLAST, type ShoveTuning } from '../config/tuning';
+import { BLAST, type ShoveTuning, type WavePushMode } from '../config/tuning';
 import type { Vec2 } from '../core/matter';
 
 export interface BlastSpec {
@@ -49,6 +49,31 @@ export function blastKnockback(origin: Vec2, target: Vec2, spec: BlastSpec): Vec
     x: nx * magnitude,
     y: ny * magnitude - magnitude * BLAST.upwardBias,
   };
+}
+
+/**
+ * Which way the tidal wave shoves what it catches.
+ *
+ * Not cosmetic. In the shipped arena the low ground is two beaches separated by open
+ * water, so a horizontal shove either pushes a pirate up his own beach (harmless) or out
+ * into the gap (fatal). Getting this wrong turns a weapon whose whole design is *shared*
+ * risk (23 own / 24 enemy) into a self-punishing trap — see
+ * docs/decisions/0004-weapon-identity.md for the measurements.
+ *
+ *  - `sweep`   push along the direction the front is travelling. Physically the obvious
+ *              choice, and what this shipped first.
+ *  - `outward` push away from the middle of the map: a wave rolling in off the sea drives
+ *              what it catches UP the beach, not out into deep water.
+ */
+export function wavePush(
+  victimX: number,
+  waveDir: 1 | -1,
+  arenaWidth: number,
+  spec: { pushX: number; pushY: number },
+  mode: WavePushMode
+): Vec2 {
+  const sign: 1 | -1 = mode === 'sweep' ? waveDir : victimX < arenaWidth / 2 ? -1 : 1;
+  return { x: spec.pushX * sign, y: spec.pushY };
 }
 
 export interface DamageResult {

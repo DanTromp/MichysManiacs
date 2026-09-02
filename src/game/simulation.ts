@@ -29,6 +29,7 @@ import {
   WORLD,
   type BlastTuning,
   type ThrownWeapon,
+  type WavePushMode,
   type WeaponId,
 } from '../config/tuning';
 import {
@@ -40,13 +41,14 @@ import {
   type Vec2,
 } from '../core/matter';
 import type { Rng } from '../core/rng';
-import { predictTrajectory, solveSling, type Rect, type Trajectory } from '../core/ballistics';
+import { predictTrajectory, solveSling, clearOffsetAlong, type Rect, type Trajectory } from '../core/ballistics';
 import {
   applyDamage,
   blastDamage,
   blastKnockback,
   shoveDamage,
   shoveImpulse,
+  wavePush,
   type BlastSpec,
 } from './combat';
 import { createArena, validateArena, type Arena } from './arena';
@@ -183,6 +185,16 @@ export class Simulation {
 
   private wave: WaveState | null = null;
   private waveHit = new Set<number>();
+  /**
+   * Overridable purely so `npm run feel` can measure the alternative push rule against the
+   * shipped one. Gameplay never changes it; the default is the tuning value.
+   */
+  private wavePushMode: WavePushMode = WEAPONS.tidalWave.pushMode;
+
+  /** Measurement hook for tools/feel.ts. Not used by the game. */
+  setWavePushMode(mode: WavePushMode): void {
+    this.wavePushMode = mode;
+  }
 
   constructor(opts: SimOptions) {
     this.M = opts.matter;
@@ -469,12 +481,41 @@ export class Simulation {
 
   // ---------------------------------------------------------------- aiming
 
-  /** Where a launch originates for the active unit, along the given direction. */
-  muzzle(unit: Entity, dir: Vec2): Vec2 {
+  /**
+   * Where a launch originates for the active unit, along the given direction.
+   *
+   * The offset is CLAMPED back so the projectile never spawns inside static terrain.
+   * Without that, a pirate stood against a wall throwing into it spawned ordnance up to
+   * `muzzleOffsetPx - UNIT.width/2 + radius` = 28px inside solid rock — well past the
+   * 12px half-thickness of a minimum-thickness slab. Matter, fighting a 15px/frame launch
+   * velocity while ejecting an overlapping body, then frequently ejected it out the FAR
+   * side, so the shot passed through the wall.
+   *
+   * The aim line was simultaneously telling the exact opposite story: the predictor
+   * correctly saw the overlap and reported a terrain impact at frame 0, i.e. a
+   * zero-length "blocked here" line. That divergence is worse for the Stage 4 AI than for
+   * a human — it would score the shot as blocked and then land the blast on the other
+   * side — so the clamp shares `clearOffsetAlong` with the predictor rather than
+   * reimplementing the geometry.
+   */
+  muzzle(unit: Entity, dir: Vec2, radius = WEAPONS.cherryBomb.radius): Vec2 {
+    const offset = this.muzzleOffset(unit, dir, radius);
     return {
-      x: unit.body.position.x + dir.x * SLING.muzzleOffsetPx,
-      y: unit.body.position.y + dir.y * SLING.muzzleOffsetPx,
+      x: unit.body.position.x + dir.x * offset,
+      y: unit.body.position.y + dir.y * offset,
     };
+  }
+
+  /** The clamped offset itself, so callers can tell a blocked direction from a clear one. */
+  private muzzleOffset(unit: Entity, dir: Vec2, radius: number): number {
+    return clearOffsetAlong(
+      { x: unit.body.position.x, y: unit.body.position.y },
+      dir,
+      SLING.muzzleOffsetPx,
+      radius,
+      this.terrainRects,
+      { allowance: SLING.muzzleOverlapAllowancePx }
+    );
   }
 
   /**
@@ -493,6 +534,12 @@ export class Simulation {
     solution: ReturnType<typeof solveSling>;
     trajectory: Trajectory;
     origin: Vec2;
+    /**
+     * True when terrain leaves no room to place the muzzle, and the throw would be
+     * refused. `performThrow` enforces it, so anything that scores shots from this preview
+     * — the renderer today, the Stage 4 AI later — sees exactly what the game will do.
+     */
+    blocked: boolean;
   } | null {
     const unit = this.activeUnit;
     if (!unit) return null;
@@ -516,10 +563,15 @@ export class Simulation {
           };
 
     const dir = { x: Math.cos(solution.angleRad), y: Math.sin(solution.angleRad) };
+    const offset = mode === 'move' ? 0 : this.muzzleOffset(unit, dir, weapon.radius);
+    const blocked = mode === 'throw' && offset < SLING.minMuzzleClearancePx;
     const origin =
       mode === 'move'
         ? { x: unit.body.position.x, y: unit.body.position.y }
-        : this.muzzle(unit, dir);
+        : {
+            x: unit.body.position.x + dir.x * offset,
+            y: unit.body.position.y + dir.y * offset,
+          };
 
     const trajectory = predictTrajectory(origin, solution.velocity, {
       frictionAir: mode === 'move' ? UNIT.frictionAir : weapon.frictionAir,
@@ -539,7 +591,7 @@ export class Simulation {
       stopAtImpact: AIM.stopAtImpact,
     });
 
-    return { solution, trajectory, origin };
+    return { solution, trajectory, origin, blocked };
   }
 
   private thrownWeapon(id: WeaponId): ThrownWeapon {
@@ -585,6 +637,16 @@ export class Simulation {
     const preview = this.previewSling('throw', drag, weaponId);
     if (!preview) throw new Error('No active unit');
     if (preview.solution.inDeadZone) return;
+    if (preview.blocked) {
+      // Terrain leaves nowhere to put the muzzle. Refusing costs nothing — no ammo, no
+      // turn — and is what the aim line has already been showing. The alternative was
+      // spawning ordnance inside a wall and letting the resolver decide which side of it
+      // to eject the shot from.
+      throw new Error(
+        `${weapon.name} cannot be thrown that way: there is no room between the pirate ` +
+          `and the terrain to release it`
+      );
+    }
 
     this.turn.beginAction();
     this.spendAmmo(unit.team, weaponId);
@@ -1144,14 +1206,19 @@ export class Simulation {
       addClampedVelocity(
         this.M,
         e.body,
-        { x: weapon.pushX * wave.dir, y: weapon.pushY },
+        wavePush(e.body.position.x, wave.dir, this.arena.width, weapon, this.wavePushMode),
         PHYSICS.maxSpeed
       );
       this.resetQuiet(e.id);
 
-      if (e.kind === 'projectile') continue;
-      const amount =
-        e.kind === 'unit' ? (e.team === wave.team ? weapon.ownDamage : weapon.damage) : e.maxHp;
+      if (e.kind !== 'unit') continue;
+      // Props are tumbled, not destroyed. Obliterating them would set off every barrel on
+      // the low ground, which dwarfs the wave's designed 23/24 and — because the front
+      // reaches the caster's own crew BEFORE their barrels, and the enemy's barrels before
+      // their crew — reliably killed the caster's own pirate while the enemy's survived.
+      // Measured both ways in docs/decisions/0004-weapon-identity.md. Water soaking
+      // gunpowder rather than igniting it is also the less silly reading.
+      const amount = e.team === wave.team ? weapon.ownDamage : weapon.damage;
       this.applyHit(e, amount, 'wave');
     }
 

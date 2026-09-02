@@ -95,11 +95,55 @@ water does that part.
 Both crews start with exactly one pirate on each side of that line, so a turn-one wave is a
 clean one-for-one trade. Verified symmetric by casting it from each side in turn.
 
-It is worth more than its 23/24 when there is gunpowder on the beach — a wave that washes
-over the arena's barrels sets all four off, and in the default formation that reliably
-drowns the caster's own low pirate. That is not a bug and it was not tuned away: it is the
-weapon working. The counterplay is to **sling your low pirate onto the high platform first,
-then cast** — a genuine two-step play that the move→fire ordering exists to allow.
+#### The wave was a self-punishing trap, and the cause was not what it looked like
+
+Review found that although the numbers are symmetric (23 own / 24 enemy), the *outcome* was
+not: the caster's own low pirate drowned while the enemy's survived on 4/28 — whichever
+crew cast it. The suspicion was the knockback direction, which pushes along the front's
+travel and therefore always starts on the caster's side.
+
+Measured, on the shipped arena, both crews casting:
+
+| props | push mode | cast by Red | cast by Blue |
+|---|---|---|---|
+| yes | `sweep` | own DEAD, foe 4 | own DEAD, foe 4 |
+| yes | `outward` | own DEAD, foe 4 | own DEAD, foe 4 |
+| no | `sweep` | own 5, **foe DEAD** | own 5, **foe DEAD** |
+| no | `outward` | own DEAD, foe DEAD | own DEAD, foe DEAD |
+
+The push direction changed nothing while the props were present, and removing the props
+changed everything. **It was never the knockback.** The wave was applying `e.maxHp` to
+every non-unit it washed over — obliterating both beaches' barrels and setting off two
+chain reactions far larger than its designed 23/24. The asymmetry was pure arrival order:
+the front reaches the caster's own crew *before* their barrels (their pirate is outboard of
+them), but the enemy's barrels *before* their crew. So the caster's pirate was shoved
+toward live gunpowder and the enemy's was not.
+
+**Fix:** the wave now tumbles props instead of destroying them. It is water; soaking
+gunpowder is a less silly reading than igniting it, and it keeps the weapon's outcome
+governed by the numbers it was designed around. With that fixed:
+
+```
+TIDAL WAVE — push mode "sweep"  (SHIPPED)
+  cast by team 0:  own 5hp   own 28hp   foe 4hp   foe 28hp   -> own losses 0, foe losses 0
+  cast by team 1:  foe 4hp   foe 28hp   own 5hp   own 28hp   -> own losses 0, foe losses 0
+
+TIDAL WAVE — push mode "outward"
+  cast by team 0:  own DROWNED   own 28hp   foe 4hp   foe 28hp  -> own losses 1, foe losses 0
+  cast by team 1:  foe 4hp   foe 28hp   own DROWNED   own 28hp  -> own losses 1, foe losses 0
+```
+
+Exactly the designed 23/24, no deaths, identical either way round.
+
+**`pushMode` is kept as `sweep`.** `outward` — push away from the map's middle, which is
+what a real wave does — was the intuitive candidate and is measurably *worse* here: the low
+spawns sit only ~104px from their own island's outer edge, so it washes the caster's own
+pirate off the map. Both modes are implemented in `wavePush`, unit-tested, and printed by
+`npm run feel` on every run, so the choice stays checkable rather than remembered.
+
+A wave that catches a pirate standing beside gunpowder is still lethal — the barrels are
+simply pushed along with him rather than detonated by the water, and hitting them is a job
+for a bomb.
 
 ## The safety assertion
 
@@ -112,14 +156,97 @@ then cast** — a genuine two-step play that the move→fire ordering exists to 
 - `fuseFrames > armFrames` for anything resolving at rest, so a weapon cannot be authored
   that never resolves and stalls the turn forever;
 - placement burst sizes and ranges;
+- **muzzle geometry** (below);
+- `shove.maxDamage < UNIT.maxHp`, because "the boulder can never kill alone, the water
+  does that part" is a stated design property rather than a happy accident of 20 vs 28;
 - the DESIGN.md invariant that **dynamite has the largest blast radius in the game** — if
   tuning ever breaks that, dynamite has lost its identity and startup fails.
 
-**It caught nothing during this stage.** That is the intended outcome: `MAX_KNOCKBACK_PEAK`
+**It caught nothing during Stage 2.** That is the intended outcome: `MAX_KNOCKBACK_PEAK`
 is exported so weapon tuning has a budget to design *against*, and every value here was
 chosen inside it rather than discovered by tunnelling a pirate through the sea floor. The
 tightest fit is the boulder, whose 24px diameter is exactly `PHYSICS.minTerrainThickness` —
 it is the largest projectile this game can safely have, and the assertion is what says so.
+
+## The muzzle could spawn ordnance inside a wall
+
+Found in review, and the most serious defect in the stage.
+
+`muzzle()` offset the launch origin by `SLING.muzzleOffsetPx` (26) along the launch
+direction with no check that the point was clear of terrain. A pirate's half-width is 10,
+so one stood against a wall throwing into it spawned the projectile up to
+`26 - 10 + radius` = **28px inside static rock**, against the 12px half-thickness at which
+Matter's separation axis flips. Fighting a ~15px/frame launch velocity while ejecting an
+overlapping body, the solver frequently ejected it out the **far side** — the shot passed
+through the wall.
+
+The aim line simultaneously told the exact opposite story. The predictor correctly saw the
+overlap and reported a terrain impact at frame 0: a two-point, zero-length "blocked here"
+line. Reachable from the shipped spawn in one ordinary move, on the left buttress:
+
+```
+unit (346.2, 399.9), muzzle (372.2, 399.9)   -- inside {356, 396, 44, 78}
+aim line: 2 points, terrain impact (372.2, 387.0)
+actual:   detonation      (389.1, 387.1)      -- 17px away, inside solid rock
+```
+
+That is worse for the Stage 4 AI than for a human: it will read `previewSling().trajectory`,
+score the shot as blocked into a wall, and then be handed a blast on the other side.
+
+### Fix
+
+Two parts, and a third that the first two exposed.
+
+1. **`Simulation.muzzle()` clamps the offset back**, using `clearOffsetAlong` in
+   `core/ballistics.ts` — which shares `sweepRounded` with the predictor, so the aim line
+   and the shot cannot disagree about whether a muzzle position is legal. It stops at the
+   *first* blockage rather than the furthest clear point; those differ when a thin slab
+   lies between, and "furthest clear" would place the muzzle on the far side of a wall.
+
+2. **A blocked direction is refused.** Clamping alone was not enough: pulled all the way
+   back, the projectile spawned inside the *thrower*, where the resolver ejected it
+   arbitrarily — a cherry bomb aimed into the buttress detonated 68px behind the pirate.
+   So if the clamp cannot leave `SLING.minMuzzleClearancePx` (10px, the thrower's own
+   half-width), `previewSling` reports `blocked` and `performThrow` refuses. Refusing costs
+   no ammo and no turn, the aim line draws a red cross instead of an arc, and — the point —
+   a shot the predictor calls blocked is now literally not takeable.
+
+3. **Zero overlap was too strict.** Requiring a completely clear muzzle refused a boulder
+   thrown *straight up* merely because a pillar 10px to the side grazed it by 1.8px.
+   `SLING.muzzleOverlapAllowancePx` (2.5) tolerates a graze — harmless, and an order of
+   magnitude below the 12px half-thickness where ejection starts — while still refusing
+   real burial.
+
+Measured over every face of every slab in the shipped arena, every launch angle, all three
+thrown weapons: **7,322 allowed throws, worst muzzle overlap 0.000px**, and 2,038
+directions correctly refused. Refusal stays a minority even at the worst spot on the map
+(42 of 72 directions still available), and on open ground the offset is still exactly 26 —
+the clamp's back-off is only paid when terrain actually shortens the reach, so no ordinary
+trajectory moved.
+
+### A note on the assertion
+
+Review proposed asserting
+`SLING.muzzleOffsetPx - UNIT.width/2 + maxRadius <= PHYSICS.minTerrainThickness/2`,
+observing correctly that the shipped numbers give `26 - 10 + 12 = 28` against `12` and
+that it **fails today**.
+
+That inequality is the right diagnosis of the *unclamped* geometry, and it is why this bug
+existed. It is not shipped as written, because the only way to satisfy it by tuning is
+`muzzleOffsetPx <= 10` — which puts the muzzle inside the pirate on every throw and makes
+the game worse. The hazard is removed structurally instead, so what is asserted is the
+residual that remains reachable *given* the clamp:
+
+- `muzzleOverlapAllowancePx <= minTerrainThickness / 2` — a tolerated graze can never
+  reach ejection depth;
+- `minMuzzleClearancePx + maxRadius - min(UNIT.width, UNIT.height)/2 <= minTerrainThickness/2`
+  — even with the clamp bypassed entirely, a muzzle at the refusal floor cannot reach past
+  the half-thickness. Shipped: `10 + 12 - 10 = 12 <= 12`.
+- `minMuzzleClearancePx < muzzleOffsetPx` — or every throw is either blocked or unclamped.
+
+`tests/muzzle.test.ts` pins the behaviour itself, which is the part that actually matters:
+the reported case, the arena-wide sweep, and predictor/solver agreement for allowed throws
+fired from beside a minimum-thickness wall.
 
 ## Two bugs the measurement found
 

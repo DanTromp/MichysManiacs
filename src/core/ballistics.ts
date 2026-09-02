@@ -83,6 +83,13 @@ export interface Trajectory {
  */
 const REST_TOLERANCE_PX = 0.75;
 
+/**
+ * How far short of a wall a clamped muzzle is placed. Larger than `REST_TOLERANCE_PX`, so
+ * a clamped muzzle is never close enough to the surface to read as an impact at frame 0 —
+ * which would leave the player staring at a zero-length aim line.
+ */
+const MUZZLE_SKIN_PX = 1.25;
+
 interface Overlap {
   /** Positive when the point is inside the inflated shape; the distance to its surface. */
   depth: number;
@@ -197,6 +204,69 @@ function sweepRounded(a: Vec2, b: Vec2, r: Rect, pad: number): number | null {
   consider(sweepCircle(a, b, x0, y1, pad));
   consider(sweepCircle(a, b, x1, y1, pad));
   return best;
+}
+
+/**
+ * How far along `dir` a circle of `radius` may be advanced from `origin` before it would
+ * be meaningfully inside static terrain. Returns a distance in `[0, maxOffset]`.
+ *
+ * This exists so `Simulation.muzzle()` cannot spawn ordnance inside a wall. It shares
+ * `sweepRounded` with the predictor deliberately: if the two used different geometry, the
+ * aim line and the shot could disagree about whether a muzzle position is legal, which is
+ * precisely the failure it is here to prevent.
+ *
+ * It stops at the FIRST blockage rather than taking the furthest clear point. Those differ
+ * when a thin slab lies between the two, and "furthest clear" would happily place the
+ * muzzle on the far side of a wall — teleporting the shot through it.
+ *
+ * `allowance` is how much overlap is tolerated. It is not slop: a projectile released
+ * beside a wall it is grazing by a pixel is completely safe (the resolver eases it out,
+ * and the depth is nowhere near the half-thickness at which the separation axis flips),
+ * whereas refusing that case would block a pirate from lobbing anything straight up
+ * merely for standing next to a pillar. What must never happen is *deep* burial.
+ */
+export function clearOffsetAlong(
+  origin: Vec2,
+  dir: Vec2,
+  maxOffset: number,
+  radius: number,
+  terrain: readonly Rect[],
+  opts: { allowance?: number; skin?: number } = {}
+): number {
+  if (maxOffset <= 0) return 0;
+  const allowance = opts.allowance ?? 0;
+  const skin = opts.skin ?? MUZZLE_SKIN_PX;
+  const pad = Math.max(0, radius - allowance);
+
+  const end = { x: origin.x + dir.x * maxOffset, y: origin.y + dir.y * maxOffset };
+  let limit = maxOffset;
+  for (const r of terrain) {
+    // Same resting-contact problem the predictor has (ADR 0005): a pirate stood flush
+    // against a wall already grazes it, and `sweepRounded` reports t = 0 for a start point
+    // inside the inflated slab whichever way it is heading. Taking that at face value
+    // blocked EVERY direction — including straight up and directly away from the wall —
+    // which in the browser harness left a wedged pirate unable to throw at all.
+    // A graze only blocks when the motion pushes further into it.
+    const at = roundedOverlap(origin, r, pad);
+    if (at.depth >= 0) {
+      // Moving further in is always blocked...
+      const movingIn = dir.x * at.nx + dir.y * at.ny < 0;
+      if (movingIn) return 0;
+      // ...and moving out is only forgiven for a GRAZE. A start point deeply inside a
+      // slab is not a pirate brushing a wall, it is one standing in the rock, and letting
+      // it advance the full offset would place the muzzle deeper still.
+      if (at.depth > allowance) return 0;
+      continue;
+    }
+    const t = sweepRounded(origin, end, r, pad);
+    if (t === null) continue;
+    limit = Math.min(limit, t * maxOffset);
+    if (limit <= 0) return 0;
+  }
+  // The skin is only paid when terrain actually shortened the reach. Applying it
+  // unconditionally would move every muzzle in the game closer to the thrower and quietly
+  // perturb every trajectory, for no benefit in the open.
+  return limit >= maxOffset ? maxOffset : Math.max(0, limit - skin);
 }
 
 /**

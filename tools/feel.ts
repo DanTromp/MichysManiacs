@@ -319,55 +319,67 @@ function chainReport(): void {
 // -------------------------------------------------------------------------- wave bench
 
 function waveReport(): void {
-  for (const startingTeam of [0, 1]) {
-    const sim = new Simulation({
-      matter: Matter,
-      rng: createRng('wave'),
-      arena: createArena(),
-      startingTeam,
-    });
-    for (let i = 0; i < 240; i++) sim.step();
-    const crest = sim.waveCrestY;
+  // The balance question, answered with numbers: does the wave hit both crews the same?
+  // `pushMode` is the shipped answer; both candidates are measured here so the choice
+  // stays checkable rather than remembered.
+  for (const mode of ['sweep', 'outward'] as const) {
+    console.log(
+      `\n\nTIDAL WAVE — push mode "${mode}"${mode === WEAPONS.tidalWave.pushMode ? '  (SHIPPED)' : ''}\n`
+    );
+    for (const startingTeam of [0, 1]) {
+      const sim = new Simulation({
+        matter: Matter,
+        rng: createRng('wave'),
+        arena: createArena(),
+        startingTeam,
+      });
+      for (let i = 0; i < 240; i++) sim.step();
 
-    if (startingTeam === 0) {
-      console.log('\n\nTIDAL WAVE — who is standing below the crest in the shipped arena\n');
-      console.log(
-        `crest y = ${crest} (waterline ${WORLD.waterLine} - ${WEAPONS.tidalWave.crestHeightPx})\n`
-      );
-      console.log('  team  y      safe?');
-      for (const u of sim.units()) {
+      if (mode === 'sweep' && startingTeam === 0) {
+        const crest = sim.waveCrestY;
         console.log(
-          `  ${pad(u.team, 4)}  ${pad(u.body.position.y.toFixed(0), 5)}  ` +
-            `${u.body.position.y < crest ? 'SAFE (high ground)' : 'caught'}`
+          `  crest y = ${crest} (waterline ${WORLD.waterLine} - ${WEAPONS.tidalWave.crestHeightPx})`
         );
+        for (const u of sim.units()) {
+          console.log(
+            `    team ${u.team} at y ${u.body.position.y.toFixed(0)}  ` +
+              `${u.body.position.y < crest ? 'SAFE (high ground)' : 'caught'}`
+          );
+        }
+        console.log('');
       }
-    }
 
-    const before = new Map(sim.units().map((u) => [u.id, u.hp]));
-    let barrelBangs = 0;
-    sim.drainEvents();
-    sim.performTidalWave();
-    for (let i = 0; i < 60 * 30 && sim.turn.phase === 'resolvingAction'; i++) {
-      sim.step();
-      for (const e of sim.drainEvents()) {
-        if (e.type === 'explosion' && e.source === 'barrel') barrelBangs++;
-      }
-    }
+      const before = new Map(sim.units().map((u) => [u.id, u.hp]));
+      sim.setWavePushMode(mode);
+      sim.performTidalWave();
+      for (let i = 0; i < 60 * 30 && sim.turn.phase === 'resolvingAction'; i++) sim.step();
 
-    console.log(`\n  cast by team ${startingTeam} (${barrelBangs} barrels set off by it):`);
-    for (const u of sim.allEntities.filter((e) => e.kind === 'unit')) {
-      const tag = u.team === startingTeam ? 'own ' : 'foe ';
+      const line = sim.allEntities
+        .filter((e) => e.kind === 'unit')
+        .map((u) => {
+          const tag = u.team === startingTeam ? 'own' : 'foe';
+          return `${tag} ${u.dead ? 'DROWNED' : `${u.hp.toFixed(0)}hp`}`;
+        })
+        .join('   ');
+      const ownDead = sim
+        .allEntities.filter((e) => e.kind === 'unit' && e.team === startingTeam && e.dead).length;
+      const foeDead = sim
+        .allEntities.filter((e) => e.kind === 'unit' && e.team !== startingTeam && e.dead).length;
       console.log(
-        `    ${tag} team ${u.team}  ` +
-          (u.dead
-            ? 'DROWNED'
-            : `${u.hp.toFixed(0)}/${u.maxHp} (took ${(before.get(u.id)! - u.hp).toFixed(0)})`)
+        `  cast by team ${startingTeam}:  ${line}   -> own losses ${ownDead}, foe losses ${foeDead}`
       );
     }
   }
   console.log(
-    '\n  A wave that sets off the beach barrels is doing far more than its 23/24 —\n' +
-      '  which is correct, and is exactly why standing next to gunpowder is a choice.'
+    '\n  Both crews are meant to take the same risk (23 own / 24 enemy). "sweep" delivers\n' +
+      '  exactly that: 5 hp and 4 hp, nobody lost, whichever crew casts it. "outward" sounds\n' +
+      '  more physical, but the low spawns sit only ~104px from their own island\'s outer\n' +
+      '  edge, so it washes the caster\'s own pirate off the map.\n' +
+      '\n' +
+      '  The asymmetry this originally showed was NOT the push direction. The wave used to\n' +
+      '  destroy every prop it caught, detonating both beaches\' barrels — and the front\n' +
+      '  reaches the caster\'s crew before their barrels, but the enemy\'s barrels before\n' +
+      '  their crew. Props are now tumbled, not destroyed.'
   );
 }
 

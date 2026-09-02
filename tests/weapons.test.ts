@@ -573,16 +573,65 @@ describe('tidal wave: hits everyone, high ground is safe', () => {
     expect(sim.activeWave!.dir).toBe(expected);
   });
 
-  it('destroys the props it washes over', () => {
+  it('tumbles the props it washes over rather than destroying them', () => {
+    /**
+     * The wave used to obliterate every prop it caught, which detonated both beaches'
+     * barrels and dwarfed its designed 23/24. Worse, it was asymmetric: the front reaches
+     * the caster's own crew BEFORE their barrels, but the enemy's barrels before their
+     * crew — so the caster reliably lost a pirate and the enemy did not. Water soaking
+     * gunpowder rather than igniting it is also the less silly reading.
+     */
     const sim = makeSim('wave-props');
     settle(sim);
-    const lowProps = sim
-      .liveEntities.filter(
-        (e) => (e.kind === 'crate' || e.kind === 'barrel') && e.body.position.y >= sim.waveCrestY
-      );
+    const lowProps = sim.liveEntities.filter(
+      (e) => (e.kind === 'crate' || e.kind === 'barrel') && e.body.position.y >= sim.waveCrestY
+    );
     expect(lowProps.length).toBeGreaterThan(0);
-    runAction(sim, () => sim.performTidalWave());
-    expect(lowProps.every((p) => p.dead)).toBe(true);
+    const before = lowProps.map((p) => ({ id: p.id, x: p.body.position.x }));
+
+    const events = runAction(sim, () => sim.performTidalWave());
+
+    // The wave itself destroys nothing, and in particular sets off no gunpowder.
+    expect(
+      events.some((e) => e.type === 'death' && e.cause === 'wave'),
+      'the wave should not destroy anything outright'
+    ).toBe(false);
+    expect(
+      events.some((e) => e.type === 'explosion'),
+      'the wave must not detonate the barrels it washes over'
+    ).toBe(false);
+    expect(sim.liveEntities.some((e) => e.kind === 'barrel')).toBe(true);
+
+    // But it does move them. (Anything washed clean off the island drowns, exactly as a
+    // pirate would — that is the water rule, not the wave destroying it.)
+    const moved = before.filter((b) => {
+      const now = sim.entity(b.id)!;
+      return Math.abs(now.body.position.x - b.x) > 1;
+    });
+    expect(moved.length).toBeGreaterThan(0);
+  });
+
+  it('trades evenly: the same outcome whichever crew casts it', () => {
+    // The balance property the 23/24 numbers are supposed to produce. Measured both ways
+    // in docs/decisions/0004-weapon-identity.md.
+    const outcome = (team: number) => {
+      const sim = new Simulation({
+        matter: Matter,
+        rng: createRng('wave-fair'),
+        startingTeam: team,
+      });
+      settle(sim);
+      runAction(sim, () => sim.performTidalWave());
+      const dead = (t: number) =>
+        sim.allEntities.filter((e) => e.kind === 'unit' && e.team === t && e.dead).length;
+      return { own: dead(team), foe: dead(team === 0 ? 1 : 0) };
+    };
+
+    const byRed = outcome(0);
+    const byBlue = outcome(1);
+    // Nobody should die outright: a full-health pirate survives exactly one wave.
+    expect(byRed).toEqual({ own: 0, foe: 0 });
+    expect(byBlue).toEqual({ own: 0, foe: 0 });
   });
 });
 

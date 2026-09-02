@@ -8,7 +8,7 @@
  */
 
 import Phaser from 'phaser';
-import { TEAMS, VIEW, WEAPONS, WEAPON_ORDER } from '../config/tuning';
+import { AUDIO, TEAMS, VIEW, WEAPONS, WEAPON_ORDER } from '../config/tuning';
 import { sfx } from '../audio/sfx';
 import { makeButton, PALETTE, panel, rule, textStyle, type Button } from '../ui/kit';
 import { ensurePlaceholderArt, TEX } from '../render/art';
@@ -145,7 +145,7 @@ export class MenuScene extends Phaser.Scene {
       '−',
       () => {
         sfx.unlock();
-        sfx.setVolume(sfx.volume - 0.1);
+        sfx.setVolume(sfx.volume - AUDIO.volumeStep);
         this.refreshVolume();
         sfx.play('click');
       },
@@ -158,7 +158,7 @@ export class MenuScene extends Phaser.Scene {
       '+',
       () => {
         sfx.unlock();
-        sfx.setVolume(sfx.volume + 0.1);
+        sfx.setVolume(sfx.volume + AUDIO.volumeStep);
         this.refreshVolume();
         sfx.play('click');
       },
@@ -175,8 +175,9 @@ export class MenuScene extends Phaser.Scene {
   }
 
   private refreshVolume(): void {
-    const bars = Math.round(sfx.volume * 10);
-    this.volLabel.setText(`${'|'.repeat(bars)}${'·'.repeat(10 - bars)}`);
+    const steps = Math.round(1 / AUDIO.volumeStep);
+    const bars = Math.round(sfx.volume * steps);
+    this.volLabel.setText(`${'|'.repeat(bars)}${'·'.repeat(Math.max(0, steps - bars))}`);
     this.muteButton.setLabel(sfx.muted ? 'Off' : 'On');
   }
 
