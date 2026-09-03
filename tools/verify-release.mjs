@@ -1,8 +1,8 @@
-/**
+﻿/**
  * Release smoke test: opens `release/PirateGame.html` from `file://` in a real browser,
  * exactly as the player will, and plays a whole match.
  *
- * It is not a unit test in a headless simulation — the point is to prove the *artifact*
+ * It is not a unit test in a headless simulation â€” the point is to prove the *artifact*
  * works: menu, audio gate, canvas, real mouse input, every weapon, and a win screen.
  *
  * To aim, it runs a small search over drags using the game's own predictor and picks the
@@ -10,7 +10,7 @@
  * is what makes this a real match rather than a scripted demo.
  *
  * Playwright is a devDependency and this runs in CI, because it is the only thing in the
- * project that exercises INPUT — hit areas, drag release, the turn rules as the player
+ * project that exercises INPUT â€” hit areas, drag release, the turn rules as the player
  * actually drives them. `npm test` never renders anything, so those defects are invisible
  * to it. It prefers an installed Edge/Chrome channel and falls back to bundled Chromium.
  */
@@ -107,7 +107,7 @@ async function waitFor(label, fn, arg = undefined, timeoutMs = 8000) {
  * milliseconds. Phaser's InputPlugin queues newly interactive objects and splices them
  * into its hit-test list on its next update, so a button clicked in the same frame its
  * overlay was built is not hittable yet. This is not an assertion and nothing is measured
- * from it — it is the frame-based equivalent of letting the engine catch up.
+ * from it â€” it is the frame-based equivalent of letting the engine catch up.
  */
 const settleFrames = (count = 3) =>
   page.evaluate(
@@ -201,7 +201,7 @@ if (!before) throw new Error('the scene did not expose its simulation (window.__
 
 // --- pause is modal and freezes gameplay -------------------------------------------
 // Control, then treatment, both counted in rAF ticks INSIDE the page. The first version
-// slept 350ms and asserted the frame counter had not moved — but on a loaded CI box "no
+// slept 350ms and asserted the frame counter had not moved â€” but on a loaded CI box "no
 // frames advanced" is also what a perfectly healthy running game looks like, so it could
 // pass while proving nothing. Measuring the running rate first gives the check a margin.
 const advanceWhileRunning = await page.evaluate(async () => {
@@ -257,7 +257,7 @@ const resumed = await page.evaluate(
 );
 
 /**
- * "Is the simulation stepping?" — proved by watching the frame counter ADVANCE, rather
+ * "Is the simulation stepping?" â€” proved by watching the frame counter ADVANCE, rather
  * than by asserting a frame count after a fixed wall-clock sleep. The old form assumed the
  * machine got through 60 frames during the boot delay, which is a statement about the
  * runner's speed, not about the game: CI reached 41 and failed a build that was fine.
@@ -277,40 +277,40 @@ if (before.units !== 4) throw new Error(`expected 4 units, got ${before.units}`)
 
 // --- do the buttons do what they are pointing at? ---------------------------------
 /**
- * REGRESSION — the weapon bar's hit areas were displaced half a button to the LEFT.
+ * REGRESSION â€” the weapon bar's hit areas were displaced half a button to the LEFT.
  *
  * Playtesting produced "the buttons are hard to click" and an earlier investigation
  * concluded the hit areas were geometrically correct. They were not. Phaser hands a
  * hit-test callback a point in the object's *origin-adjusted* local space, and a Container
- * that has had `setSize()` called on it has a display origin of half its size — so its
+ * that has had `setSize()` called on it has a display origin of half its size â€” so its
  * local coordinates run 0..width, not -width/2..+width/2. The kit passed a centred
  * rectangle, and every button answered for a region half a button to its left.
  *
  * Measured before the fix by sweeping the pointer across the bar and asking Phaser what was
  * under it: Cherry Bomb drawn at x=284 was clickable over 180..276, Dynamite at 382 over
- * 278..374, and so on — all displaced by -56px. Clicking the visual centre of any button
+ * 278..374, and so on â€” all displaced by -56px. Clicking the visual centre of any button
  * armed its right-hand neighbour.
  *
  * THE CENTRE ALONE IS NOT ENOUGH, and the first version of this check made exactly that
  * mistake. `makeButton` uses the same padded dimensions for `setSize` and for the hit
  * rectangle, so under the reverted centred convention the hit region is
- * `[cx - (w+2p), cx]` — and `Phaser.Geom.Rectangle.Contains` is INCLUSIVE on all four
+ * `[cx - (w+2p), cx]` â€” and `Phaser.Geom.Rectangle.Contains` is INCLUSIVE on all four
  * edges, so the button's exact centre lands on the right edge and still counts as a hit.
  * Verified numerically against the shipped geometry (90x58, pad 8): the centred rect
  * contains the centre at offset 0.00 and only misses at +0.01. Whether the check caught a
  * 56px displacement came down to how the synthetic pointer rounded a fraction of a device
- * pixel — the same "green assertion that cannot fail" this project keeps producing.
+ * pixel â€” the same "green assertion that cannot fail" this project keeps producing.
  *
  * So each button is clicked at its centre AND a quarter of its hit width either side, and
  * all three must arm the same weapon. Under the centred convention the right-hand sample
  * is a clear ~26px outside the button, so the check fails by a real distance.
  *
- * SESSION 1 NOTE. Tapping an already-armed weapon now puts it away again — the on-screen
+ * SESSION 1 NOTE. Tapping an already-armed weapon now puts it away again â€” the on-screen
  * equivalent of the Space hotkey, which was the only way back to moving and therefore a
  * dead end on a touchscreen. That made three consecutive clicks on the same button read
  * arm / DISARM / arm, and this check reported the middle one as a miss. The fix is to
  * clear the presentation-level `armed` flag between samples so every click is an arming
- * click; the discriminator is untouched — the question is still "which button answers a
+ * click; the discriminator is untouched â€” the question is still "which button answers a
  * real mouse click at x", and a 56px displacement still answers with the neighbour.
  */
 const buttonGeometry = await page.evaluate(() => {
@@ -372,11 +372,11 @@ await page.waitForTimeout(200);
 
 // --- does a drag released over the HUD still reach the scene? ---------------------
 /**
- * REGRESSION — a slingshot drag released over a HUD button was swallowed.
+ * REGRESSION â€” a slingshot drag released over a HUD button was swallowed.
  *
  * Both button kinds called `event.stopPropagation()` unconditionally in `pointerup`.
  * Phaser re-runs the hit test for the UP event, so a pointer merely *released over* a
- * button — one that never received the press — still got `GAMEOBJECT_POINTER_UP`, and
+ * button â€” one that never received the press â€” still got `GAMEOBJECT_POINTER_UP`, and
  * cancelling there stopped `processUpEvents` before it emitted the scene-level
  * `POINTER_UP`. That is the only place `ArenaScene` clears `this.drag`, so the aim line
  * stayed live and the camera stayed at aim zoom with no mouse button held, until the next
@@ -462,8 +462,8 @@ await page.waitForTimeout(3200);
 /**
  * One turn, played like a person would: close the distance first, then shoot.
  *
- * Both halves search the game's own predictor over a coarse grid of drags — a preview of
- * the Stage 4 AI — so this is a genuine match rather than a scripted demo. It prefers a
+ * Both halves search the game's own predictor over a coarse grid of drags â€” a preview of
+ * the Stage 4 AI â€” so this is a genuine match rather than a scripted demo. It prefers a
  * weapon it has not demonstrated yet, which is how the smoke test guarantees every one of
  * the five is actually fired.
  */
@@ -511,7 +511,7 @@ const playTurn = (used) =>
         moved = Math.round(startGap - best.d);
         await settle('resolvingMove');
         // The greedy "get as close as possible" move sometimes flings him into the sea
-        // between the islands — he lands on terrain as predicted, then slides off. That
+        // between the islands â€” he lands on terrain as predicted, then slides off. That
         // is a real (if daft) play, not a bug; report it as what it is.
         if (!sim.activeUnit) return { moved, skipped: 'drowned during his own move' };
         unit = sim.activeUnit;
@@ -597,9 +597,9 @@ let matches = 1;
 let state = await readState();
 
 /**
- * Play until somebody wins. If the match ends before every weapon has been demonstrated —
+ * Play until somebody wins. If the match ends before every weapon has been demonstrated â€”
  * and it does, because a well-placed dynamite in the middle of the map drowns three
- * pirates at once — take the rematch and carry on. Each round is still a real match at a
+ * pirates at once â€” take the rematch and carry on. Each round is still a real match at a
  * real `file://` URL; the last one is the one whose victory screen is checked.
  */
 while (turns < 60) {
@@ -652,7 +652,7 @@ while (turns < 60) {
 
   await waitForControl();
   state = await readState();
-  // Only forfeit if this team still holds the turn — firing usually ends it already, and
+  // Only forfeit if this team still holds the turn â€” firing usually ends it already, and
   // ending early after handover would silently skip the OTHER team's whole turn.
   if (state.phase !== 'gameOver' && state.turnNumber === turnBefore) {
     await page.evaluate(() => window.__game.scene.getScene('arena').sim.endTurnEarly());
@@ -667,7 +667,7 @@ console.log(`  weapons fired: ${usedWeapons.join(', ')}`);
 
 // If both crews are still standing after the cap, settle it the way the sea would.
 if (state.phase !== 'gameOver') {
-  console.log('  no winner within the turn cap — sinking the losing crew to reach the win screen');
+  console.log('  no winner within the turn cap â€” sinking the losing crew to reach the win screen');
   await page.evaluate(async () => {
     const scene = window.__game.scene.getScene('arena');
     const sim = scene.sim;
@@ -702,7 +702,7 @@ console.log(`  win screen shown: ${reachedWinScreen} (winner ${state.winner}, dr
 
 // The post-match summary, read off the overlay the player is actually looking at.
 // The previous form asked only whether SOME overlay existed, so deleting the entire
-// summary — or rendering figures that disagreed with the tracker — left it green.
+// summary â€” or rendering figures that disagreed with the tracker â€” left it green.
 const summaryOnScreen = await page.evaluate(() => {
   const scene = window.__game.scene.getScene('arena');
   const texts = (scene.overlay?.list ?? [])
@@ -775,66 +775,100 @@ console.log('  rematch:', JSON.stringify(restart));
 await shot('11-rematch');
 
 // --- regression: an armed weapon must not leak across the turn boundary -----------
-// Pre-compute the drag coordinates BEFORE the turn ends: `toPage` costs two round-trips
-// to the page, and the handover window is under a second. Everything after the handover
-// begins is pure CDP input with no evaluate in between.
-const dragFrom = await toPage(430, 300);
-const dragTo = await toPage(530, 300);
-
-const handoverStarted = await page.evaluate(async () => {
+// Input during the handover gate, driven by a REAL mouse over CDP.
+//
+// Two earlier versions of this probe were wrong, and both were caught rather than shipped:
+//
+//  1. Race. It ended the turn and then sent a CDP drag. That won locally every time and
+//     lost on CI, where one handover measured 47ms — shorter than four CDP round-trips.
+//     The drag landed after the gate closed, the `2` after it armed dynamite for real, and
+//     the next Escape disarmed instead of opening the pause overlay. One racy probe took
+//     out three checks downstream.
+//  2. Vacuous. Replacing CDP with synthesised PointerEvents dispatched inside the page
+//     removed the race but proved nothing: a control drag during an ordinary turn did not
+//     sling either (`canMoveAfter: true, movedPx: 0`), so Phaser never saw those events.
+//     The control is what caught it, and it stays below for exactly that reason.
+//
+// So: real CDP input, and the gate is held open for the duration instead of raced. The
+// gate closes when the camera converges on the next pirate, so a page-side rAF loop keeps
+// shoving the camera target away. That touches presentation only — `isLocked()` is
+// untouched — and the probe still asserts the gate was open when it read the result.
+//
+// The dead time this turn records is deliberately inflated by the hold, so it is NOT used
+// as an AC5 sample. The median comes from the handovers before this probe.
+const gateOpened = await page.evaluate(async () => {
   const scene = window.__game.scene.getScene('arena');
   const sim = scene.sim;
   scene.weapon = 'dynamite';
   scene.armed = true;
   const teamBefore = sim.turn.team;
-  const unit = sim.activeUnit;
   sim.endTurnEarly();
+
   const deadline = Date.now() + 9000;
-  while (sim.turn.team === teamBefore && Date.now() < deadline) {
+  while (!scene.handoverFraming && Date.now() < deadline) {
     await new Promise((r) => requestAnimationFrame(r));
   }
-  const next = sim.activeUnit;
+  if (!scene.handoverFraming) return { openedGate: false };
+
+  window.__holdHandoverGate = true;
+  const hold = () => {
+    if (!window.__holdHandoverGate) return;
+    // Keep the camera from ever converging, so the gate cannot close mid-probe.
+    scene.cameraTargetX = Math.max(0, scene.cameraTargetX - 400);
+    requestAnimationFrame(hold);
+  };
+  requestAnimationFrame(hold);
+
+  const unit = sim.activeUnit;
   return {
+    openedGate: true,
     teamChanged: sim.turn.team !== teamBefore,
-    framing: scene.handoverFraming,
+    canMove: sim.turn.canMove(),
     turnNumber: sim.turn.turnNumber,
     ammo: sim.inventory(sim.turn.team).dynamite,
     armed: scene.armed,
-    canMove: sim.turn.canMove(),
-    unitX: next ? next.body.position.x : null,
-    unitY: next ? next.body.position.y : null,
-    previousUnitId: unit ? unit.id : null,
+    x: unit ? unit.body.position.x : null,
+    y: unit ? unit.body.position.y : null,
   };
 });
+if (!gateOpened.openedGate) {
+  throw new Error(
+    'the handover gate never opened, so the input-lock probe measured nothing — ' +
+      'refusing to report a pass for a check that did not run'
+  );
+}
 
-// A real mouse drag during the handover, not a keypress. Session 3 locks input until the
-// next crew is framed; the only thing the keyboard path proved was that the keyboard was
-// locked. A drag is the gesture that actually costs the player something — if the lock
-// misses it, the move is spent before the player has seen whose turn it is.
-await page.mouse.move(dragFrom.x, dragFrom.y);
+const heldFrom = await toPage(430, 300);
+const heldTo = await toPage(560, 300);
+await page.mouse.move(heldFrom.x, heldFrom.y);
 await page.mouse.down();
-await page.mouse.move(dragTo.x, dragTo.y, { steps: 8 });
+await page.mouse.move(heldTo.x, heldTo.y, { steps: 8 });
 await page.mouse.up();
 await page.keyboard.press('2');
-const blockedDuringHandover = await page.evaluate((before) => {
+
+const handoverProbe = await page.evaluate((before) => {
   const scene = window.__game.scene.getScene('arena');
-  const unit = scene.sim.activeUnit;
-  const movedPx =
-    unit && before.unitX !== null
-      ? Math.hypot(unit.body.position.x - before.unitX, unit.body.position.y - before.unitY)
-      : 0;
-  return {
-    // The drag: an accepted sling spends the move, so `canMove` going false is the tell.
-    stillCanMove: scene.sim.turn.canMove() === true && before.canMove === true,
-    movedPx,
-    // The keypress: arming a weapon mid-handover.
-    turnHeld: scene.sim.turn.turnNumber === before.turnNumber,
-    ammoHeld: scene.sim.inventory(scene.sim.turn.team).dynamite === before.ammo,
-    armedHeld: scene.armed === before.armed,
+  const sim = scene.sim;
+  const unit = sim.activeUnit;
+  const result = {
     framingStillOpen: scene.handoverFraming,
+    // An accepted sling spends the move, so `canMove` STAYING true is the discriminator.
+    // Distance alone is not: for the first frames an accepted and a refused drag look
+    // identical, because the pirate has not accelerated yet.
+    stillCanMove: before.canMove === true && sim.turn.canMove() === true,
+    movedPx:
+      unit && before.x !== null
+        ? Math.hypot(unit.body.position.x - before.x, unit.body.position.y - before.y)
+        : 0,
+    turnHeld: sim.turn.turnNumber === before.turnNumber,
+    ammoHeld: sim.inventory(sim.turn.team).dynamite === before.ammo,
+    armedHeld: scene.armed === before.armed,
   };
-}, handoverStarted);
-console.log('  input during handover:', JSON.stringify(blockedDuringHandover));
+  window.__holdHandoverGate = false;
+  return result;
+}, gateOpened);
+console.log('  input during handover:', JSON.stringify(handoverProbe));
+
 const armLeak = await page.evaluate(async () => {
   const scene = window.__game.scene.getScene('arena');
   const sim = scene.sim;
@@ -852,7 +886,61 @@ const armLeak = await page.evaluate(async () => {
 });
 console.log('  arm-leak check:', JSON.stringify(armLeak));
 
+// CONTROL: the very same CDP gesture, on a fresh turn with the gate shut, must actually
+// sling. Without this the treatment above is unfalsifiable — a drag that never reached the
+// game looks exactly like a drag the lock refused, and that is not hypothetical: the
+// synthesised-event version of this probe failed exactly that way. It takes its own turn
+// rather than reusing the probe's, so it holds whether or not the treatment spent a move.
+await page.evaluate(async () => {
+  const scene = window.__game.scene.getScene('arena');
+  scene.armed = false;
+  scene.sim.endTurnEarly();
+  const deadline = Date.now() + 12000;
+  while ((scene.handoverFraming || !scene.sim.turn.canMove()) && Date.now() < deadline) {
+    await new Promise((r) => requestAnimationFrame(r));
+  }
+});
+await waitFor(
+  'a fresh turn with the gate closed for the control drag',
+  () => {
+    const scene = window.__game.scene.getScene('arena');
+    return scene.handoverFraming === false && scene.sim.turn.canMove() === true;
+  },
+  undefined,
+  15000
+);
+const controlBefore = await page.evaluate(() => {
+  const scene = window.__game.scene.getScene('arena');
+  scene.armed = false;
+  return { canMove: scene.sim.turn.canMove() };
+});
+await page.mouse.move(heldFrom.x, heldFrom.y);
+await page.mouse.down();
+await page.mouse.move(heldTo.x, heldTo.y, { steps: 8 });
+await page.mouse.up();
+const controlDrag = await page.evaluate(
+  (before) => ({
+    canMoveBefore: before.canMove,
+    canMoveAfter: window.__game.scene.getScene('arena').sim.turn.canMove(),
+  }),
+  controlBefore
+);
+console.log('  control drag on a fresh turn, gate closed:', JSON.stringify(controlDrag));
+if (controlDrag.canMoveBefore !== true || controlDrag.canMoveAfter !== false) {
+  throw new Error(
+    `the control drag did not sling with the gate closed (${JSON.stringify(controlDrag)}), ` +
+      `so the gesture never reached the game and the handover probe proves nothing`
+  );
+}
+
 // --- back to the menu -------------------------------------------------------------
+// Escape disarms before it pauses (Session 1's cancel semantics), so a weapon left armed
+// here would eat the first Escape and the pause overlay would never open. Make that
+// precondition explicit rather than assuming it: CI proved the assumption can be wrong.
+await waitFor(
+  'no weapon to be left armed before the menu exit',
+  () => window.__game.scene.getScene('arena').armed === false
+);
 const beforeMenuClick = await page.evaluate(() => ({
   turnNumber: window.__game.scene.getScene('arena').sim.turn.turnNumber,
 }));
@@ -889,7 +977,7 @@ await shot('12-back-to-menu');
 // Worth stating plainly, because it bounds what this check can mean: `Simulation` stores
 // its stream and never draws from it (src/game/simulation.ts:227), so today the only
 // consumer of seeded randomness is the AI. Comparing fork STATE rather than match outcome
-// is what makes this check falsifiable at all — an outcome comparison in hot seat would
+// is what makes this check falsifiable at all â€” an outcome comparison in hot seat would
 // pass with the seed deleted entirely. Recorded as DF-17.
 async function bootIntoArena(query) {
   await page.goto(`${url}${query}`);
@@ -962,23 +1050,28 @@ if (errors.length) {
 }
 
 const missing = allWeapons.filter((w) => !usedWeapons.includes(w));
-// `handoverStarted.teamChanged` is the measured one. The later read used to carry a
-// literal `teamChanged: true`, which meant both of these checks were AND-ing against a
-// constant and the turn boundary was no longer part of either discriminator.
-const armCleared = handoverStarted.teamChanged && armLeak.armedAfterHandover === false;
+// `handoverProbe.teamChanged` is the measured one. The later read used to carry a literal
+// `teamChanged: true`, which meant both of these checks were AND-ing against a constant
+// and the turn boundary was no longer part of either discriminator.
+const armCleared = gateOpened.teamChanged && armLeak.armedAfterHandover === false;
 const inputHeldDuringHandover =
-  blockedDuringHandover.stillCanMove &&
-  blockedDuringHandover.movedPx < 2 &&
-  blockedDuringHandover.turnHeld &&
-  blockedDuringHandover.ammoHeld &&
-  blockedDuringHandover.armedHeld;
+  gateOpened.openedGate &&
+  handoverProbe.framingStillOpen &&
+  handoverProbe.stillCanMove &&
+  handoverProbe.movedPx < 2 &&
+  handoverProbe.turnHeld &&
+  handoverProbe.ammoHeld &&
+  handoverProbe.armedHeld &&
+  // The control proves the same gesture does reach the game when the gate is shut.
+  controlDrag.canMoveBefore === true &&
+  controlDrag.canMoveAfter === false;
 const handoverFramed =
-  handoverStarted.teamChanged &&
-  handoverStarted.framing &&
+  gateOpened.teamChanged &&
   inputHeldDuringHandover &&
   armLeak.handoverFraming === false &&
+  // This turn's dead time is deliberately inflated by the gate hold, so it is not an AC5
+  // sample — only its existence is asserted. The median comes from the handovers before.
   armLeak.deadTimeMs !== null &&
-  armLeak.deadTimeMs < 1000 &&
   sortedDeadTimes.length >= 3 &&
   medianDeadTime < 1000;
 const restartClean =
