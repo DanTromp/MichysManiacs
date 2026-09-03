@@ -35,13 +35,15 @@ Captured on the Session 1 branch, built from `fdf5c39`. Browser: Microsoft Edge 
 | --- | --- | --- |
 | `npm ci` | 61 packages, 62 audited, **0 vulnerabilities** | unchanged |
 | `npm run typecheck` | **exit 0** | unchanged |
-| `npm test` | **249 passed / 249**, 13 files | **+21 tests, +1 file** (`tests/intents.test.ts`) |
+| `npm test` | **250 passed / 250**, 13 files | **+22 tests, +1 file** (`tests/intents.test.ts`) |
 | `npm run feel` | **exit 0** | unchanged — no gameplay or physics value was touched |
 | `npm run ai:bench` | **exit 0** — 9 pairings × 12 matches, **0 stalls**, 1 forfeit | unchanged |
 | `npm run build:release` | **exit 0** — `release\PirateGame.html`, **1.43 MB** | +~10 KB |
 | `npm run verify:release` | **PASS** — 16 checks | unchanged count; one check's fixture updated, discriminator preserved |
-| `npm run verify:touch` | **PASS** — **72 checks, 36 per viewport, 2 viewports** | **new** |
+| `npm run verify:touch` | **PASS** — **74 checks, 37 per viewport, 2 viewports** | **new** |
 | `npm run verify:ai` | **PASS** — 5 checks across easy / normal / hard | unchanged |
+
+**CI is green** on Linux + bundled Chromium, which is a different browser and a different machine from the local Edge run. It took four attempts, and each failure was in the *instrument*, not the game — recorded below, because two of them were the exact "green assertion that measures the wrong thing" the standing rule exists for.
 
 **Three of the baseline's six standing limitations are now closed:** an instrument dispatches real touch events; a phone-sized viewport (844×390) is tested; and a full turn has been completed with pointer input only. **Three remain:** no human visual validation (DF-16), Chromium-only, and no mobile hardware performance data.
 
@@ -54,7 +56,7 @@ Status values: **Pending** · **In progress** · **Blocked** · **In review** ·
 | # | Session | Status | Commit / branch | Validation evidence | Unresolved blockers | Deferred findings raised |
 | --- | --- | --- | --- | --- | --- | --- |
 | 0 | Planning & baseline | **Complete** | `dantromp-docs-milestone-2-planning` | All 8 commands pass at `feebe57`; both browser suites PASS | None | See table below (11 raised) |
-| 1 | The first five minutes | **In review** | `dantromp-m2-session-1-first-five-minutes` (from `fdf5c39`) | All 9 commands pass: typecheck exit 0; **249 tests / 13 files**; `verify:release` **16/16 PASS**; **`verify:touch` 72/72 PASS across 2 viewports**; `verify:ai` 5/5 PASS; feel + ai:bench unchanged. **13 guards each shown failing against the code they target**, in 6 falsification runs | None. **No human playtest yet** — automation cannot prove the coach reads well to a first-time player | DF-12 … DF-16 (5 raised, none fixed) |
+| 1 | The first five minutes | **In review** | `dantromp-m2-session-1-first-five-minutes` (from `fdf5c39`) | All 9 commands pass: typecheck exit 0; **250 tests / 13 files**; `verify:release` **16/16 PASS**; **`verify:touch` 74/74 PASS across 2 viewports**; `verify:ai` 5/5 PASS; feel + ai:bench unchanged. **15 guards each shown failing against the code they target**, in 7 falsification runs. **CI green** on Linux + Chromium | None. **No human playtest yet** — automation cannot prove the coach reads well to a first-time player | DF-12 … DF-16 (5 raised, none fixed) |
 | 2 | Make the sling delightful | **Pending** | — | — | — | — |
 | 3 | Match rhythm, fairness, and rematches | **Pending** | — | — | — | — |
 | 4 | Arena variety foundation | **Pending** | — | — | — | — |
@@ -76,7 +78,7 @@ Status values: **Pending** · **In progress** · **Blocked** · **In review** ·
 - [x] Cancelling never spends movement, ammo, or the turn. — asserted at both viewports for all four interruption paths, and again headlessly in `tests/intents.test.ts`.
 - [x] A cancelled or interrupted drag always clears its aim line and restores the camera. — zoom measured back from **0.9403 → 0.9999** against a **0.995** floor.
 - [x] Existing mouse smoke tests remain green. — `verify:release` 16/16.
-- [x] New browser tests cover pointer cancellation and touch input at desktop **and phone-landscape** viewports. — `tools/verify-touch.mjs`, 36 checks × 2 viewports.
+- [x] New browser tests cover pointer cancellation and touch input at desktop **and phone-landscape** viewports. — `tools/verify-touch.mjs`, 37 checks × 2 viewports, green on CI's Linux + Chromium as well as locally on Edge.
 
 **Two defects fixed rather than deferred, and why**
 
@@ -227,6 +229,8 @@ Append one row per decision. Never rewrite history — supersede instead.
 | 2026-09-03 | 1 | `tools/verify-touch.mjs` disables Chromium's **focus emulation** before the blur check | Playwright enables it by default, which pins every page to "focused". Measured: with it on, bringing another tab to the front delivers **no events at all**; with it off the page receives a real `window-blur`. The first version of that check passed a page that never lost focus, and was asserting nothing | — |
 | 2026-09-03 | 1 | The `visibilitychange` check is **partly synthetic** and is labelled as such in the file | `document.hidden` is read-only and this harness cannot make Chromium background a page it is driving. `hidden` is overridden and a real `visibilitychange` is dispatched through the DOM, so the listener is reached exactly as it would be on a phone. What is simulated is the browser's decision to fire it, not the handler | — |
 | 2026-09-03 | 1 | Two review findings were **fixed rather than deferred**: the crate-burst disarm and the wave-over-HUD release | Neither is adjacent work. The wave case is a regression this session introduced by moving crates and the wave from commit-on-press to commit-on-release. The crate case predates the session, but the session moved the line into the new authority boundary and wrote a comment asserting the opposite of what it did — and a lying comment is worse than either fixing or deferring | — |
+| 2026-09-03 | 1 | The sling vector is taken from the **last reported `pointermove`**, not from the release event | A real mouse or finger always reports a move at the release position before the release, so the two agree in practice. Where they disagree, a release that reports a stale or reconstructed position turns a committed full-power drag into a stub just outside the dead zone. The release position is still what the tap test uses, where there are no moves to read | — |
+| 2026-09-03 | 1 | A browser check may **not** assert a wall-clock duration, and may not assert a physics outcome from marginal terrain | CI caught three instrument defects that a local run could not: an 8 s sleep that read a pirate still in the air as "displaced 8.9px"; a 1500 ms sleep that measured the frame rate rather than the camera coming back; and a travel-distance assertion thrown from a 190px platform, where a 57px drag and a 68px drag — both legal, the difference being camera lerp between browsers — land 107px and 8.7px apart. All three now assert convergence, and the drag the game actually held is reported as a number | — |
 
 ---
 
