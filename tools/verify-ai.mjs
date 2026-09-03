@@ -259,6 +259,37 @@ for (const [index, difficulty] of ['easy', 'normal', 'hard'].entries()) {
   }
   console.log(`  arena: ${JSON.stringify({ mode: state.mode, difficulty: state.difficulty })}`);
 
+  /**
+   * An observer that accumulates from inside the page, rather than a polling loop.
+   *
+   * Polling from Node cannot see a phase reliably: each `page.evaluate` is a round trip,
+   * and on a slow CI runner the AI can pass through `thinking` entirely between two of
+   * them. That is exactly what happened — `thinks before acting: false` on the CI machine
+   * and true on mine, which is a statement about the runner rather than about the game.
+   * This runs on the page's own rAF, so it cannot miss a frame.
+   */
+  await page.evaluate(() => {
+    const scene = window.__game.scene.getScene('arena');
+    const obs = { thinking: false, telegraph: false, telegraphOk: true, aiActed: false };
+    window.__aiObs = obs;
+    const tick = () => {
+      const ai = scene.ai;
+      if (ai) {
+        if (ai.phase === 'thinking') obs.thinking = true;
+        if (ai.phase === 'watching') obs.aiActed = true;
+        const t = ai.telegraph;
+        if (t) {
+          obs.telegraph = true;
+          // The line it shows must be the shot it is about to take: one the game accepts.
+          const p = scene.sim.previewSling(t.mode, t.drag, t.weapon);
+          if (!p || (t.mode === 'throw' && p.blocked)) obs.telegraphOk = false;
+        }
+      }
+      requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  });
+
   // --- the input lock ---------------------------------------------------------------
   // Hand the turn to the computer, then try to play with a real mouse drag from the
   // active pirate. Nothing may happen: no move, no thrown weapon, no turn consumed.
@@ -373,6 +404,10 @@ for (const [index, difficulty] of ['easy', 'normal', 'hard'].entries()) {
       armed: scene.armed,
       // If the drag had reached the simulation, the computer's move would be spent.
       blueCanMove: scene.sim.turn.canMove(),
+      // ...but so it would be if the COMPUTER moved, which it is entitled to do while
+      // this probe is running, and does on a slow machine. That is why the verdict below
+      // only holds `blueCanMove` against the press when the computer has not acted.
+      aiActed: window.__aiObs.aiActed,
     };
   });
 
@@ -381,11 +416,11 @@ for (const [index, difficulty] of ['easy', 'normal', 'hard'].entries()) {
     lockProbe.team === 1 &&
     midDrag.team === 1 &&
     afterLock.team === 1 &&
-    // The press never became a drag.
+    // THE DISCRIMINATOR: the press never became a drag.
     midDrag.dragCreated === false &&
-    // The drag never reached the simulation: the move is unspent...
-    afterLock.blueCanMove === true &&
-    // ...and [enter] did not end the computer's turn out from under it.
+    // The move is unspent — unless the computer spent it itself, which is its right.
+    (afterLock.blueCanMove === true || afterLock.aiActed) &&
+    // [enter] did not end the computer's turn out from under it.
     afterLock.turnNumber === lockProbe.turnNumber &&
     // And [2] did not arm a weapon on the player's behalf.
     afterLock.armed === false;
@@ -395,36 +430,26 @@ for (const [index, difficulty] of ['easy', 'normal', 'hard'].entries()) {
       `${JSON.stringify({ ...midDrag, ...afterLock })}`
   );
 
-  // --- watch it think, and watch it aim ----------------------------------------------
-  const watched = await page.evaluate(async () => {
+  // --- did it think, and did it show its aim? ----------------------------------------
+  // Still at shipping pace: wait for the observer to have seen both, so the screenshot
+  // catches a real 620ms telegraph rather than an accelerated 44ms one. The verdict below
+  // is read from the same observer at the END of the match, so a slow frame here cannot
+  // turn into a false failure.
+  await page.evaluate(async () => {
     const scene = window.__game.scene.getScene('arena');
     const deadline = Date.now() + 25000;
-    let thinking = false;
-    let telegraph = false;
-    let telegraphOk = true;
-    while (Date.now() < deadline && scene.sim.turn.team === 1) {
-      if (scene.ai.phase === 'thinking') thinking = true;
-      const t = scene.ai.telegraph;
-      if (t) {
-        telegraph = true;
-        // The line it shows must be the shot it is about to take: a drag the game accepts.
-        const p = scene.sim.previewSling(t.mode, t.drag, t.weapon);
-        if (!p || (t.mode === 'throw' && p.blocked)) telegraphOk = false;
-      }
+    while (Date.now() < deadline) {
+      const o = window.__aiObs;
+      if (o.thinking && o.telegraph) return;
+      if (scene.sim.turn.phase === 'gameOver') return;
       await new Promise((r) => requestAnimationFrame(r));
     }
-    return { thinking, telegraph, telegraphOk };
   });
-  if (watched.telegraph) await shot(`ai-${index}2-telegraph-${difficulty}`);
+  const seenSoFar = await page.evaluate(() => ({ ...window.__aiObs }));
+  if (seenSoFar.telegraph) await shot(`ai-${index}2-telegraph-${difficulty}`);
   await page.evaluate((p) => {
     window.__game.scene.getScene('arena').aiPace = p;
   }, PACE);
-  const sawThinking = watched.thinking;
-  const sawTelegraph = watched.telegraph && watched.telegraphOk;
-  console.log(
-    `  thinks before acting: ${sawThinking}   shows its aim first: ${sawTelegraph}` +
-      `${watched.telegraph && !watched.telegraphOk ? ' (SHOWED AN ILLEGAL SHOT)' : ''}`
-  );
 
   // --- play it out ------------------------------------------------------------------
   let turns = 0;
@@ -523,6 +548,18 @@ for (const [index, difficulty] of ['easy', 'normal', 'hard'].entries()) {
   state = await readState();
   await page.waitForTimeout(900);
   await shot(`ai-${index}3-result-${difficulty}`);
+
+  // The observer has been running on the page's own rAF for the whole match, so this is
+  // "did it EVER think / telegraph", not "was it thinking at the instant Node happened to
+  // ask". The polling version of this reported false on a slow CI runner and true on my
+  // machine, which is a statement about the runner rather than about the game.
+  const watched = await page.evaluate(() => ({ ...window.__aiObs }));
+  const sawThinking = watched.thinking;
+  const sawTelegraph = watched.telegraph && watched.telegraphOk;
+  console.log(
+    `  thinks before acting: ${sawThinking}   shows its aim first: ${sawTelegraph}` +
+      `${watched.telegraph && !watched.telegraphOk ? ' (SHOWED AN ILLEGAL SHOT)' : ''}`
+  );
 
   const finished = state.phase === 'gameOver' && state.overlay;
   console.log(
