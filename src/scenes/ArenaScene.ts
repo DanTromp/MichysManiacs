@@ -1410,10 +1410,12 @@ export class ArenaScene extends Phaser.Scene {
           break;
         case 'place':
           this.dustVfx(ev.x, ev.y);
+          sfx.play('place');
           break;
         case 'shove':
           if (ev.distance > WEAPONS.boulder.shove.deadZonePx) {
             this.floatText(ev.x, ev.y - 16, `shoved ${ev.distance.toFixed(0)}px`, '#cfd8de');
+            sfx.play('shove');
           }
           break;
         case 'death':
@@ -1423,11 +1425,23 @@ export class ArenaScene extends Phaser.Scene {
           } else {
             if (ev.kind === 'unit') this.skullVfx(ev.x, ev.y);
             else this.dustVfx(ev.x, ev.y);
+            sfx.play('death');
           }
-          if (ev.kind === 'unit') sfx.play('death');
+          break;
+        case 'launch':
+          sfx.play('throw');
+          break;
+        case 'settle':
+          sfx.play('settle');
           break;
         case 'wave':
-          if (ev.stage === 'start') this.cameras.main.shake(900, 0.004);
+          if (ev.stage === 'start') {
+            this.cameras.main.shake(900, 0.004);
+            sfx.play('wave');
+          }
+          break;
+        case 'phase':
+          if (ev.phase === 'awaitTurn') sfx.play('turn');
           break;
         case 'gameOver':
           this.showGameOver(ev.winner, ev.draw);
@@ -1529,7 +1543,13 @@ export class ArenaScene extends Phaser.Scene {
     const skull = this.add.image(x, y, TEX.skull).setDepth(18);
     skull.setDisplaySize(22, 22);
     this.entityLayer.add(skull);
-    this.tweens.add({ targets: skull, y: y - 14, alpha: 0.75, duration: 500 });
+    this.tweens.add({
+      targets: skull,
+      y: y - 14,
+      alpha: 0.75,
+      duration: 500,
+      onComplete: () => skull.destroy(),
+    });
   }
 
   private floatText(x: number, y: number, text: string, color: string): void {
