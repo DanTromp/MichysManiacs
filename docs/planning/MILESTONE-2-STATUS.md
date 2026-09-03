@@ -58,7 +58,7 @@ Status values: **Pending** · **In progress** · **Blocked** · **In review** ·
 | 0 | Planning & baseline | **Complete** | `dantromp-docs-milestone-2-planning` | All 8 commands pass at `feebe57`; both browser suites PASS | None | See table below (11 raised) |
 | 1 | The first five minutes | **In review** | `dantromp-m2-session-1-first-five-minutes` (from `fdf5c39`) | All 9 commands pass: typecheck exit 0; **250 tests / 13 files**; `verify:release` **16/16 PASS**; **`verify:touch` 74/74 PASS across 2 viewports**; `verify:ai` 5/5 PASS; feel + ai:bench unchanged. **15 guards each shown failing against the code they target**, in 7 falsification runs. **CI green** on Linux + Chromium | None. **No human playtest yet** — automation cannot prove the coach reads well to a first-time player | DF-12 … DF-16 (5 raised, none fixed) |
 | 2 | Make the sling delightful | **In review** | `dantromp-make-sling-delightful` | **All 9 commands pass:** typecheck exit 0; **250 tests / 13 files (unchanged)**; `npm run feel` exit 0 (all figures unchanged); `npm run ai:bench` exit 0 (unchanged); `npm run build:release` exit 0 (1.43 MB); `npm run verify:release` **16/16 PASS**; `npm run verify:ai` **5/5 PASS**. **No console errors.** Browser: Microsoft Edge 152.0.4191. | None. **Session lacks human playtest** (DF-16 standing) — automation cannot prove satisfaction ratings ≥4/5 | None new — DF-08 (reduced-motion) is pre-assigned to Session 2 and deliberately deferred to Session 7 |
-| 3 | Match rhythm, fairness, and rematches | **Pending** | — | — | — | — |
+| 3 | Match rhythm, fairness, and rematches | **In review** | `dantromp-match-rhythm-fairness-rematches` | typecheck; **270 tests / 17 files**; feel + AI bench unchanged; release build **1.44 MB**; `verify:release` **19/19**; `verify:touch` **78/78 across 2 viewports**; `verify:ai` **5/5**; handover median **875 ms, n=6** | **No human playtest** — automated checks do not prove perceived rhythm or summary readability | None new; DF-03 and DF-07 closed |
 | 4 | Arena variety foundation | **Pending** | — | — | — | — |
 | 5 | Treasure creates a mid-match story | **Pending** | — | — | — | — |
 | 6 | AI personality and difficulty validation | **Pending** | — | — | — | — |
@@ -117,18 +117,27 @@ The scope-lock rule says a discovered defect goes in Deferred Findings, not in t
 </details>
 
 <details>
-<summary><strong>Session 3 — Match rhythm, fairness, and rematches</strong> (Pending)</summary>
+<summary><strong>Session 3 — Match rhythm, fairness, and rematches</strong> (In review)</summary>
 
 **Player outcome:** Turns flow clearly, accidental exits disappear, and finishing a match creates an immediate reason to play again.
 
 **Acceptance criteria**
-- [ ] No single click or tap can accidentally abandon an active match.
-- [ ] Input stays locked until the next turn is visibly established.
-- [ ] Rematches vary normally while an explicit `?seed=` remains exactly reproducible.
-- [ ] Post-match stats agree with event history and handle draws and mutual destruction.
-- [ ] Median dead time between turns stays under one second, excluding deliberate camera aftermath.
+- [x] No single click or tap can accidentally abandon an active match. — Pause exposes Main Menu and Restart, and both require a second confirmation while the match is live; game-over exits remain immediate.
+- [x] Input stays locked until the next turn is visibly established. — The ownership plaque and camera convergence gate hold input until the active pirate is framed.
+- [x] Rematches vary normally while an explicit `?seed=` remains exactly reproducible. — Ordinary matches/rematches receive generated seeds; explicit query seeds are preserved; hot-seat starters alternate and PvC stays human-first.
+- [x] Post-match stats agree with event history and handle draws and mutual destruction. — The Phaser-free tracker consumes attributed simulation events and has nine focused summary scenarios.
+- [x] Median dead time between turns stays under one second, excluding deliberate camera aftermath. — `verify:release` records local in-memory samples and asserts a population floor of three plus median `<1000ms`; measured **875 ms across 6 handovers** (samples 600/717/717/1033/1117/3000 ms).
 
 **Note:** the baseline `verify:release` run ended in a genuine **draw** with both teams at 0 hp, so the draw path is real and already exercised. Post-match summary work must handle it.
+
+**What shipped**
+
+- A modal pause surface with Resume, Restart Match, Settings, and Main Menu; live restart/exit confirmations; frozen simulation and AI while paused; and touch coverage at both browser viewports.
+- Event attribution and a deterministic post-match tracker for turns, biggest hit, drowned pirates, barrel chains, friendly fire, draws, mutual destruction, and moment of the match.
+- Generated ordinary seeds, exact explicit-seed replay, fresh ordinary rematches, alternating hot-seat starters, and human-first PvC.
+- Local-only in-memory handover diagnostics. No storage, identifiers, network calls, analytics, or telemetry were added.
+
+**Evidence boundary:** automated checks prove state transitions, input blocking, event attribution, seed policy, rendered controls, and measured camera-gate timing. No observed playtest was conducted, so this session makes no claim that rhythm, ownership, or summary readability *feels* improved to a person.
 </details>
 
 <details>
@@ -237,6 +246,11 @@ Append one row per decision. Never rewrite history — supersede instead.
 | 2026-09-03 | 2 | **Fix skull VFX memory leak:** add `onComplete: () => skull.destroy()` to the animation tween | Skull images from unit deaths were created but never destroyed, accumulating in memory on multi-kill turns. All other effect tweens already had proper cleanup; skull was the exception | —
 | 2026-09-03 | 2 | **Camera post-effect stranding risk is mitigated by implicit sim state check, not explicit recovery.** Wave 'end' event is emitted but ignored; no explicit handler needed because `updateCamera()` polls `sim.activeWave` every frame and returns to unit-tracking automatically | The risk audit confirmed this is safe in practice but architecturally ambiguous. The event is lost (poor separation of concerns), but the failure mode (stranded camera after wave ends) cannot occur because the state machine checks sim directly. Documented as implicit mitigation | —
 | 2026-09-03 | 2 | **Feel-bench gate covers blast/damage tuning figures only, not arena geometry.** The weapon/boulder/barrel benches measure against `src/config/tuning.ts` constants (reachable via emitted events); the tidal-wave bench reads the real `createArena()` and arena.ts:54 / :62. Session 2 asserts only the former figures unchanged | Per DF-11, the bench has two halves with opposite provenance. This session gates on figures known to be tuning-derived, satisfying the baseline's requirement to "confirm which figures its gate actually covers" | — |
+| 2026-09-03 | 3 | A live match pauses in place; Restart and Main Menu require confirmation, while game-over actions remain immediate | Accidental abandonment must take two deliberate actions without adding friction after the result is known | — |
+| 2026-09-03 | 3 | Ordinary seeds are generated at match/rematch entry; an explicit `?seed=` remains exact | This removes DF-07 without allowing wall-clock randomness into gameplay; simulation and AI still receive only injected seeded streams | — |
+| 2026-09-03 | 3 | Hot-seat rematches alternate the starting crew; PvC always starts with the human crew | Alternation removes a repeatable first-player advantage without changing match balance or AI strategy | — |
+| 2026-09-03 | 3 | Match summaries consume enriched simulation events rather than inspecting renderer state | Source team and action id make friendly fire and delayed barrel chains deterministic, including terminal event batches | — |
+| 2026-09-03 | 3 | Turn input unlocks on camera convergence, not a fixed delay; timing diagnostics remain local and in memory | The next pirate is visible before control transfers, and browser evidence measures the actual gate without telemetry or wall-clock sleeps | — |
 
 ---
 
@@ -244,17 +258,17 @@ Append one row per decision. Never rewrite history — supersede instead.
 
 DF-01 to DF-11 were discovered during the baseline, which changed no product code. DF-12 onwards were discovered during implementation sessions. Each is assigned to the session that owns it.
 
-**Closed by Session 1:** DF-01 (keyboard-only Tab and Space), DF-02 (`pointerupoutside`, `pointercancel`, `gameout`, `blur`, `visibilitychange`), DF-04 (mandatory `1 … 2 … 3` on the instructions screen).
+**Closed by Session 1:** DF-01 (keyboard-only Tab and Space), DF-02 (`pointerupoutside`, `pointercancel`, `gameout`, `blur`, `visibilitychange`), DF-04 (mandatory `1 … 2 … 3` on the instructions screen). **Closed by Session 3:** DF-03 (unguarded live exit), DF-07 (fixed ordinary seed).
 
 | # | Finding | Evidence | Owner | Severity |
 | --- | --- | --- | --- | --- |
 | DF-01 | ~~**Tab** (cycle unit) and **Space** (disarm / move instead of attack) are keyboard-only with no on-screen equivalent~~ **CLOSED (Session 1)** — tap a mate to select him; tap the armed weapon again, or the Cancel pill, to put it away | `src\input\intents.ts`, `src\scenes\ArenaScene.ts` | Session 1 | P0 |
 | DF-02 | ~~`pointerupoutside`, `pointercancel` and `gameout` are not registered; no window `blur` or `visibilitychange` handler~~ **CLOSED (Session 1)** — all five are registered, and each is guarded by a check proven to fail with the handler removed. Note the defect was worse than the finding said: Phaser routes `touchcancel` through `processUpEvents`, so it arrived as an ordinary `pointerup` and **fired the weapon** rather than merely stranding the aim line | `src\scenes\ArenaScene.ts` `bindInput()` / `bindLifecycle()` | Session 1 | P0 |
-| DF-03 | Escape and the Menu icon exit a live match **directly** to the menu, with no pause layer and no confirmation. Session 1 added the `openPause` intent as the single funnel for it; the overlay and the confirmation are still absent | `src\input\intents.ts` `openPause()`, wired to `scene.start('menu')` in `ArenaScene.create()` | Session 3 | P0 |
+| DF-03 | ~~Escape and the Menu icon exit a live match directly~~ **CLOSED (Session 3)** — both open a modal pause surface; Restart and Main Menu require confirmation while live, and game-over actions remain immediate | `src\ui\pauseOverlay.ts`, `ArenaScene.togglePause()` | Session 3 | P0 |
 | DF-04 | ~~Instructions screen numbers its steps `1 … 2 … 3`, implying movement must precede attacking~~ **CLOSED (Session 1)** — section numbering removed, the turn is the same two-step rail as the HUD, and both read `TURN_RULE.sentence` from one constant | `src\scenes\InstructionsScene.ts`, `src\config\tuning.ts` `TURN_RULE` | Session 1 | P1 |
 | DF-05 | No multi-touch rejection and no `addPointer` / `maxPointers` configuration. Phaser's default of one touch pointer means a second finger is currently ignored rather than rejected, which is adequate but unstated and untested | `src\main.ts` game config | Session 7 | P1 |
 | DF-06 | No `resize` handler; layout is composed once at 960×540 under `Phaser.Scale.FIT`. Icon buttons ~34 px against the 44 px touch target; hint text 11 px. **Now measured**: at 844×390 (iPhone landscape) the FIT scale is 0.722, so a 90×58 weapon button is 65×42 device px and the 11 px hint line renders at 8 px | `src\main.ts`, `HUD` group in `src\config\tuning.ts`; `release\shots\touch-phone-landscape-*.png` | Session 7 | P1 |
-| DF-07 | Default seed is always `'michy'`, including rematches, so ordinary matches repeat the same AI and presentation randomness | `src\scenes\ArenaScene.ts` seed parsing | Session 3 | P1 |
+| DF-07 | ~~Default seed is always `'michy'`, including rematches~~ **CLOSED (Session 3)** — ordinary starts/rematches use generated injected seeds, while explicit query seeds remain exact | `src\game\matchSetup.ts`, `ArenaScene.create()` | Session 3 | P1 |
 | DF-08 | No reduced-motion or shake-intensity option; camera shake fires unconditionally on wave start and on every explosion | `src\scenes\ArenaScene.ts` | Session 2 | P1 |
 | DF-09 | Audio context is resumed only inside `unlock()`. A context suspended by tab backgrounding is never resumed. Session 1 added a `visibilitychange` listener in `ArenaScene` for the drag; audio was deliberately left out of it | `src\audio\sfx.ts` | Session 7 | P2 |
 | DF-10 | No persistence layer of any kind (no `localStorage` / `sessionStorage` / IndexedDB); `lastSetup` is a module-scope variable, and Session 1's `taughtThisSession` coach flag is a second one. Deliberate for `file://`, but the mobile gate requires a storage abstraction | `src\scenes\MenuScene.ts`, `src\ui\onboarding.ts` | Session 7 | P2 |

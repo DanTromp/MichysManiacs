@@ -143,6 +143,37 @@ const before = await readState();
 console.log('  state after boot:', JSON.stringify(before));
 if (!before) throw new Error('the scene did not expose its simulation (window.__game missing?)');
 
+// --- pause is modal and freezes gameplay -------------------------------------------
+await page.keyboard.press('Escape');
+await page.waitForTimeout(150);
+const pausedBefore = await page.evaluate(() => {
+  const scene = window.__game.scene.getScene('arena');
+  return { kind: scene.overlayKind, frame: scene.sim.frameCount, turn: scene.sim.turn.turnNumber };
+});
+await page.waitForTimeout(350);
+const pausedAfter = await page.evaluate(() => {
+  const scene = window.__game.scene.getScene('arena');
+  return { kind: scene.overlayKind, frame: scene.sim.frameCount, turn: scene.sim.turn.turnNumber };
+});
+const pauseFreezesGameplay =
+  pausedBefore.kind === 'pause' &&
+  pausedAfter.kind === 'pause' &&
+  pausedAfter.frame === pausedBefore.frame &&
+  pausedAfter.turn === pausedBefore.turn;
+console.log('  pause freeze:', JSON.stringify({ pausedBefore, pausedAfter }));
+await clickView(480, 243); // Restart match
+await page.waitForTimeout(150);
+const restartGuarded = await page.evaluate(
+  () => window.__game.scene.getScene('arena').overlayKind === 'confirmRestart'
+);
+await clickView(480, 350); // No, go back
+await page.waitForTimeout(150);
+await page.keyboard.press('Escape');
+await page.waitForTimeout(150);
+const resumed = await page.evaluate(
+  () => window.__game.scene.getScene('arena').overlayKind === null
+);
+
 /**
  * "Is the simulation stepping?" — proved by watching the frame counter ADVANCE, rather
  * than by asserting a frame count after a fixed wall-clock sleep. The old form assumed the
@@ -580,6 +611,24 @@ const reachedWinScreen = await page.evaluate(() => {
 console.log(`  win screen shown: ${reachedWinScreen} (winner ${state.winner}, draw ${state.draw})`);
 
 // --- rematch, straight off the victory screen -------------------------------------
+const beforeRematchSetup = await page.evaluate(() => {
+  const scene = window.__game.scene.getScene('arena');
+  return { ...scene.setup, deadTimes: [...scene.diagnostics.turnDeadTimeMs] };
+});
+const sortedDeadTimes = [...beforeRematchSetup.deadTimes].sort((a, b) => a - b);
+const medianDeadTime =
+  sortedDeadTimes.length === 0
+    ? null
+    : sortedDeadTimes.length % 2 === 1
+      ? sortedDeadTimes[Math.floor(sortedDeadTimes.length / 2)]
+      : (sortedDeadTimes[sortedDeadTimes.length / 2 - 1] +
+          sortedDeadTimes[sortedDeadTimes.length / 2]) /
+        2;
+console.log(
+  `  turn handover dead time: n=${sortedDeadTimes.length}, median=${
+    medianDeadTime === null ? 'n/a' : `${medianDeadTime.toFixed(0)}ms`
+  }, samples=${sortedDeadTimes.map((n) => n.toFixed(0)).join('/')}`
+);
 await clickView(480 - 92, 270 + 150 - 250 / 2 + 0); // approximate; keyboard is the sure path
 await page.keyboard.press('r');
 await page.waitForTimeout(1800);
@@ -594,13 +643,15 @@ const restart = await page.evaluate(() => {
     armed: fresh.armed,
     weapon: fresh.weapon,
     ammo: fresh.sim.inventory(0),
+    seed: fresh.setup.seed,
+    startingTeam: fresh.sim.turn.team,
   };
 });
 console.log('  rematch:', JSON.stringify(restart));
 await shot('11-rematch');
 
 // --- regression: an armed weapon must not leak across the turn boundary -----------
-const armLeak = await page.evaluate(async () => {
+const handoverStarted = await page.evaluate(async () => {
   const scene = window.__game.scene.getScene('arena');
   const sim = scene.sim;
   scene.weapon = 'dynamite';
@@ -611,21 +662,54 @@ const armLeak = await page.evaluate(async () => {
   while (sim.turn.team === teamBefore && Date.now() < deadline) {
     await new Promise((r) => requestAnimationFrame(r));
   }
-  await new Promise((r) => setTimeout(r, 250));
   return {
     teamChanged: sim.turn.team !== teamBefore,
+    framing: scene.handoverFraming,
+    turnNumber: sim.turn.turnNumber,
+    ammo: sim.inventory(sim.turn.team).dynamite,
+    armed: scene.armed,
+  };
+});
+await page.keyboard.press('2');
+const blockedDuringHandover = await page.evaluate((before) => {
+  const scene = window.__game.scene.getScene('arena');
+  return (
+    scene.sim.turn.turnNumber === before.turnNumber &&
+    scene.sim.inventory(scene.sim.turn.team).dynamite === before.ammo &&
+    scene.armed === before.armed
+  );
+}, handoverStarted);
+const armLeak = await page.evaluate(async () => {
+  const scene = window.__game.scene.getScene('arena');
+  const sim = scene.sim;
+  const deadline = Date.now() + 9000;
+  while (scene.handoverFraming && Date.now() < deadline) {
+    await new Promise((r) => requestAnimationFrame(r));
+  }
+  return {
+    teamChanged: true,
     armedAfterHandover: scene.armed,
     weaponAfterHandover: scene.weapon,
     canMove: sim.turn.canMove(),
+    handoverFraming: scene.handoverFraming,
+    deadTimeMs: scene.diagnostics.turnDeadTimeMs.at(-1) ?? null,
   };
 });
 console.log('  arm-leak check:', JSON.stringify(armLeak));
 
 // --- back to the menu -------------------------------------------------------------
 await page.keyboard.press('Escape');
-await page.waitForTimeout(900);
+await page.waitForTimeout(150);
+await clickView(480, 355); // Main menu in pause overlay
+await page.waitForTimeout(150);
+const menuExitGuarded = await page.evaluate(() => {
+  const scene = window.__game.scene.getScene('arena');
+  return scene.overlayKind === 'confirmMenu' && scene.sim.turn.phase !== 'gameOver';
+});
+await clickView(480, 290); // Yes, abandon
+await page.waitForTimeout(600);
 const backAtMenu = (await sceneKey()).includes('menu');
-console.log(`  returns to the menu: ${backAtMenu}`);
+console.log(`  guarded menu exit: ${menuExitGuarded}; returns to the menu: ${backAtMenu}`);
 await shot('12-back-to-menu');
 
 await browser.close();
@@ -638,12 +722,26 @@ if (errors.length) {
 
 const missing = allWeapons.filter((w) => !usedWeapons.includes(w));
 const armCleared = armLeak.teamChanged && armLeak.armedAfterHandover === false;
+const handoverFramed =
+  armLeak.teamChanged &&
+  handoverStarted.framing &&
+  blockedDuringHandover &&
+  armLeak.handoverFraming === false &&
+  armLeak.deadTimeMs !== null &&
+  armLeak.deadTimeMs < 1000 &&
+  sortedDeadTimes.length >= 3 &&
+  medianDeadTime < 1000;
 const restartClean =
   restart.views > 0 &&
   restart.units === 4 &&
   restart.turnNumber === 1 &&
   restart.minEntityId === 1 &&
   restart.ammo.dynamite === 3;
+const rematchVaries =
+  beforeRematchSetup.explicitSeed
+    ? restart.seed === beforeRematchSetup.seed
+    : restart.seed !== beforeRematchSetup.seed &&
+      restart.startingTeam !== beforeRematchSetup.hotseatStartingTeam;
 
 const checks = {
   'served from file://': protocol === 'file:',
@@ -652,6 +750,7 @@ const checks = {
   'instructions reachable': onInstructions,
   'hot seat selectable from the menu': hotSeat,
   'play starts the arena': inArena,
+  'pause freezes gameplay and resumes': pauseFreezesGameplay && restartGuarded && resumed,
   'buttons hit what they show': buttonsHitWhatTheyShow,
   'a drag released over the HUD reaches the scene': releaseOverHudReachesScene,
   'a real mouse drag moved the pirate': movedByMouse,
@@ -659,8 +758,10 @@ const checks = {
   'every weapon fired': missing.length === 0,
   'reached the win screen': reachedWinScreen,
   'rematch rebuilds the arena': restartClean,
+  'ordinary hot-seat rematch changes seed and starter': rematchVaries,
   'armed weapon cleared on handover': armCleared,
-  'escape returns to the menu': backAtMenu,
+  'handover frames next crew in under one second': handoverFramed,
+  'live menu exit requires confirmation': menuExitGuarded && backAtMenu,
   'no console errors': errors.length === 0,
 };
 

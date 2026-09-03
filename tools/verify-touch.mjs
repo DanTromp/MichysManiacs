@@ -459,9 +459,36 @@ async function runViewport(viewport) {
     ]) {
       note(label, false, 'skipped: never reached the arena');
     }
+
     await context.close();
     return { viewport: viewport.name, checks, errors };
   }
+
+  // The new pause surface must be reachable and resumable by a real finger, not only by
+  // Escape in the mouse suite. Its modal promise is checked by watching the simulation's
+  // own frame counter remain unchanged.
+  await tapView(929, 30); // top-right menu icon
+  const pausedBefore = await page.evaluate(() => {
+    const scene = window.__game.scene.getScene('arena');
+    return { kind: scene.overlayKind, frame: scene.sim.frameCount };
+  });
+  await page.waitForTimeout(320);
+  const pausedAfter = await page.evaluate(() => {
+    const scene = window.__game.scene.getScene('arena');
+    return { kind: scene.overlayKind, frame: scene.sim.frameCount };
+  });
+  note(
+    'pause is modal under touch',
+    pausedBefore.kind === 'pause' &&
+      pausedAfter.kind === 'pause' &&
+      pausedAfter.frame === pausedBefore.frame,
+    `frame ${pausedBefore.frame} -> ${pausedAfter.frame}`
+  );
+  await tapView(480, 187); // Resume
+  note(
+    'Resume works under touch',
+    await page.evaluate(() => window.__game.scene.getScene('arena').overlayKind === null)
+  );
   await shot('01-arena');
 
   const touchSeen = await page.evaluate(() => {

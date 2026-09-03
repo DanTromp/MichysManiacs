@@ -71,6 +71,8 @@ export interface Entity {
   /** Projectiles only. */
   weapon?: WeaponId;
   ownerId?: number;
+  /** Summary attribution for the action that created this projectile. */
+  actionId?: number;
   fuse?: number;
   /** Frames since the projectile was launched; drives arming and settle detection. */
   age?: number;
@@ -92,11 +94,31 @@ export interface WaveState {
   crestY: number;
   /** The team that called it, which takes slightly less damage than everyone else. */
   team: number;
+  actionId: number;
 }
 
 export type SimEvent =
-  | { type: 'explosion'; x: number; y: number; radius: number; source: BlastSource }
-  | { type: 'damage'; entityId: number; amount: number; x: number; y: number; team: number }
+  | {
+      type: 'explosion';
+      x: number;
+      y: number;
+      radius: number;
+      source: BlastSource;
+      sourceTeam: number | null;
+      actionId: number;
+    }
+  | {
+      type: 'damage';
+      entityId: number;
+      kind: EntityKind;
+      amount: number;
+      x: number;
+      y: number;
+      team: number;
+      sourceTeam: number | null;
+      actionId: number;
+      cause: 'blast' | 'wave' | 'smashed';
+    }
   | {
       type: 'death';
       entityId: number;
@@ -111,8 +133,8 @@ export type SimEvent =
   | { type: 'shove'; entityId: number; distance: number; x: number; y: number }
   | { type: 'settle'; entityId: number; weapon: WeaponId; x: number; y: number }
   | { type: 'wave'; stage: 'start' | 'end'; crestY: number; dir: 1 | -1 }
-  | { type: 'phase'; phase: string }
-  | { type: 'gameOver'; winner: number | null; draw: boolean };
+  | { type: 'phase'; phase: string; team: number; turnNumber: number }
+  | { type: 'gameOver'; winner: number | null; draw: boolean; turnNumber: number };
 
 export interface SimOptions {
   matter: MatterNamespace;
@@ -134,6 +156,8 @@ interface PendingChainBlast {
   blast: BlastTuning;
   source: BlastSource;
   originRadius: number;
+  sourceTeam: number | null;
+  actionId: number;
 }
 
 export type PlacementRejection =
@@ -175,6 +199,7 @@ export class Simulation {
   private frame = 0;
   /** Per-instance, so entity ids are reproducible from a seed. */
   private nextEntityId = 1;
+  private nextActionId = 1;
 
   /** Per-team inventories. In multiplayer both crews get identical loadouts. */
   private ammo: Record<WeaponId, number>[] = [];
@@ -658,6 +683,7 @@ export class Simulation {
 
     this.turn.beginAction();
     this.spendAmmo(unit.team, weaponId);
+    const actionId = this.nextActionId++;
 
     const body = this.M.Bodies.circle(preview.origin.x, preview.origin.y, weapon.radius, {
       label: 'projectile',
@@ -676,6 +702,7 @@ export class Simulation {
       hp: 1,
       maxHp: 1,
       team: unit.team,
+      actionId,
       dead: false,
       weapon: weaponId,
       ownerId: unit.id,
@@ -791,6 +818,7 @@ export class Simulation {
 
     this.turn.beginAction();
     this.spendAmmo(unit.team, 'tidalWave');
+    const actionId = this.nextActionId++;
 
     const weapon = WEAPONS.tidalWave;
     const dir: 1 | -1 = unit.body.position.x < this.arena.width / 2 ? 1 : -1;
@@ -801,6 +829,7 @@ export class Simulation {
       dir,
       crestY,
       team: unit.team,
+      actionId,
     };
     this.events.push({ type: 'wave', stage: 'start', crestY, dir });
   }
@@ -845,12 +874,18 @@ export class Simulation {
 
     const changed = this.turn.tick(FIXED_DT_MS);
     if (changed) {
-      this.events.push({ type: 'phase', phase: this.turn.phase });
+    this.events.push({
+      type: 'phase',
+      phase: this.turn.phase,
+      team: this.turn.team,
+      turnNumber: this.turn.turnNumber,
+    });
       if (this.turn.phase === 'gameOver') {
         this.events.push({
           type: 'gameOver',
           winner: this.turn.winner,
           draw: this.turn.isDraw,
+          turnNumber: this.turn.turnNumber,
         });
       }
     }
@@ -977,7 +1012,9 @@ export class Simulation {
     // The boulder's other identity: it clears cover by going *through* it, in a line,
     // rather than by blowing it up in a circle.
     const smashable = victim.kind === 'crate' || victim.kind === 'barrel';
-    if (smashable && speed >= shove.smashSpeed) this.destroyProp(victim, 'smashed');
+    if (smashable && speed >= shove.smashSpeed) {
+      this.destroyProp(victim, 'smashed', boulder.team, boulder.actionId ?? 0);
+    }
   }
 
   /**
@@ -1010,7 +1047,7 @@ export class Simulation {
       // 'smashed', not 'blast': nothing exploded. A boulder that bowls a crate along
       // until it comes apart is the same kind of kill as one that rolls straight
       // through it, and the renderer should not draw a fireball for either.
-      this.applyHit(victim, dmg, 'smashed');
+      this.applyHit(victim, dmg, 'smashed', boulder.team, boulder.actionId ?? 0);
     }
     ledger.clear();
   }
@@ -1037,7 +1074,15 @@ export class Simulation {
       this.events.push({ type: 'settle', entityId: projectile.id, weapon: weaponId, ...origin });
 
       if (weapon.blast) {
-        this.explode(origin, weapon.blast, weaponId, weapon.radius, directHitEntityId);
+        this.explode(
+          origin,
+          weapon.blast,
+          weaponId,
+          weapon.radius,
+          directHitEntityId,
+          projectile.team,
+          projectile.actionId ?? 0
+        );
       }
     }
   }
@@ -1057,7 +1102,15 @@ export class Simulation {
     this.pendingChain = this.pendingChain.filter((c) => c.frame > this.frame);
 
     for (const blast of due.slice(0, BLAST.maxChainDepth)) {
-      this.explode(blast.at, blast.blast, blast.source, blast.originRadius);
+      this.explode(
+        blast.at,
+        blast.blast,
+        blast.source,
+        blast.originRadius,
+        undefined,
+        blast.sourceTeam,
+        blast.actionId
+      );
     }
   }
 
@@ -1067,7 +1120,9 @@ export class Simulation {
     blast: BlastSpec,
     source: BlastSource,
     originRadius = 0,
-    directHitEntityId?: number
+    directHitEntityId?: number,
+    sourceTeam: number | null = null,
+    actionId = 0
   ): void {
     this.events.push({
       type: 'explosion',
@@ -1075,6 +1130,8 @@ export class Simulation {
       y: origin.y,
       radius: blast.radius,
       source,
+      sourceTeam,
+      actionId,
     });
 
     // Snapshot: applying damage can kill entities mid-loop.
@@ -1103,7 +1160,7 @@ export class Simulation {
       if (direct && (e.kind === 'crate' || e.kind === 'barrel')) {
         const material = e.kind === 'crate' ? MATERIALS.crate : MATERIALS.barrel;
         if (material.destroyedByDirectHit) {
-          this.destroyProp(e, 'blast');
+          this.destroyProp(e, 'blast', sourceTeam, actionId);
           continue;
         }
       }
@@ -1112,12 +1169,18 @@ export class Simulation {
       const damagePoint = this.damagePoint(origin, e, originRadius);
       const dmg = direct ? blast.maxDamage : blastDamage(origin, damagePoint, blast);
       if (dmg <= 0) continue;
-      this.applyHit(e, dmg, 'blast');
+      this.applyHit(e, dmg, 'blast', sourceTeam, actionId);
     }
   }
 
   /** Damage anything, and route props through the destruction path so barrels chain. */
-  private applyHit(e: Entity, amount: number, cause: 'blast' | 'wave' | 'smashed'): void {
+  private applyHit(
+    e: Entity,
+    amount: number,
+    cause: 'blast' | 'wave' | 'smashed',
+    sourceTeam: number | null,
+    actionId: number
+  ): void {
     const result = applyDamage(e.hp, amount);
     e.hp = result.hp;
     this.events.push({
@@ -1127,9 +1190,15 @@ export class Simulation {
       x: e.body.position.x,
       y: e.body.position.y,
       team: e.team,
+      kind: e.kind,
+      sourceTeam,
+      actionId,
+      cause,
     });
     if (!result.died) return;
-    if (e.kind === 'crate' || e.kind === 'barrel') this.destroyProp(e, cause);
+    if (e.kind === 'crate' || e.kind === 'barrel') {
+      this.destroyProp(e, cause, sourceTeam, actionId);
+    }
     else this.kill(e, cause);
   }
 
@@ -1138,7 +1207,12 @@ export class Simulation {
    * of their own a few frames later — which is what makes a line of barrels worth aiming
    * at, and what makes standing beside one a mistake.
    */
-  private destroyProp(e: Entity, cause: 'blast' | 'water' | 'smashed' | 'wave'): void {
+  private destroyProp(
+    e: Entity,
+    cause: 'blast' | 'water' | 'smashed' | 'wave',
+    sourceTeam: number | null = null,
+    actionId = 0
+  ): void {
     if (e.dead) return;
     if (e.kind === 'barrel') {
       this.pendingChain.push({
@@ -1147,6 +1221,8 @@ export class Simulation {
         blast: MATERIALS.barrel.blast,
         source: 'barrel',
         originRadius: MATERIALS.barrel.radius,
+        sourceTeam,
+        actionId,
       });
     }
     this.kill(e, cause);
@@ -1197,7 +1273,7 @@ export class Simulation {
       // Measured both ways in docs/decisions/0004-weapon-identity.md. Water soaking
       // gunpowder rather than igniting it is also the less silly reading.
       const amount = e.team === wave.team ? weapon.ownDamage : weapon.damage;
-      this.applyHit(e, amount, 'wave');
+      this.applyHit(e, amount, 'wave', wave.team, wave.actionId);
     }
 
     const done =
@@ -1255,7 +1331,17 @@ export class Simulation {
 
     for (let guard = 0; this.pendingChain.length > 0 && guard < BLAST.maxChainDepth; guard++) {
       const due = this.pendingChain.splice(0, BLAST.maxChainDepth);
-      for (const c of due) this.explode(c.at, c.blast, c.source, c.originRadius);
+      for (const c of due) {
+        this.explode(
+          c.at,
+          c.blast,
+          c.source,
+          c.originRadius,
+          undefined,
+          c.sourceTeam,
+          c.actionId
+        );
+      }
     }
     this.pendingChain = [];
 
