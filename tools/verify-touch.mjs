@@ -263,20 +263,83 @@ async function runViewport(viewport) {
       }));
     }, team);
 
-  const waitSettled = async (ms = 4000) => {
-    const deadline = Date.now() + ms;
-    while (Date.now() < deadline) {
-      const s = await readState();
-      if (s && s.settled && (s.phase === 'awaitMove' || s.phase === 'awaitAction')) return s;
-      await page.waitForTimeout(150);
+  /**
+   * Wait for the world to come to rest and the turn to hand control back.
+   *
+   * Done with `requestAnimationFrame` INSIDE the page, not with a wall-clock sleep out
+   * here. The first version slept 8 s and then read whatever state it found, which is an
+   * assertion about how fast the runner is rather than about the game: on the CI runner
+   * the pirate was still in the air when the sleep expired, and `a touch drag slings the
+   * pirate` reported `displaced 8.9px` for a launch that was simply not finished. That is
+   * the same class of mistake as the Milestone 1 check that asserted a frame count after
+   * a fixed delay.
+   *
+   * Returns `{ settled, state }` so a timeout is visible instead of being read as a
+   * result.
+   */
+  const waitSettled = async (ms = 25000) => {
+    const settled = await page.evaluate(async (limit) => {
+      const sim = window.__game.scene.getScene('arena').sim;
+      const deadline = Date.now() + limit;
+      while (Date.now() < deadline) {
+        const p = sim.turn.phase;
+        if (sim.isWorldSettled() && (p === 'awaitMove' || p === 'awaitAction')) return true;
+        await new Promise((r) => requestAnimationFrame(r));
+      }
+      return false;
+    }, ms);
+    const state = await readState();
+    if (!settled) {
+      console.log(`       WARNING: not settled after ${ms}ms (phase ${state && state.phase})`);
     }
-    return readState();
+    return state;
   };
+
+  /**
+   * Wait for the camera zoom to satisfy a predicate.
+   *
+   * Same reasoning: the zoom lerps `CAMERA.zoomLerp` per FRAME, so "wait 1500 ms then
+   * read it" measures the runner's frame rate. On CI that read 0.9910 against a 0.995
+   * floor for a camera that was recovering perfectly well. Polling for convergence still
+   * fails if the camera never comes back — which is the thing being guarded.
+   */
+  const waitForZoom = async (predicate, ms = 15000) => {
+    const deadline = Date.now() + ms;
+    let last = await readAim();
+    while (Date.now() < deadline) {
+      if (predicate(last.zoom)) return last;
+      await page.waitForTimeout(120);
+      last = await readAim();
+    }
+    return last;
+  };
+
+  /** Wait for the acting crew to have taken its weapon action, or for the turn to pass. */
+  const waitFired = (fromTurn, ms = 25000) =>
+    page.evaluate(
+      async ([limit, turnBefore]) => {
+        const sim = window.__game.scene.getScene('arena').sim;
+        const deadline = Date.now() + limit;
+        while (Date.now() < deadline) {
+          if (sim.turn.snapshot().hasFired || sim.turn.turnNumber > turnBefore) return true;
+          await new Promise((r) => requestAnimationFrame(r));
+        }
+        return false;
+      },
+      [ms, fromTurn]
+    );
 
   /** Back to a clean turn 1, so each interruption check measures a full, unspent turn. */
   const restart = async () => {
     await page.evaluate(() => window.__game.scene.getScene('arena').scene.restart());
-    await page.waitForTimeout(2600);
+    // Poll for the rebuilt scene rather than sleeping: `create()` re-runs, and on a slow
+    // runner a fixed sleep can return while the old scene is still tearing down.
+    const deadline = Date.now() + 20000;
+    while (Date.now() < deadline) {
+      const s = await readState().catch(() => null);
+      if (s && s.turnNumber === 1 && s.hasMoved === false && s.hasFired === false) break;
+      await page.waitForTimeout(150);
+    }
   };
 
   /** A mouse drag that is left HELD, so an interruption can arrive mid-gesture. */
@@ -319,7 +382,15 @@ async function runViewport(viewport) {
   await tapView(480 + 236 / 2 + 6, 194); // "Hot seat"
   await page.waitForTimeout(200);
   await tapView(480, 318); // "Play"
-  await page.waitForTimeout(2000);
+  // Poll for the arena rather than sleeping. A fixed sleep here would make "did touch
+  // reach the menu?" a question about how fast the runner boots Phaser.
+  {
+    const deadline = Date.now() + 20000;
+    while (Date.now() < deadline) {
+      if ((await sceneKey()).includes('arena')) break;
+      await page.waitForTimeout(150);
+    }
+  }
 
   const inArena = (await sceneKey()).includes('arena');
   note('the menu can be driven by touch alone', inArena);
@@ -414,15 +485,19 @@ async function runViewport(viewport) {
   const held = await dragView(from.view, { x: from.view.x - 66, y: from.view.y + 24 });
   console.log(`       zoom while dragging: ${held.zoom.toFixed(4)} (mode ${held.mode})`);
   await shot('02-touch-drag');
-  const afterMove = await waitSettled(8000);
+  const afterMove = await waitSettled();
   const moved = Math.hypot(
     afterMove.activeAt.x - from.world.x,
     afterMove.activeAt.y - from.world.y
   );
   note(
     'a touch drag slings the pirate',
-    moved > MARGINS.minMovePx && afterMove.canMove === false && afterMove.turnNumber === before.turnNumber,
-    `displaced ${moved.toFixed(1)}px (floor ${MARGINS.minMovePx}), canMove ${afterMove.canMove}, turn ${afterMove.turnNumber}`
+    moved > MARGINS.minMovePx &&
+      afterMove.hasMoved === true &&
+      afterMove.canMove === false &&
+      afterMove.turnNumber === before.turnNumber,
+    `displaced ${moved.toFixed(1)}px (floor ${MARGINS.minMovePx}), hasMoved ${afterMove.hasMoved}, ` +
+      `canMove ${afterMove.canMove}, phase ${afterMove.phase}, turn ${afterMove.turnNumber}`
   );
   note(
     'the rail shows MOVE spent',
@@ -500,7 +575,7 @@ async function runViewport(viewport) {
   );
   const side = thrower.view.x < 480 ? -1 : 1;
   await dragView(thrower.view, { x: thrower.view.x + side * 74, y: thrower.view.y + 34 });
-  await page.waitForTimeout(900);
+  await waitFired(beforeThrow.turnNumber);
   await shot('04-thrown');
   const afterThrow = await readState();
   note(
@@ -518,8 +593,7 @@ async function runViewport(viewport) {
   // ------------------------------------------------ pointer cancellation, for real
 
   // Back to a clean turn 1 so the cancellation checks measure a full, unspent turn.
-  await page.evaluate(() => window.__game.scene.getScene('arena').scene.restart());
-  await page.waitForTimeout(2600);
+  await restart();
   const clean = await waitSettled();
 
   // ------------------------------- arming before moving warns, and does not block
@@ -590,13 +664,17 @@ async function runViewport(viewport) {
       `dynamite=${afterCancelState.ammo.dynamite}`
   );
 
-  await page.waitForTimeout(1500);
-  const restored = await readAim();
+  await page.waitForTimeout(200);
+  const restored = await waitForZoom((z) => z > MARGINS.restoredZoomAbove);
+  // The threshold margin is tiny by construction — the poll stops the moment it crosses.
+  // The number that means something is how much of the aim zoom was given back.
+  const recovered =
+    (restored.zoom - duringCancel.zoom) / (MARGINS.idleZoom - duringCancel.zoom);
   note(
     'the camera returns to idle zoom after a cancel',
     restored.zoom > MARGINS.restoredZoomAbove,
-    `zoom ${duringCancel.zoom.toFixed(4)} -> ${restored.zoom.toFixed(4)} ` +
-      `(needs > ${MARGINS.restoredZoomAbove}, margin ${(restored.zoom - MARGINS.restoredZoomAbove).toFixed(4)})`
+    `zoom ${duringCancel.zoom.toFixed(4)} -> ${restored.zoom.toFixed(4)} of ${MARGINS.idleZoom} ` +
+      `(${(recovered * 100).toFixed(1)}% of the aim zoom given back; floor ${MARGINS.restoredZoomAbove})`
   );
   await shot('05-after-cancel');
 
@@ -782,7 +860,7 @@ async function runViewport(viewport) {
 
   // The positive control: the same armed wave, released on the play field, must fire.
   await tapView(waveFrom.view.x + 40, waveFrom.view.y - 60);
-  await page.waitForTimeout(900);
+  await waitFired(waveArmed.turnNumber);
   const afterPlayfield = await readState();
   note(
     'that same wave fires when released on the play field',
