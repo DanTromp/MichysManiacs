@@ -280,13 +280,16 @@ export class PlayerIntents {
 
     const unit = this.sim.activeUnit;
     if (!unit) return 'ignored';
-    // The gesture ends where the finger LIFTS, which is not always where the last move
-    // reported. A touch stream in particular delivers the final position on `touchend`
-    // without a preceding `touchmove`, so taking the vector from the last move silently
-    // threw away the last few pixels of every touch drag — and, when there had been no
-    // move at all, threw away the whole gesture and produced a dead-zone no-op that still
-    // reported success.
-    aim.pointer = at.world;
+    // The sling vector is taken from the last position the POINTER STREAM reported —
+    // `aim.pointer`, set by `updateAim` — and not from the release event.
+    //
+    // A real mouse or finger always delivers a move at (or within a pixel of) the release
+    // position before the release itself, so in practice the two agree. Where they do not
+    // agree, the last move is the one to trust: a release event that reports a stale or
+    // reconstructed position turns a committed full-power drag into a stub just outside
+    // the dead zone, and the player gets a 9px hop instead of the launch they aimed. The
+    // release position is still used for the tap test above, where there are no moves to
+    // read and it is the only thing there is.
     const vector = {
       x: aim.pointer.x - unit.body.position.x,
       y: aim.pointer.y - unit.body.position.y,

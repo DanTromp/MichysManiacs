@@ -174,6 +174,21 @@ describe('the player-intent boundary', () => {
       expect(sim.turn.snapshot().hasMoved).toBe(true);
     });
 
+    it('the sling reads the last reported MOVE, not the release event', () => {
+      // A release event that reports a stale position — which is what a synthetic
+      // `touchEnd` with no touch points produces, and what made a full-power drag land a
+      // 9px hop on one browser and 106px on another — must not shorten the launch.
+      const a = anchor();
+      intents.beginAim(at(a.x, a.y));
+      intents.updateAim(at(a.x - 130, a.y + 45));
+      expect(intents.releaseAim(at(a.x, a.y), true)).toBe('moved');
+
+      // The launch must be the one that was aimed, not a dead-zone stub.
+      const solved = sim.previewSling('move', { x: -130, y: 45 });
+      expect(solved!.solution.inDeadZone).toBe(false);
+      expect(sim.turn.snapshot().hasMoved).toBe(true);
+    });
+
     it('a drag that wanders out and comes back is a drag, and the sim still guards it', () => {
       const a = anchor();
       intents.beginAim(at(a.x, a.y));
@@ -232,6 +247,7 @@ describe('the player-intent boundary', () => {
       intents.selectWeapon('dynamite');
       const a = anchor();
       intents.beginAim(at(a.x, a.y));
+      intents.updateAim(at(a.x - 130, a.y + 30));
       expect(intents.releaseAim(at(a.x - 130, a.y + 30), true)).toBe('threw');
       expect(sim.turn.canMove()).toBe(false);
 
@@ -239,6 +255,7 @@ describe('the player-intent boundary', () => {
       settle(sim, 600);
       const b = anchor();
       intents.beginAim(at(b.x, b.y));
+      intents.updateAim(at(b.x - 120, b.y + 40));
       const result = intents.releaseAim(at(b.x - 120, b.y + 40), true);
 
       expect(result).not.toBe('moved');
@@ -282,6 +299,7 @@ describe('the player-intent boundary', () => {
       intents.cancel('player');
       const a = anchor();
       intents.beginAim(at(a.x, a.y));
+      intents.updateAim(at(a.x - 120, a.y + 40));
       intents.releaseAim(at(a.x - 120, a.y + 40), true);
       settle(sim, 600);
       intents.selectWeapon('dynamite');
