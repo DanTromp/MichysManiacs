@@ -18,12 +18,17 @@ import { chromium } from 'playwright';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import fs from 'node:fs/promises';
+import { requireCurrentArtifact } from './release-provenance.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const file = path.join(repoRoot, 'release', 'PirateGame.html');
 const shotDir = path.join(repoRoot, 'release', 'shots');
 await fs.access(file);
 await fs.mkdir(shotDir, { recursive: true });
+
+// Fail closed before spending anything on a browser: if the artifact was not built from
+// these sources, nothing observed below would mean what it appears to mean (DF-18).
+await requireCurrentArtifact(repoRoot, file);
 
 let browser;
 for (const channel of ['msedge', 'chrome', undefined]) {
@@ -47,47 +52,6 @@ page.on('console', (m) => {
 
 const url = pathToFileURL(file).href;
 console.log(`opening ${url}`);
-
-// The artifact must be newer than the sources it was built from.
-//
-// Without this, a build that fails typecheck leaves the PREVIOUS PirateGame.html on disk
-// and this suite happily verifies it — reporting PASS for code that does not compile.
-// That was found while falsifying the summary guard: `npm run build:release` exited
-// non-zero on a TS6133, and the whole 21-check suite went green against a stale file.
-const artifactAge = await (async () => {
-  const built = (await fs.stat(file)).mtimeMs;
-  const roots = [path.join(repoRoot, 'src'), path.join(repoRoot, 'index.html')];
-  let newestSource = 0;
-  let newestPath = '';
-  const walk = async (p) => {
-    const stat = await fs.stat(p).catch(() => null);
-    if (!stat) return;
-    if (stat.isDirectory()) {
-      for (const entry of await fs.readdir(p)) await walk(path.join(p, entry));
-      return;
-    }
-    if (stat.mtimeMs > newestSource) {
-      newestSource = stat.mtimeMs;
-      newestPath = path.relative(repoRoot, p);
-    }
-  };
-  for (const r of roots) await walk(r);
-  return { built, newestSource, newestPath, stale: newestSource > built };
-})();
-if (artifactAge.stale) {
-  throw new Error(
-    `release/PirateGame.html is OLDER than ${artifactAge.newestPath} ` +
-      `(artifact ${new Date(artifactAge.built).toISOString()}, source ${new Date(
-        artifactAge.newestSource
-      ).toISOString()}). Run \`npm run build:release\` and check it succeeded — a failed ` +
-      `build leaves the previous artifact in place, and verifying that proves nothing.`
-  );
-}
-console.log(
-  `  artifact freshness: built ${new Date(artifactAge.built).toISOString()}, newest source ${
-    artifactAge.newestPath
-  } ${new Date(artifactAge.newestSource).toISOString()}`
-);
 
 await page.goto(url);
 await page.waitForTimeout(2200);

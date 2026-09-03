@@ -294,7 +294,9 @@ export class ArenaScene extends Phaser.Scene {
     });
 
     // The computer crew, if there is one. It gets its own PRNG stream so its dice never
-    // shift the simulation's, and a match is reproducible from the seed either way.
+    // shift the simulation's. Note that the simulation draws from its stream nowhere today
+    // (ADR 0008 / DF-17): the seed reproduces the AI and the presentation, and the core
+    // rules are deterministic from the player's inputs alone.
     this.ai =
       this.setup.mode === 'cpu'
         ? new AiDriver(

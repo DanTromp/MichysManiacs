@@ -175,6 +175,18 @@ export interface PlacementCheck {
 
 export class Simulation {
   readonly M: MatterNamespace;
+  /**
+   * Reserved, and deliberately unread today — see ADR 0008 / DF-17.
+   *
+   * The core rules make no random decisions: damage, trajectories and settling are
+   * deterministic from the player's inputs, which is what makes the headless suite and
+   * both benches trustworthy. This stream exists so the first genuinely random gameplay
+   * mechanic (Session 5's treasure spawning) has a simulation-owned, correctly separated
+   * seam to draw from without shifting the AI's sequence.
+   *
+   * Consequence worth knowing before writing a test: "same seed, same hot-seat match" is
+   * true regardless of the seed, so it cannot fail and proves nothing about seeding.
+   */
   readonly rng: Rng;
   readonly arena: Arena;
   readonly engine: MatterEngineLike;

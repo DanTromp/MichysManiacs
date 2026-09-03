@@ -128,7 +128,11 @@ Three rules the code sticks to:
 1. **All tuning lives in `src/config/tuning.ts`.** Gameplay code hard-codes nothing, so
    the game's feel can be changed without touching game logic.
 2. **All randomness goes through an injected seeded PRNG.** There is no `Math.random()` in
-   gameplay code, so a seed reproduces a match exactly. `?seed=whatever` in the URL.
+   gameplay code. `?seed=whatever` in the URL pins the match's streams. What a seed does
+   and does not fix is worth being precise about: the core simulation currently makes no
+   random decisions at all, so a hot-seat match is reproducible from the *inputs* rather
+   than from the seed. What the seed reproduces today is the **AI** and the
+   **presentation**. See `docs/decisions/0008-simulation-randomness.md`.
 3. **The physics runs on a fixed 1/60 timestep.** `requestAnimationFrame` deltas are never
    fed to the solver.
 
