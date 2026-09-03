@@ -69,8 +69,11 @@ const MARGINS = {
   /** A move that displaced the pirate by less than this did not happen. */
   minMovePx: 25,
   /** Minimum checks per viewport. An empty run must never look like a clean one. */
-  minChecksPerViewport: 29,
+  minChecksPerViewport: 34,
 };
+
+/** `HUD.weaponBar.centreFromBottom` — the weapon bar's centre line, from the bottom. */
+const HUD_BAR_CENTRE_FROM_BOTTOM = 64;
 
 const url = pathToFileURL(file).href;
 let browser;
@@ -372,6 +375,13 @@ async function runViewport(viewport) {
   const start = await waitSettled();
   console.log(`       turn ${start.turnNumber}, active unit ${start.activeUnitId}, rail ${JSON.stringify(start.rail)}`);
 
+  // The onboarding coach: it must be pointing at the pirate before anything has happened.
+  note(
+    'the coach points at the pirate on the first turn',
+    start.coach === 'move',
+    `coach step "${start.coach}"`
+  );
+
   // ------------------------------------------------- tap a mate (the Tab equivalent)
 
   const mates = await unitsInView(start.team);
@@ -419,10 +429,15 @@ async function runViewport(viewport) {
     afterMove.rail && afterMove.rail.move === 'spent',
     `rail ${JSON.stringify(afterMove.rail)}`
   );
+  note(
+    'the coach moves on to the attack step once the move has landed',
+    afterMove.coach === 'attack',
+    `coach step "${afterMove.coach}"`
+  );
 
   // ------------------------------------------------------- arm, toggle off, cancel
 
-  const barY = 540 - 64;
+  const barY = 540 - HUD_BAR_CENTRE_FROM_BOTTOM;
   const cherryX = await page.evaluate(() => {
     const scene = window.__game.scene.getScene('arena');
     return scene.weaponButtons.get('cherryBomb').container.x;
@@ -722,6 +737,61 @@ async function runViewport(viewport) {
     stateAfterOff.hasMoved === false && stateAfterOff.canMove === true,
     `hasMoved=${stateAfterOff.hasMoved} canMove=${stateAfterOff.canMove}`
   );
+
+  // --------------------------------------------- a wave released over the interface
+
+  /**
+   * Crates and the tidal wave now commit on RELEASE rather than on press. The press was
+   * already gated on `overHud`; the release was not, and the button kit only swallows a
+   * release a button actually CLAIMED. So a gesture that began on the play field and
+   * finished over the 118px weapon bar reached the scene and committed — and for the wave
+   * that is unconditional, because it ignores the pointer position entirely.
+   *
+   * Checked as a pair. The negative on its own would pass a build where the wave never
+   * fires at all.
+   */
+  await restart();
+  await waitSettled();
+  const waveX = await page.evaluate(() => {
+    const scene = window.__game.scene.getScene('arena');
+    return scene.weaponButtons.get('tidalWave').container.x;
+  });
+  await tapView(waveX, barY);
+  await page.waitForTimeout(250);
+  const waveArmed = await readState();
+  const waveFrom = (await unitsInView(waveArmed.team)).find(
+    (u) => u.id === waveArmed.activeUnitId
+  );
+  note(
+    'the tidal wave can be armed by touch',
+    waveArmed.armed === true && waveArmed.weapon === 'tidalWave',
+    `armed=${waveArmed.armed} weapon=${waveArmed.weapon} ammo=${waveArmed.ammo.tidalWave}`
+  );
+
+  // Drag off the pirate and let go over the weapon bar.
+  await dragView(waveFrom.view, { x: waveFrom.view.x, y: 540 - HUD_BAR_CENTRE_FROM_BOTTOM });
+  await page.waitForTimeout(700);
+  const afterHudRelease = await readState();
+  note(
+    'a wave released over the interface does not fire',
+    afterHudRelease.hasFired === false &&
+      afterHudRelease.ammo.tidalWave === waveArmed.ammo.tidalWave,
+    `hasFired=${afterHudRelease.hasFired} tidalWave ammo ` +
+      `${waveArmed.ammo.tidalWave} -> ${afterHudRelease.ammo.tidalWave}`
+  );
+
+  // The positive control: the same armed wave, released on the play field, must fire.
+  await tapView(waveFrom.view.x + 40, waveFrom.view.y - 60);
+  await page.waitForTimeout(900);
+  const afterPlayfield = await readState();
+  note(
+    'that same wave fires when released on the play field',
+    afterPlayfield.hasFired === true ||
+      afterPlayfield.ammo.tidalWave < waveArmed.ammo.tidalWave,
+    `hasFired=${afterPlayfield.hasFired} tidalWave ammo ` +
+      `${waveArmed.ammo.tidalWave} -> ${afterPlayfield.ammo.tidalWave}`
+  );
+  await shot('07-wave');
 
   note('no console errors', errors.length === 0, `${errors.length} error(s)`);
   if (benign.length) {

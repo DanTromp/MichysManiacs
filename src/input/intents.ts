@@ -46,9 +46,8 @@ export interface PointerAt {
   screen: Vec2;
 }
 
-/** The live gesture. `active` is kept for the release smoke test, which reads it. */
+/** The live gesture. */
 export interface AimState {
-  active: true;
   /** Which of the three input modes started this gesture. */
   kind: 'sling' | 'place' | 'global';
   /** Only meaningful for `sling`. */
@@ -72,7 +71,6 @@ export type CancelReason =
   | 'pointerCancel'
   | 'focusLost'
   | 'hidden'
-  | 'turnChanged'
   | 'locked';
 
 /** What an intent actually did. Returned so the caller can play a sound or coach. */
@@ -109,17 +107,7 @@ export interface IntentHost {
   pause(): void;
 }
 
-/** Every intent, as data. `dispatch` routes one; the named methods are the real surface. */
-export type PlayerIntent =
-  | { type: 'selectUnit'; unitId: number }
-  | { type: 'selectWeapon'; weapon: WeaponId }
-  | { type: 'cancel'; reason: CancelReason }
-  | { type: 'beginAim'; at: PointerAt }
-  | { type: 'updateAim'; at: PointerAt }
-  | { type: 'releaseAim'; at: PointerAt; commit: boolean; reason?: CancelReason }
-  | { type: 'endTurn' }
-  | { type: 'openPause' };
-
+/** Every player action, behind one surface. Eight methods, and nothing else. */
 export class PlayerIntents {
   /** The weapon the bar shows as chosen. Movement is always available alongside it. */
   weapon: WeaponId = 'cherryBomb';
@@ -137,27 +125,6 @@ export class PlayerIntents {
   ) {}
 
   // ---------------------------------------------------------------- the eight intents
-
-  dispatch(intent: PlayerIntent): IntentResult {
-    switch (intent.type) {
-      case 'selectUnit':
-        return this.selectUnit(intent.unitId);
-      case 'selectWeapon':
-        return this.selectWeapon(intent.weapon);
-      case 'cancel':
-        return this.cancel(intent.reason);
-      case 'beginAim':
-        return this.beginAim(intent.at);
-      case 'updateAim':
-        return this.updateAim(intent.at);
-      case 'releaseAim':
-        return this.releaseAim(intent.at, intent.commit, intent.reason);
-      case 'endTurn':
-        return this.endTurn();
-      case 'openPause':
-        return this.openPause();
-    }
-  }
 
   /** Pick a different pirate on the acting crew. The turn controller decides if it may. */
   selectUnit(unitId: number): IntentResult {
@@ -229,7 +196,6 @@ export class PlayerIntents {
         if (d > SLING.grabRadiusPx) return 'ignored';
       }
       this.aim = {
-        active: true,
         kind: 'sling',
         mode,
         pointer: at.world,
@@ -244,7 +210,6 @@ export class PlayerIntents {
     // gives a finger — which has no hover — somewhere to see the placement ghost before
     // committing to it.
     this.aim = {
-      active: true,
       kind,
       mode: 'throw',
       pointer: at.world,
@@ -292,13 +257,13 @@ export class PlayerIntents {
       return 'cancelled';
     }
 
+    if (aim.kind === 'place') return this.commitPlacement(at.world);
+    if (aim.kind === 'global') return this.commitGlobal();
+
     const travelled =
       aim.travelled ||
       Math.hypot(at.screen.x - aim.fromScreen.x, at.screen.y - aim.fromScreen.y) >
         INPUT.tapSlopPx;
-
-    if (aim.kind === 'place') return this.commitPlacement(at.world);
-    if (aim.kind === 'global') return this.commitGlobal();
 
     if (!travelled) {
       // A TAP, not a sling.
@@ -375,7 +340,17 @@ export class PlayerIntents {
       this.sim.placeCrate(at);
       this.host.sound('place');
       // Stay armed while the burst still owes placements.
-      this.armed = this.sim.canUseWeapon('crates');
+      //
+      // NOT `canUseWeapon('crates')`, which is what this used to ask: `placeCrate` has
+      // just called `turn.beginAction()`, so the phase is `resolvingAction`, so
+      // `canFire()` is false, so `canUseWeapon` is false for *every* weapon at this exact
+      // instant. The burst therefore always disarmed after its first crate, while the HUD
+      // went on saying "2 crate(s) left to place", the placement ghost vanished, and the
+      // only gesture then offered ? a sling ? was refused by `slingMode()` because
+      // `_hasFired` had latched. `turn.inBurst` is phase-independent, which is the whole
+      // reason it exists.
+      this.armed =
+        this.sim.turn.inBurst && this.sim.ammoFor(this.sim.turn.team, 'crates') > 0;
       return 'placed';
     } catch {
       return 'refused';

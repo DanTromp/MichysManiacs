@@ -89,11 +89,6 @@ const NOTHING: CoachPlan = {
  */
 let taughtThisSession = false;
 
-/** For tests and for a fresh boot. Never called by the game. */
-export function resetOnboardingMemory(): void {
-  taughtThisSession = false;
-}
-
 export class Onboarding {
   /** The plan from the most recent frame. Exposed for the browser suite to assert on. */
   current: CoachPlan = NOTHING;
@@ -126,19 +121,21 @@ export class Onboarding {
     uiLayer.add([this.uiGfx, this.text, this.aside]);
   }
 
-  /** True once the coach has retired for this session. */
-  static get taught(): boolean {
-    return taughtThisSession;
-  }
-
   /**
    * Decide what to say. Pure: no drawing, no simulation, no side effect beyond the two
    * timestamps that make the animations run.
    */
   plan(s: CoachSnapshot): CoachPlan {
-    if (s.hasFired) taughtThisSession = true;
     if (taughtThisSession) return NOTHING;
     if (!s.playerMayAct) return NOTHING;
+    // Latched only for a HUMAN weapon action. `hasFired` is read off whichever team holds
+    // the turn, and `plan()` runs every frame including the computer's — so testing it
+    // before the `playerMayAct` guard retired the coach the moment the CPU threw its
+    // first bomb, which is not "somebody who has just played a turn".
+    if (s.hasFired) {
+      taughtThisSession = true;
+      return NOTHING;
+    }
     if (s.turnNumber > ONBOARDING.maxTurnNumber) return NOTHING;
     if (!s.unitAt) return NOTHING;
 

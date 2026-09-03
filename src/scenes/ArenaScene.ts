@@ -778,6 +778,22 @@ export class ArenaScene extends Phaser.Scene {
         this.intents.releaseAim(at, false, 'player');
         return;
       }
+      // A crate or a tidal wave must not be committed by a release over the interface.
+      //
+      // Moving those two from press to release is what made this reachable: the press was
+      // already `overHud`-gated, the release was not, and the kit only swallows a release
+      // a button actually CLAIMED — so a gesture that started on the play field and
+      // finished over the 118px weapon bar reached the scene and committed. For the wave
+      // that is unconditional: it ignores the pointer position entirely.
+      //
+      // A SLING released over the HUD must still fire. Aiming up-and-right means dragging
+      // DOWN, straight into the weapon bar, and swallowing that is the exact regression
+      // `verify-release.mjs` guards against.
+      const kind = this.intents.aim?.kind;
+      if ((kind === 'place' || kind === 'global') && this.overHud(p)) {
+        this.intents.releaseAim(at, false, 'player');
+        return;
+      }
       this.intents.releaseAim(at, true);
     });
 

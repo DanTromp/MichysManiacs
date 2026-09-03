@@ -289,6 +289,54 @@ describe('the player-intent boundary', () => {
     });
   });
 
+  describe('the crate burst', () => {
+    /**
+     * The regression this covers: `commitPlacement` used to re-arm from
+     * `sim.canUseWeapon('crates')`, evaluated immediately after `placeCrate()` — at which
+     * point `turn.beginAction()` has moved the phase to `resolvingAction`, so `canFire()`
+     * is false and `canUseWeapon` is false for EVERY weapon. The burst therefore always
+     * disarmed after its first crate while the HUD went on saying two were left.
+     */
+    const placeOne = (): string => {
+      const u = sim.activeUnit!;
+      for (const dx of [56, -56, 84, -84, 110, -110]) {
+        for (const dy of [-4, -40, -76]) {
+          const p = { x: u.body.position.x + dx, y: u.body.position.y + dy };
+          if (!sim.placementAt(p).ok) continue;
+          intents.beginAim(at(p.x, p.y));
+          return intents.releaseAim(at(p.x, p.y), true);
+        }
+      }
+      throw new Error('no legal crate placement near the active pirate');
+    };
+
+    it('stays armed between placements, so the ghost keeps drawing', () => {
+      expect(intents.selectWeapon('crates')).toBe('selectedWeapon');
+      expect(intents.inputMode()).toBe('place');
+
+      expect(placeOne()).toBe('placed');
+      expect(sim.turn.inBurst).toBe(true);
+      expect(sim.turn.actionsRemaining).toBe(2);
+      expect(intents.armed).toBe(true);
+
+      // Let the crate land, and the phase come back to `awaitAction`.
+      settle(sim, 600);
+      expect(sim.canUseWeapon('crates')).toBe(true);
+      expect(intents.inputMode()).toBe('place');
+    });
+
+    it('disarms once the burst is spent', () => {
+      intents.selectWeapon('crates');
+      for (let i = 0; i < 3; i++) {
+        expect(placeOne()).toBe('placed');
+        settle(sim, 600);
+      }
+      expect(sim.turn.actionsRemaining).toBe(0);
+      expect(sim.turn.inBurst).toBe(false);
+      expect(intents.armed).toBe(false);
+    });
+  });
+
   describe('per-turn state', () => {
     it('an armed weapon does not survive handover', () => {
       intents.selectWeapon('boulder');

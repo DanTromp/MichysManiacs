@@ -819,8 +819,6 @@ export const HUD = {
 export const TURN_RULE = {
   /** The whole rule. Used under the action rail and on the instructions screen. */
   sentence: 'Move if you want to, then attack. Attacking ends your turn and gives up any unused move.',
-  /** The short form, for when there is no room for the sentence. */
-  short: 'Attacking ends your turn.',
   /** Shown the moment a weapon is armed while the move is still available. */
   skipWarning: 'Attack now to skip your move.',
   /** The two rail steps, in order. */
