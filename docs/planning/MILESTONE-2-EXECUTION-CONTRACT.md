@@ -126,7 +126,7 @@ Every session must run all of these and paste the results into its PR. A command
 | `npm run ai:bench` | AI is side-neutral, no stalls or forfeit spikes | exit 0, 12 matches per pairing |
 | `npm run build:release` | The single-file offline release still builds | exit 0, 1.42 MB |
 | `npm run verify:release` | Real browser, real mouse, real `file://` — 16 checks | PASS |
-| `npm run verify:touch` | Real browser, real **touch**, at a desktop **and** a phone-landscape viewport — 31 checks each. Also the four ways a browser interrupts a drag | Added in Session 1; PASS, 62 checks |
+| `npm run verify:touch` | Real browser, real **touch**, at a desktop **and** a phone-landscape viewport — 36 checks each. Also the four ways a browser interrupts a drag | Added in Session 1; PASS, 72 checks |
 | `npm run verify:ai` | Real browser vs the computer at all 3 difficulties — 5 checks | PASS |
 
 Additional rules:

@@ -35,12 +35,12 @@ Captured on the Session 1 branch, built from `fdf5c39`. Browser: Microsoft Edge 
 | --- | --- | --- |
 | `npm ci` | 61 packages, 62 audited, **0 vulnerabilities** | unchanged |
 | `npm run typecheck` | **exit 0** | unchanged |
-| `npm test` | **247 passed / 247**, 13 files | **+19 tests, +1 file** (`tests/intents.test.ts`) |
+| `npm test` | **249 passed / 249**, 13 files | **+21 tests, +1 file** (`tests/intents.test.ts`) |
 | `npm run feel` | **exit 0** | unchanged — no gameplay or physics value was touched |
 | `npm run ai:bench` | **exit 0** — 9 pairings × 12 matches, **0 stalls**, 1 forfeit | unchanged |
 | `npm run build:release` | **exit 0** — `release\PirateGame.html`, **1.43 MB** | +~10 KB |
 | `npm run verify:release` | **PASS** — 16 checks | unchanged count; one check's fixture updated, discriminator preserved |
-| `npm run verify:touch` | **PASS** — **62 checks, 31 per viewport, 2 viewports** | **new** |
+| `npm run verify:touch` | **PASS** — **72 checks, 36 per viewport, 2 viewports** | **new** |
 | `npm run verify:ai` | **PASS** — 5 checks across easy / normal / hard | unchanged |
 
 **Three of the baseline's six standing limitations are now closed:** an instrument dispatches real touch events; a phone-sized viewport (844×390) is tested; and a full turn has been completed with pointer input only. **Three remain:** no human visual validation (DF-16), Chromium-only, and no mobile hardware performance data.
@@ -54,7 +54,7 @@ Status values: **Pending** · **In progress** · **Blocked** · **In review** ·
 | # | Session | Status | Commit / branch | Validation evidence | Unresolved blockers | Deferred findings raised |
 | --- | --- | --- | --- | --- | --- | --- |
 | 0 | Planning & baseline | **Complete** | `dantromp-docs-milestone-2-planning` | All 8 commands pass at `feebe57`; both browser suites PASS | None | See table below (11 raised) |
-| 1 | The first five minutes | **In review** | `dantromp-m2-session-1-first-five-minutes` (from `fdf5c39`) | All 9 commands pass: typecheck exit 0; **247 tests / 13 files**; `verify:release` **16/16 PASS**; **`verify:touch` 62/62 PASS across 2 viewports**; `verify:ai` 5/5 PASS; feel + ai:bench unchanged. 10 guards each shown failing against the code they target | None. **No human playtest yet** — automation cannot prove the coach reads well to a first-time player | DF-12 … DF-16 (5 raised, none fixed) |
+| 1 | The first five minutes | **In review** | `dantromp-m2-session-1-first-five-minutes` (from `fdf5c39`) | All 9 commands pass: typecheck exit 0; **249 tests / 13 files**; `verify:release` **16/16 PASS**; **`verify:touch` 72/72 PASS across 2 viewports**; `verify:ai` 5/5 PASS; feel + ai:bench unchanged. **13 guards each shown failing against the code they target**, in 6 falsification runs | None. **No human playtest yet** — automation cannot prove the coach reads well to a first-time player | DF-12 … DF-16 (5 raised, none fixed) |
 | 2 | Make the sling delightful | **Pending** | — | — | — | — |
 | 3 | Match rhythm, fairness, and rematches | **Pending** | — | — | — | — |
 | 4 | Arena variety foundation | **Pending** | — | — | — | — |
@@ -76,7 +76,14 @@ Status values: **Pending** · **In progress** · **Blocked** · **In review** ·
 - [x] Cancelling never spends movement, ammo, or the turn. — asserted at both viewports for all four interruption paths, and again headlessly in `tests/intents.test.ts`.
 - [x] A cancelled or interrupted drag always clears its aim line and restores the camera. — zoom measured back from **0.9403 → 0.9999** against a **0.995** floor.
 - [x] Existing mouse smoke tests remain green. — `verify:release` 16/16.
-- [x] New browser tests cover pointer cancellation and touch input at desktop **and phone-landscape** viewports. — `tools/verify-touch.mjs`, 31 checks × 2 viewports.
+- [x] New browser tests cover pointer cancellation and touch input at desktop **and phone-landscape** viewports. — `tools/verify-touch.mjs`, 36 checks × 2 viewports.
+
+**Two defects fixed rather than deferred, and why**
+
+The scope-lock rule says a discovered defect goes in Deferred Findings, not in the diff. Two were judged to fall inside this session's own work rather than beside it:
+
+- **The crate burst always disarmed after its first crate.** `commitPlacement` re-armed from `canUseWeapon('crates')` evaluated immediately after `placeCrate()` — at which point `beginAction()` has moved the phase to `resolvingAction`, so `canFire()` is false and `canUseWeapon` is false for *every* weapon. The HUD went on saying "2 crate(s) left to place" while the placement ghost vanished and the only gesture it then offered was refused. The behaviour predates this session, but the session moved the line into the new authority boundary **and attached a comment asserting the opposite**. A comment that lies is worse than either outcome. Now keyed on `turn.inBurst`, which is phase-independent.
+- **A tidal wave released over the weapon bar fired.** This one is a regression *introduced* here: moving crates and the wave from commit-on-press to commit-on-release made it reachable, because the press was already `overHud`-gated and the release was not.
 
 **What shipped**
 - `src/input/intents.ts` — the player-intent boundary: `selectUnit`, `selectWeapon`, `cancel`, `beginAim`, `updateAim`, `releaseAim`, `endTurn`, `openPause`. Phaser-free and DOM-free, like the simulation. Mouse, touch, hotkeys and HUD buttons all invoke the same eight methods.
@@ -219,6 +226,7 @@ Append one row per decision. Never rewrite history — supersede instead.
 | 2026-09-03 | 1 | `verify-release.mjs`'s click-accuracy check now clears `armed` between samples | Tapping an armed weapon disarms it, so three clicks on one button read arm / DISARM / arm and the check reported the middle one as a miss. The discriminator is unchanged — it still asks which button answers a real mouse click at x, and a 56px displacement still answers with the neighbour | — |
 | 2026-09-03 | 1 | `tools/verify-touch.mjs` disables Chromium's **focus emulation** before the blur check | Playwright enables it by default, which pins every page to "focused". Measured: with it on, bringing another tab to the front delivers **no events at all**; with it off the page receives a real `window-blur`. The first version of that check passed a page that never lost focus, and was asserting nothing | — |
 | 2026-09-03 | 1 | The `visibilitychange` check is **partly synthetic** and is labelled as such in the file | `document.hidden` is read-only and this harness cannot make Chromium background a page it is driving. `hidden` is overridden and a real `visibilitychange` is dispatched through the DOM, so the listener is reached exactly as it would be on a phone. What is simulated is the browser's decision to fire it, not the handler | — |
+| 2026-09-03 | 1 | Two review findings were **fixed rather than deferred**: the crate-burst disarm and the wave-over-HUD release | Neither is adjacent work. The wave case is a regression this session introduced by moving crates and the wave from commit-on-press to commit-on-release. The crate case predates the session, but the session moved the line into the new authority boundary and wrote a comment asserting the opposite of what it did — and a lying comment is worse than either fixing or deferring | — |
 
 ---
 
