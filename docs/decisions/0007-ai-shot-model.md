@@ -277,17 +277,18 @@ from both sides of the board (24 matches per matchup):
 | matchup | wins for the stronger side |
 |---|---|
 | Hard vs Easy | **23 / 24** |
-| Normal vs Easy | **21 / 24** |
-| Hard vs Normal | 15 / 24 |
+| Normal vs Easy | **22 / 24** |
+| Hard vs Normal | 14 / 24 |
 
 Hard against Normal is the narrowest gap, and that is mostly the board rather than the AI. A
 good turn removes ~20 of a crew's 56 HP, so whoever shoots first is a long way ahead: the
 mirror matchups (`hard vs hard`, `normal vs normal`) come out 6–6, i.e. exactly even, which
 is the sanity check that says these numbers are measuring skill and not seed.
 
-> These were re-measured after the weapon-ladder fix below. The first set was taken while
-> Easy and Normal could still cast the tidal wave, so "Easy is beatable" had never actually
-> been measured against the Easy that was designed.
+> These were re-measured twice: once after the weapon-ladder fix below, and again after the
+> blast-model fixes. The first set was taken while Easy and Normal could still cast the tidal
+> wave, so "Easy is beatable" had never actually been measured against the Easy that was
+> designed.
 
 The gradient a *person* feels is clearer, because a human opponent is a fixed quantity.
 `npm run verify:ai` plays the shipped artifact against all three with the same scripted
@@ -297,7 +298,7 @@ table above as the measurement.
 ## The weapon ladder, and the axis nothing was watching
 
 `DifficultyTuning.weapons` is what makes "Easy: cherry bomb only" true. It was consulted by
-`usableWeapons()` — and *only* by `usableWeapons()*, which the planner then filters down to
+`usableWeapons()` — and *only* by `usableWeapons()`, which the planner then filters down to
 `kind === 'thrown'`. The two weapons that are not thrown never saw it: `evaluateWave` and
 `evaluateCrates` gated on `sim.canUseWeapon(...)` alone.
 

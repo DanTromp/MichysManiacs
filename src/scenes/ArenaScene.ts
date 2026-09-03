@@ -119,12 +119,18 @@ export class ArenaScene extends Phaser.Scene {
   /** Non-null only in `cpu` mode. Drives team `CPU_TEAM` through the public API. */
   private ai: AiDriver | null = null;
   /**
-   * Scales the AI's think and telegraph pauses, from `?aiPace=`.
+   * Divides the AI's think and telegraph pauses, from `?aiPace=`.
    *
    * Exists for `tools/verify-ai.mjs`, which plays whole matches against the computer in a
    * real browser: at the shipping pace one match is several minutes of wall clock, which
    * is not a thing to put in CI. It scales only the PAUSES — every decision, every rule
    * check and every physics frame is untouched, so the match it plays is the real one.
+   *
+   * The driver counts its pauses DOWN (`timerMs -= dtMs`), so making them elapse faster
+   * means handing it MORE elapsed time per frame, not less. Shipped the wrong way round
+   * first: `dt / 14` made one computer turn take 47.8s of wall clock against 6.6s at
+   * shipping pace — 7.2x slower, when the flag exists to make it faster. `dt * 14` is
+   * 4.6s, which is the physics settling and not the pauses.
    */
   private aiPace = 1;
 
@@ -795,8 +801,9 @@ export class ArenaScene extends Phaser.Scene {
 
     // The computer crew. Driven with real wall-clock time so it visibly thinks and aims,
     // and so its search runs in slices across the frames of that pause rather than in one
-    // frame-stalling lump.
-    this.ai?.tick(Math.min(deltaMs, 200) / this.aiPace);
+    // frame-stalling lump. `aiPace` MULTIPLIES that elapsed time: the driver counts its
+    // pauses down, so more elapsed time per frame is a shorter pause.
+    this.ai?.tick(Math.min(deltaMs, 200) * this.aiPace);
 
     this.resetPerTurnState();
     this.consumeEvents(this.sim.drainEvents());

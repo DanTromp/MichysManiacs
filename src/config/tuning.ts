@@ -1100,6 +1100,15 @@ export const AI = {
      * pirate wins nothing.
      */
     maxOwnDeaths: 0,
+    /**
+     * Total damage to its own crew it will accept, in HP. Also zero, and for a reason the
+     * death count alone does not cover: a caught full-health pirate survives on 5 HP, but
+     * the wave SHOVES what it catches and the AI cannot predict where the shove ends up —
+     * ADR 0004 records that shove pushing a caster's own pirate clean off the map. With one
+     * charge in the whole match, "only when my crew is on high ground" is the rule that is
+     * actually defensible, and it is what the documentation already claimed.
+     */
+    maxOwnDamage: 0,
     /** It must kill at least this many enemies outright to be worth the only charge. */
     minEnemyDeaths: 1,
   },
@@ -1257,6 +1266,13 @@ export function assertAiIsSane(): void {
     problems.push(
       'the tidal wave must never be cast into its own crew: mutual destruction is a DRAW, ' +
         'so trading the last pirate for the last pirate wins nothing'
+    );
+  }
+  if (AI.wave.maxOwnDamage > 0) {
+    problems.push(
+      'the tidal wave must not be cast over its own crew at all: it SHOVES what it catches ' +
+        'and the AI cannot predict where the shove ends up, so a rule of "nobody of ours ' +
+        'dies outright" is not safe (docs/decisions/0004-weapon-identity.md)'
     );
   }
 

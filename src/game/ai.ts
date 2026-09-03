@@ -393,9 +393,20 @@ export class AiBrain {
    * barrel chaining.
    *
    * Uses `blastDamage` and `blastDamagePoint` — the simulation's own functions, not a
-   * restatement of them. `tests/ai.test.ts` pins this against what `sim.explode` actually
-   * applies, because an AI whose damage model quietly diverges from the game's is exactly
-   * the sort of instrument this project has been bitten by before.
+   * restatement of them — and mirrors the two rules around them that live in
+   * `Simulation.explode` rather than in those functions:
+   *
+   *  1. THE CENTRE GATE. The simulation skips any entity whose *centre* is further than
+   *     `blast.radius` from ground zero, and only then measures to its surface. Going
+   *     straight to the surface, as this did, credits a ring of damage the real shot never
+   *     applies — a 20x30 pirate whose centre is 115px from a 108px cherry bomb is skipped
+   *     by the game and was being scored here.
+   *  2. ONE HEALTH BAR PER PIRATE. Damage is accumulated per entity across the initial
+   *     blast and every chained barrel, and the kill decided from the total. Capping each
+   *     blast independently let a 28 HP pirate be credited 28 from the bomb and 28 more
+   *     from a barrel, and — far worse — a chain that finished an ALLY never incremented
+   *     `selfKills`, so the 120-point self-kill penalty was bypassed entirely and the AI
+   *     could pick a shot whose own chain reaction killed its own crew.
    */
   private blastOutcome(
     board: Board,
@@ -406,15 +417,23 @@ export class AiBrain {
   ): { foe: number; self: number; foeKills: number; selfKills: number; props: number } {
     const foeShift = opts.foeShiftPx ?? 0;
     const selfShift = opts.selfShiftPx ?? 0;
+    const units = [...board.foes, ...board.allies];
 
-    let foe = 0;
-    let self = 0;
-    let foeKills = 0;
-    let selfKills = 0;
+    /** Cumulative damage per entity id, across the initial blast and any chained barrels. */
+    const dealt = new Map<number, number>();
     let props = 0;
 
-    const damageTo = (e: Entity, from: Vec2, shiftPx: number): number => {
-      const point = blastDamagePoint(from, e.body, originRadius);
+    const damageFrom = (
+      from: Vec2,
+      e: Entity,
+      blast: BlastSpec,
+      blastRadius: number,
+      shiftPx: number
+    ): number => {
+      // Rule 1: the simulation's centre gate, before anything else is computed.
+      if (dist(from, e.body.position) > blast.radius) return 0;
+
+      const point = blastDamagePoint(from, e.body, blastRadius);
       const d = dist(from, point);
       // A shift models a detonation point the AI cannot pin down exactly: positive pushes
       // the victim further away (pessimistic), negative pulls it closer (also pessimistic,
@@ -427,43 +446,57 @@ export class AiBrain {
               x: from.x + ((point.x - from.x) / d) * shifted,
               y: from.y + ((point.y - from.y) / d) * shifted,
             };
-      return blastDamage(from, along, spec);
+      return blastDamage(from, along, blast);
     };
 
-    for (const e of board.foes) {
-      const dmg = damageTo(e, origin, foeShift);
-      if (dmg <= 0) continue;
-      foe += Math.min(dmg, e.hp);
-      if (dmg >= e.hp) foeKills++;
-    }
-    for (const e of board.allies) {
-      const dmg = damageTo(e, origin, selfShift);
-      if (dmg <= 0) continue;
-      self += Math.min(dmg, e.hp);
-      if (dmg >= e.hp) selfKills++;
-    }
+    const record = (
+      e: Entity,
+      from: Vec2,
+      blast: BlastSpec,
+      blastRadius: number,
+      shiftPx: number
+    ): void => {
+      const dmg = damageFrom(from, e, blast, blastRadius, shiftPx);
+      if (dmg <= 0) return;
+      dealt.set(e.id, (dealt.get(e.id) ?? 0) + dmg);
+    };
+
+    const shiftFor = (e: Entity): number => (e.team === board.team ? selfShift : foeShift);
+
+    for (const e of units) record(e, origin, spec, originRadius, shiftFor(e));
 
     // Barrels chain. One level only: it is bounded, and the second level is rarely the
     // reason a shot is good. The chain uses the BARREL's blast, not the weapon's — a
     // barrel is gunpowder with its own radius and damage, and reusing the incoming spec
     // here would have made a cherry bomb's chain as big as a dynamite's.
+    //
+    // No drift shift on the chain: a barrel's position is known exactly, so the only
+    // uncertainty a drifting stick introduces is whether the barrel goes off at all, which
+    // the destruction test below decides at the nominal detonation point.
     for (const p of board.props) {
-      const dmg = damageTo(p, origin, 0);
-      if (dmg < p.hp) continue;
+      if (damageFrom(origin, p, spec, originRadius, 0) < p.hp) continue;
       props++;
       if (p.kind !== 'barrel') continue;
       const at = { x: p.body.position.x, y: p.body.position.y };
-      const chainSpec = MATERIALS.barrel.blast;
-      const chainRadius = MATERIALS.barrel.radius;
-      for (const e of board.foes) {
-        const point = blastDamagePoint(at, e.body, chainRadius);
-        const d = blastDamage(at, point, chainSpec);
-        if (d > 0) foe += Math.min(d, e.hp);
-      }
-      for (const e of board.allies) {
-        const point = blastDamagePoint(at, e.body, chainRadius);
-        const d = blastDamage(at, point, chainSpec);
-        if (d > 0) self += Math.min(d, e.hp);
+      for (const e of units) record(e, at, MATERIALS.barrel.blast, MATERIALS.barrel.radius, 0);
+    }
+
+    // Rule 2: one health bar per pirate. Cap and decide the kill from the TOTAL.
+    let foe = 0;
+    let self = 0;
+    let foeKills = 0;
+    let selfKills = 0;
+    for (const e of units) {
+      const total = dealt.get(e.id) ?? 0;
+      if (total <= 0) continue;
+      const capped = Math.min(total, e.hp);
+      const killed = total >= e.hp;
+      if (e.team === board.team) {
+        self += capped;
+        if (killed) selfKills++;
+      } else {
+        foe += capped;
+        if (killed) foeKills++;
       }
     }
 
@@ -937,6 +970,12 @@ export class AiBrain {
     }
 
     if (ownDeaths > AI.wave.maxOwnDeaths) return null;
+    // And not merely "no ally dies outright". A caught full-health pirate survives on 5 HP
+    // (28 - 23) — but the wave also SHOVES what it catches, and the AI cannot predict where
+    // that shove ends up; ADR 0004 records the shove pushing a caster's own pirate off the
+    // map. There is exactly one charge, so the honest rule is the one the documentation
+    // already claimed: cast it only when its own crew is above the crest entirely.
+    if (ownHit > AI.wave.maxOwnDamage) return null;
     if (enemyDeaths < AI.wave.minEnemyDeaths) return null;
 
     const score =
@@ -1118,6 +1157,24 @@ export class AiBrain {
   /** @internal */
   waveAction(sim: Simulation, board: Board): AiAction | null {
     return this.evaluateWave(sim, board);
+  }
+
+  /**
+   * The blast model, exposed for `tests/ai.test.ts`.
+   *
+   * @internal — this is how the tests pin the AI's damage arithmetic against what
+   * `Simulation.explode` actually applies. It is the one part of the scorer where a quiet
+   * divergence changes which shots the AI takes, including the ones that land on its own
+   * crew, so it is worth testing directly rather than through a score.
+   */
+  blastParts(
+    board: Board,
+    origin: Vec2,
+    spec: BlastSpec,
+    originRadius: number,
+    opts: { foeShiftPx?: number; selfShiftPx?: number } = {}
+  ): { foe: number; self: number; foeKills: number; selfKills: number; props: number } {
+    return this.blastOutcome(board, origin, spec, originRadius, opts);
   }
 
   /** @internal */

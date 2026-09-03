@@ -37,8 +37,6 @@ export interface MatchResult {
 
 export interface MatchOptions {
   maxTurns?: number;
-  /** Override team 0's brain, e.g. to play a scripted opponent against the AI. */
-  onTurn?(sim: Simulation, team: number): void;
 }
 
 export function playMatch(
@@ -94,8 +92,6 @@ export function playMatch(
         selfKills[actingTeam]!++;
       }
     }
-
-    opts.onTurn?.(sim, actingTeam);
   }
 
   return {

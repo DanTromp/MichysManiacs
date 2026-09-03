@@ -160,7 +160,7 @@ from both sides of the board:
 
 ```
 Hard   vs Easy     23 / 24
-Normal vs Easy     21 / 24
-Hard   vs Normal   15 / 24
+Normal vs Easy     22 / 24
+Hard   vs Normal   14 / 24
 mirror matchups     6 / 6  — dead even, which is what says this measures skill, not seed
 ```

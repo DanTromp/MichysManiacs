@@ -14,7 +14,7 @@ import { describe, it, expect } from 'vitest';
 import { Matter } from './helpers/matter';
 import { playMatch } from './helpers/match';
 import { Simulation } from '../src/game/simulation';
-import { AiBrain, AiDriver, AiTurnPlanner } from '../src/game/ai';
+import { AiBrain, AiDriver, AiTurnPlanner, type AiAction } from '../src/game/ai';
 import { createRng } from '../src/core/rng';
 import { createArena, type Arena } from '../src/game/arena';
 import { blastDamage, blastDamagePoint } from '../src/game/combat';
@@ -288,10 +288,13 @@ describe('the AI plays by the rules', () => {
     for (const [a, b, seed] of seeds) {
       const r = playMatch(a, b, seed, { maxTurns: 30 });
       expect(r.refusals, `${a} vs ${b} (${seed})`).toEqual([]);
+      expect(r.log.length, `${a} vs ${b} (${seed})`).toBeGreaterThan(1);
       turnsPlayed += r.turns;
     }
-    // Not vacuous: enough turns for the window to have been opened many times.
-    expect(turnsPlayed).toBeGreaterThan(30);
+    // Not vacuous: the matches have to have been played, not skipped. Deliberately well
+    // below what they currently produce — this is a floor against "every match ended on
+    // turn one", not a pin on how long a match happens to run after a retune.
+    expect(turnsPlayed).toBeGreaterThan(15);
   }, 120_000);
 
   /**
@@ -337,6 +340,75 @@ describe('the AI plays by the rules', () => {
     // that the match actually progressed rather than stalling at turn 1.
     expect(r.turns).toBeGreaterThan(2);
   });
+
+  /**
+   * `blocked` and a frame-0 impact are DIFFERENT STATES, and the AI must treat them
+   * differently.
+   *
+   *  - `blocked` means there is no room to place the muzzle. `performThrow` refuses it, so
+   *    the AI must never score or attempt one.
+   *  - a frame-0 terrain impact means the shot leaves the hand legally and hits a wall
+   *    about a pixel later. That is a legal, poor shot — and after the predictor fix in
+   *    ADR 0005 it is an HONEST prediction rather than the lie it used to be. There are
+   *    hundreds of them on the shipped arena.
+   *
+   * Conflating the two would make the AI refuse a large class of legal options; on a
+   * cramped board that could be most of its search space. So this asserts the AI scores
+   * every legal frame-0 shot, and refuses every blocked one, over the same sweep.
+   *
+   * The vacuity floor matters more than usual here: if the sweep produced no frame-0
+   * impacts at all, "the AI scored all of them" is trivially true. Both populations are
+   * counted AFTER the filter that selects them, and both must be non-empty.
+   */
+  it('scores legal frame-0 impacts instead of mistaking them for blocked shots', () => {
+    const sim = makeSim('frame-zero', pocketArena());
+    const boxed = sim
+      .units(0)
+      .reduce((a, b) =>
+        Math.abs(b.body.position.x - 300) < Math.abs(a.body.position.x - 300) ? b : a
+      );
+    expect(sim.turn.selectUnit(boxed.id)).toBe(true);
+
+    const ai = brain('hard', 'frame-zero');
+    const board = ai.makeBoard(sim)!;
+
+    let frameZeroLegal = 0;
+    let frameZeroScored = 0;
+    let blockedCount = 0;
+    let blockedScored = 0;
+
+    for (const side of [1, -1] as const) {
+      for (let deg = 1; deg <= 89; deg += 1) {
+        for (let len = 14; len <= 165; len += 3) {
+          const drag = dragFor(side, deg, len);
+          const preview = sim.previewSling('throw', drag, 'cherryBomb');
+          if (!preview || preview.solution.inDeadZone) continue;
+          const scored = ai.evaluateThrow(sim, board, 'cherryBomb', drag) !== null;
+
+          if (preview.blocked) {
+            blockedCount++;
+            if (scored) blockedScored++;
+            continue;
+          }
+          // Legal, and it hits terrain on the very first simulated frame.
+          if (preview.trajectory.impactFrame !== 0) continue;
+          if (preview.trajectory.impactKind !== 'terrain') continue;
+          frameZeroLegal++;
+          if (scored) frameZeroScored++;
+        }
+      }
+    }
+
+    // Vacuity floors, counted after the same filters the assertions use.
+    expect(frameZeroLegal).toBeGreaterThan(20);
+    expect(blockedCount).toBeGreaterThan(20);
+
+    // Every legal frame-0 shot is scored on its merits — it will score badly, which is the
+    // point, but it is not discarded.
+    expect(frameZeroScored).toBe(frameZeroLegal);
+    // And not one blocked direction is scored.
+    expect(blockedScored).toBe(0);
+  }, 60_000);
 });
 
 // ------------------------------------------------------------------- damage modelling
@@ -377,6 +449,130 @@ describe('the AI predicts what the game will actually do', () => {
         if (victim.dead) break;
       }
     }
+  });
+
+  /**
+   * THE CENTRE GATE. `Simulation.explode` skips any entity whose *centre* is further than
+   * `blast.radius` from ground zero, and only measures to its surface afterwards. The AI's
+   * `blastOutcome` went straight to the surface, so it credited a ring of damage the real
+   * shot never applies.
+   *
+   * PROVEN TO FAIL: the parity test above cannot catch this — all three of its offsets are
+   * inside the radius, which is exactly why the divergence survived. This one puts ground
+   * zero in the gap: outside the 108px radius by centre, inside it by surface. Deleting the
+   * `dist(from, e.body.position) > blast.radius` guard from `blastOutcome` makes the AI
+   * predict ~1.5 damage where the game applies exactly 0, and this fails.
+   */
+  it("applies the simulation's centre-radius gate, not just surface distance", () => {
+    const sim = makeSim('centre-gate');
+    const ai = brain('hard', 'centre-gate');
+    const board = ai.makeBoard(sim)!;
+    const spec = WEAPONS.cherryBomb.blast;
+    const victim = sim.units(1)[0]!;
+
+    // A 20x30 pirate: half-extents 10 x 15, plus the bomb's own 9px radius. The gap where
+    // the two models disagree is therefore centre distance in (108, 127) — outside the
+    // radius by centre, inside it by surface. Sit just past the gate, where the disagreement
+    // is largest; it is a thin ring at the far edge of the falloff curve, so the absolute
+    // damage is small by construction. Small is not the same as zero, and the game applies
+    // exactly zero here.
+    const gap = spec.radius + 1;
+    const origin = { x: victim.body.position.x + gap, y: victim.body.position.y };
+    expect(dist(origin, victim.body.position)).toBeGreaterThan(spec.radius);
+
+    const surfacePoint = blastDamagePoint(origin, victim.body, WEAPONS.cherryBomb.radius);
+    const ungated = blastDamage(origin, surfacePoint, spec);
+    // Not vacuous: surface distance really is inside the radius, and an AI without the gate
+    // really would credit damage there.
+    expect(dist(origin, surfacePoint)).toBeLessThan(spec.radius);
+    expect(ungated).toBeGreaterThan(0);
+
+    // What the game actually does: nothing at all.
+    const before = victim.hp;
+    sim.explode(origin, spec, 'cherryBomb', WEAPONS.cherryBomb.radius);
+    expect(victim.hp).toBe(before);
+
+    // And what the AI predicts, through the same helper the scorer uses.
+    const parts = ai.blastParts(board, origin, spec, WEAPONS.cherryBomb.radius);
+    expect(parts.foe).toBe(0);
+    expect(parts.foeKills).toBe(0);
+
+    // POSITIVE CONTROL. `foe` starts at zero, so "it is zero" is exactly the shape of an
+    // assertion that passes because nothing was ever measured — an unwired board, a victim
+    // on the wrong team. Move ground zero inside the gate on the SAME board and the same
+    // helper must now report damage.
+    const inside = { x: victim.body.position.x + spec.radius - 20, y: victim.body.position.y };
+    expect(dist(inside, victim.body.position)).toBeLessThan(spec.radius);
+    expect(ai.blastParts(board, inside, spec, WEAPONS.cherryBomb.radius).foe).toBeGreaterThan(0);
+  });
+
+  /**
+   * ONE HEALTH BAR PER PIRATE. Damage was capped per blast rather than per victim, so a
+   * pirate could be credited his full health by the bomb and his full health again by a
+   * barrel — and a chain that finished him was never counted as a kill at all.
+   *
+   * The ally half of that is the dangerous one: `selfKills` staying at 0 bypasses the
+   * 120-point self-kill penalty entirely, so the AI could pick a shot whose own chain
+   * reaction killed its own crew.
+   *
+   * PROVEN TO FAIL: this is a parity test — it fires the real explosion and compares. With
+   * the pre-fix accounting, on this exact board:
+   *
+   *   AI predicts  self = 43.6, selfKills = 0
+   *   the game     kills the pirate outright
+   *
+   * 43.6 damage credited to a 28 HP pirate, and the death not registered as a death. With
+   * the fix it is `self = 28.0, selfKills = 1`, which is what the game does.
+   */
+  it('gives each victim one health bar across the blast and its barrel chain', () => {
+    // A pirate stood exactly between two barrels, with the bomb landing on him — so the
+    // initial blast and BOTH chains all reach the same victim.
+    const pirateX = 400;
+    const arena: Arena = {
+      name: 'chain',
+      width: WORLD.width,
+      height: WORLD.height,
+      waterLine: WORLD.waterLine,
+      terrain: [{ x: 0, y: 440, width: WORLD.width, height: 120, style: 'rock' }],
+      spawns: [
+        { team: 0, x: pirateX, y: 400 },
+        { team: 0, x: 1380, y: 400 },
+        { team: 1, x: 1300, y: 400 },
+        { team: 1, x: 1240, y: 400 },
+      ],
+      props: [
+        { kind: 'barrel', x: pirateX - 40, y: 415 },
+        { kind: 'barrel', x: pirateX + 40, y: 415 },
+      ],
+    };
+    const spec = WEAPONS.dynamite.blast;
+    const origin = { x: pirateX, y: 410 };
+
+    // What the AI predicts.
+    const sim = makeSim('chain', arena);
+    const ai = brain('hard', 'chain');
+    const board = ai.makeBoard(sim)!;
+    const parts = ai.blastParts(board, origin, spec, WEAPONS.dynamite.radius);
+
+    // What the game actually does, with the chain given time to go off.
+    const real = makeSim('chain', arena);
+    const victim = real.units(0).reduce((a, b) =>
+      Math.abs(b.body.position.x - pirateX) < Math.abs(a.body.position.x - pirateX) ? b : a
+    );
+    expect(victim.hp).toBe(UNIT.maxHp);
+    real.explode(origin, spec, 'dynamite', WEAPONS.dynamite.radius);
+    for (let i = 0; i < 180; i++) real.step();
+
+    // Not vacuous: the chain has to be part of this, and it has to be lethal — otherwise
+    // there is no cumulative kill to miss.
+    expect(parts.props).toBeGreaterThan(1);
+    expect(victim.dead).toBe(true);
+
+    // Nobody is credited more health than they have...
+    expect(parts.self).toBeLessThanOrEqual(UNIT.maxHp + 0.001);
+    // ...and the death the game deals is a death the AI saw coming, which is what puts the
+    // self-kill penalty in front of it.
+    expect(parts.selfKills).toBe(1);
   });
 
   /**
@@ -635,6 +831,55 @@ describe('the AI does not kill its own crew', () => {
   });
 
   /**
+   * A HEALTHY ally on the low ground. Nobody of the caster's crew dies outright — 28 HP
+   * against the wave's 23 leaves him on 5 — so a death-count guard permits this, and with
+   * two killable enemies the score stays comfortably positive.
+   *
+   * PROVEN TO FAIL: raising `AI.wave.maxOwnDamage` above 0 makes the AI cast it here.
+   *
+   * It should not. The wave SHOVES what it catches as well as damaging it, the AI cannot
+   * predict where that shove ends up, and ADR 0004 records the shove pushing a caster's own
+   * pirate clean off the map. There is one charge in the whole match. "Only when my crew is
+   * on high ground" is the rule the documentation always claimed, and now the only rule the
+   * code implements.
+   */
+  it('will not cast the wave when a healthy ally is on the low ground', () => {
+    /** The wave-yes board, optionally with one of the caster's crew down on the sand. */
+    const board = (allyLow: boolean): Arena => {
+      const a = waveArena();
+      if (allyLow) a.spawns = a.spawns.map((s, i) => (i === 1 ? { ...s, x: 520, y: 400 } : s));
+      return a;
+    };
+    const setUp = (allyLow: boolean): Simulation => {
+      const sim = makeSim(`wave-ally-${allyLow}`, board(allyLow));
+      // Killable enemies, so the wave is worth casting on its own terms.
+      for (const u of sim.units(1)) u.hp = 20;
+      return sim;
+    };
+
+    // POSITIVE CONTROL, and the vacuity floor. The same board with the crew safely above
+    // the crest must produce a wave — otherwise the negative case below passes because the
+    // board never wanted a wave at all, which is the failure mode this whole exercise is
+    // about.
+    const control = setUp(false);
+    const crest = control.waveCrestY;
+    for (const u of control.units(0)) expect(u.body.position.y).toBeLessThan(crest);
+    expect(brain('hard', 'wave-control').planAction(control).kind).toBe('wave');
+
+    // The case under test: identical, except one healthy ally is down on the sand.
+    const sim = setUp(true);
+    const low = sim.units(0).filter((u) => u.body.position.y >= crest);
+    expect(low.length).toBe(1);
+    expect(low[0]!.hp).toBe(UNIT.maxHp);
+    // He survives the wave outright — which is exactly why a death-count guard permits it.
+    expect(UNIT.maxHp - WEAPONS.tidalWave.ownDamage).toBeGreaterThan(0);
+    for (const u of sim.units(1)) expect(u.body.position.y).toBeGreaterThanOrEqual(crest);
+
+    const action = brain('hard', 'wave-healthy-ally').planAction(sim);
+    expect(action.kind).not.toBe('wave');
+  });
+
+  /**
    * THE WEAPON LADDER. `DifficultyTuning.weapons` is what makes "Easy: cherry bomb only"
    * true, and it was being ignored by the two weapons that are not thrown.
    *
@@ -654,26 +899,44 @@ describe('the AI does not kill its own crew', () => {
    * brings this straight back.
    */
   it('keeps the tidal wave to the difficulties that are given it', () => {
-    for (const difficulty of DIFFICULTIES) {
+    const cast = (difficulty: Difficulty): string => {
       const sim = makeSim('wave-ladder', waveArena());
       for (const u of sim.units(1)) u.hp = 20;
-      const action = brain(difficulty, `ladder-${difficulty}`).planAction(sim);
+      return brain(difficulty, `ladder-${difficulty}`).planAction(sim).kind;
+    };
+
+    // POSITIVE CONTROL first, and the vacuity floor: the board has to genuinely want a
+    // wave, or "Easy did not cast one" is true for the wrong reason.
+    expect(cast('hard')).toBe('wave');
+
+    let checked = 0;
+    for (const difficulty of DIFFICULTIES) {
       const allowed: readonly WeaponId[] = AI.levels[difficulty].weapons;
-      if (!allowed.includes('tidalWave')) expect(action.kind, difficulty).not.toBe('wave');
+      if (allowed.includes('tidalWave')) continue;
+      checked++;
+      expect(cast(difficulty), difficulty).not.toBe('wave');
     }
-    // Not vacuous: exactly one difficulty has the wave, and it does cast it here.
+    // Exactly one difficulty has the wave, so exactly two were checked above.
+    expect(checked).toBe(2);
     expect(
       DIFFICULTIES.filter((d) => (AI.levels[d].weapons as readonly WeaponId[]).includes('tidalWave'))
-    ).toEqual([
-      'hard',
-    ]);
+    ).toEqual(['hard']);
   });
 
+  /**
+   * Crates go through `evaluateCrates` directly rather than through `planAction`.
+   *
+   * `planAction` only reaches the crate branch when there is no shot worth taking, and a
+   * difficulty that HAS crates also has the boulder — so on any board where cover is
+   * tempting it finds a boulder shot instead and never asks about crates. Driving the whole
+   * planner would therefore give a positive control that cannot be satisfied, and a
+   * negative case that passes for the wrong reason. `evaluateCrates` is the function that
+   * consults `cfg.weapons`, so it is the one to ask.
+   */
   it('keeps crates to the difficulties that are given them', () => {
-    for (const difficulty of DIFFICULTIES) {
+    /** A wounded pirate with a foe well within crate range. */
+    const offer = (difficulty: Difficulty): AiAction | null => {
       const sim = makeSim('crate-ladder');
-      // A wounded pirate with a foe in range and nothing worth shooting at — the exact
-      // situation `evaluateCrates` exists for.
       for (const u of sim.units(sim.turn.team)) u.hp = 8;
       const me = sim.activeUnit!;
       const foe = sim.units(1 - sim.turn.team)[0]!;
@@ -681,11 +944,27 @@ describe('the AI does not kill its own crew', () => {
         x: me.body.position.x + 260,
         y: me.body.position.y,
       });
-      const action = brain(difficulty, `crates-${difficulty}`).planAction(sim);
-      if (!(AI.levels[difficulty].weapons as readonly WeaponId[]).includes('crates')) {
-        expect(action.kind, difficulty).not.toBe('place');
-      }
+      const ai = brain(difficulty, `crates-${difficulty}`);
+      return ai.crateAction(sim, ai.makeBoard(sim)!);
+    };
+
+    // POSITIVE CONTROL and vacuity floor: a difficulty that HAS crates must be offered one
+    // on this board, or the negative case below proves nothing about the ladder.
+    const withCrates = DIFFICULTIES.filter((d) =>
+      (AI.levels[d].weapons as readonly WeaponId[]).includes('crates')
+    );
+    expect(withCrates.length).toBeGreaterThan(0);
+    const control = offer(withCrates[0]!);
+    expect(control).not.toBeNull();
+    expect(control!.kind).toBe('place');
+
+    let checked = 0;
+    for (const difficulty of DIFFICULTIES) {
+      if ((AI.levels[difficulty].weapons as readonly WeaponId[]).includes('crates')) continue;
+      checked++;
+      expect(offer(difficulty), difficulty).toBeNull();
     }
+    expect(checked).toBeGreaterThan(0);
     expect(AI.levels.easy.weapons).not.toContain('crates');
   });
 
@@ -801,9 +1080,18 @@ describe('robustness', () => {
       }
     }
 
+    // The cherry bomb is infinite, so there is ALWAYS a legal action here. Accepting
+    // `endTurn` as well would let the exact regression this test is named for — the AI
+    // forfeiting while holding an infinite weapon — pass unnoticed.
     const action = brain('hard', 'lastman').planAction(sim);
-    expect(action.kind === 'throw' || action.kind === 'endTurn').toBe(true);
-    if (action.kind === 'throw') expect(action.weapon).toBe('cherryBomb');
+    expect(action.kind).toBe('throw');
+    expect(action.weapon).toBe('cherryBomb');
+    expect(action.drag).toBeDefined();
+    // And the drag it chose has to be one the game would accept.
+    const preview = sim.previewSling('throw', action.drag!, 'cherryBomb');
+    expect(preview).not.toBeNull();
+    expect(preview!.blocked).toBe(false);
+    expect(preview!.solution.inDeadZone).toBe(false);
   });
 
   it('keeps every decision small enough not to stall a frame', () => {
