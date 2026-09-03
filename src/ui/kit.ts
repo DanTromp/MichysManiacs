@@ -8,12 +8,17 @@
  * live in one place and are used by every scene.
  *
  * CLICKABILITY IS THE FEATURE HERE, not an afterthought. Playtesting produced "the buttons
- * are hard to click", and measurement showed the hit areas were geometrically correct —
- * pointer conversion is sub-pixel accurate. They were simply small, exactly coincident with
- * the art, and gave almost no feedback that they were targets at all. So:
+ * are hard to click", and the cause was a genuine geometry bug: every button's hit area was
+ * displaced half a button to the LEFT, because the kit described it in centred coordinates
+ * while Phaser resolves a sized Container's hit area from its top-left. See `setHitArea`
+ * below for the measurements. Clicking a button's visual centre armed its neighbour.
  *
- *  - every button's hit area is inflated by `HUD.hitPaddingPx` beyond its art, so a
- *    near-miss still lands. This is the single biggest fix and it is completely invisible;
+ * That is the fix. Everything else here is ordinary usability work that was *also* missing,
+ * and which no amount of correct geometry would have supplied:
+ *
+ *  - the hit area is inflated by `HUD.hitPaddingPx` beyond the art, so a near-miss still
+ *    lands — worth having, but note it could never have fixed the bug above: padding only
+ *    enlarges the region, it cannot move it back under the button;
  *  - the OS cursor changes to a hand over anything clickable;
  *  - hover lifts and brightens; a press visibly pushes in;
  *  - the action fires on pointer *up* over the button, like every other interface in the

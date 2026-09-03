@@ -1,4 +1,4 @@
-﻿name: CI
+name: CI
 
 on:
   push:
@@ -47,7 +47,7 @@ jobs:
       # The release smoke test opens that file from a real `file://` URL in a real browser
       # and plays matches through it with a real mouse. It is the ONLY thing that covers
       # input: hit areas, drag release, the turn rules as the player drives them. Those
-      # defects are invisible to `npm test`, which never renders anything â€” so this runs
+      # defects are invisible to `npm test`, which never renders anything -- so this runs
       # here rather than only on whoever happens to have a browser installed.
       - name: Install Chromium for the release smoke test
         run: npx playwright install --with-deps chromium

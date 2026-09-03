@@ -312,6 +312,23 @@ Both assertions were run against `521c9dd` and **confirmed to fail there** befor
 shipped. (The only change needed to run them was adding `export` to two constants; no
 behaviour was touched.)
 
+> **And then the guard itself nearly went vacuous again.** The first version counted its
+> "did we measure anything?" total *before* filtering to terrain impacts. Review caught it.
+> Under a degenerate condition — frame-0 impacts that are all water rather than terrain —
+> the counter reads 187 while `worstOffPath` stays at its `0` seed and `minAlongPath` stays
+> at `Infinity`, so `> 50`, `< 1e-4` and `> 0` **all pass having compared nothing**.
+> Measured by inverting the terrain filter:
+>
+> | | before the fix | after |
+> | --- | --- | --- |
+> | vacuity counter | `187` — passes | `0` — fails |
+> | `worstOffPath < 1e-4` | `0` — passes | — |
+> | `minAlongPath > 0` | `Infinity` — passes | `isFinite` — fails |
+>
+> The counter now increments only after the same terrain filter the metrics use, and
+> `minAlongPath` must be finite. A seed value that satisfies the assertion is the same
+> failure mode as the `1e-6` metric, one level up.
+
 ### The sweep is continuous; the solver is not
 
 A second defect survived the surface fix, and it is the reason a "blocked-looking" frame-0

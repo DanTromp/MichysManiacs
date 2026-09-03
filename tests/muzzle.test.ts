@@ -142,7 +142,15 @@ describe('the muzzle is never buried in terrain', () => {
     let allowed = 0;
     let blocked = 0;
     let worst = 0;
-    let frameZero = 0;
+    /**
+     * Frame-0 TERRAIN impacts — the only cases the two metrics below actually look at.
+     *
+     * It counted every frame-0 impact before the terrain filter, which reopened exactly the
+     * hole this test exists to close: if those candidates were water impacts instead, the
+     * vacuity check could pass while `worstOffPath` stayed 0 and `minAlongPath` stayed
+     * Infinity, and both assertions would succeed having measured nothing.
+     */
+    let measured = 0;
     /** Worst distance from a reported frame-0 impact to the first frame's flight segment. */
     let worstOffPath = 0;
     let worstOffPathCase = '';
@@ -169,8 +177,9 @@ describe('the muzzle is never buried in terrain', () => {
 
           const impact = preview.trajectory.impact;
           if (preview.trajectory.impactFrame !== 0) continue;
-          frameZero++;
           if (!impact || preview.trajectory.impactKind !== 'terrain') continue;
+          // Only now is this a case the two metrics below will actually measure.
+          measured++;
 
           // THE assertion this round is about.
           //
@@ -224,9 +233,12 @@ describe('the muzzle is never buried in terrain', () => {
     );
     expect(SLING.muzzleOverlapAllowancePx).toBeLessThan(PHYSICS.minTerrainThickness / 2);
 
-    // There have to BE frame-0 impacts, or the two assertions below are vacuous — which is
-    // exactly the trap the old metric fell into.
-    expect(frameZero).toBeGreaterThan(50);
+    // There have to BE frame-0 TERRAIN impacts, or the two assertions below are vacuous —
+    // exactly the trap the old metric fell into. Measured: 187 on this arena.
+    expect(measured, 'no frame-0 terrain impacts were measured at all').toBeGreaterThan(50);
+    // ...and `minAlongPath` must have been written to. Left at its Infinity seed it would
+    // sail through `toBeGreaterThan(0)` having compared nothing.
+    expect(Number.isFinite(minAlongPath), 'minAlongPath was never assigned').toBe(true);
 
     // On the path. Measured: 0.0000px here, 2.3557px on 521c9dd.
     expect(

@@ -665,13 +665,14 @@ export const AUDIO = {
  * camera (`uiCam`) precisely so that camera zoom cannot touch it, which means these are
  * real pixels and stay real pixels.
  *
- * The one number here that is a *fix* rather than a layout choice is `hitPaddingPx`.
- * Playtesting produced "the buttons are hard to click"; measuring the hit areas showed
- * they were geometrically correct and simply too small and edge-to-edge with the art.
- * Fitts's law says make the target bigger, so the target is bigger than the art.
+ * Nothing here fixes "the buttons are hard to click". That was a geometry bug — the hit
+ * areas were displaced half a button to the left — and it is fixed in `setHitArea` in
+ * `src/ui/kit.ts`. `hitPaddingPx` is a separate, additive usability choice: Fitts's law,
+ * so a near-miss on a correctly positioned target still lands. It could not have fixed the
+ * displacement, because padding enlarges a region without moving it.
  */
 export const HUD = {
-  /** How far beyond its art a button still counts as clicked. */
+  /** How far beyond its art a correctly positioned button still counts as clicked. */
   hitPaddingPx: 8,
   /** Hover raises a button by this much, and a press pushes it down by half. */
   hoverLiftPx: 2,
