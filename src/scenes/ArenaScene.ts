@@ -1435,6 +1435,10 @@ export class ArenaScene extends Phaser.Scene {
           sfx.play('settle');
           break;
         case 'wave':
+          // Wave 'end' stage is handled implicitly: updateCamera() polls sim.activeWave
+          // every frame and returns to unit-tracking when wave ends (activeWave becomes null).
+          // This violates explicit "one-way drain" pattern but is intentional and safe.
+          // See updateCamera() line ~1372 for the polling fallback.
           if (ev.stage === 'start') {
             this.cameras.main.shake(900, 0.004);
             sfx.play('wave');
