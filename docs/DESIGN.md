@@ -17,15 +17,18 @@
 
 Turn-based, alternating, **one unit per team per turn**. Player chooses which unit acts.
 
-A unit's turn is strictly ordered:
+A unit's turn has two steps, and the second does not require the first:
 
-1. **One free throw (move).** There is *no walking*. You fling the pirate itself with a
-   click-drag rubber band; it arcs, lands, and rights itself.
+1. **One free throw (move) — optional.** There is *no walking*. You fling the pirate itself
+   with a drag-and-release rubber band; it arcs, lands, and rights itself.
 2. **One weapon action**, or forfeit.
 3. Turn ends when **all ordnance comes to rest**.
 
-Move-then-act is strictly ordered — you **cannot move after firing**. (JIG review lists this as a
-complaint: *"I miss being able to move after flinging my weapon."*)
+The ordering constraint is one-way: you **cannot move after firing**, but you may fire
+without having moved — doing so simply forfeits the move. Said the way the interface says
+it: *move if you want to, then attack; attacking ends your turn and gives up any unused
+move*. (JIG review lists the one-way rule as a complaint: *"I miss being able to move after
+flinging my weapon."*)
 
 Evidence the end-of-turn condition is "all active ordnance settled": the documented anchor bug —
 *"If an anchor falls into the water, the player's turn will never end, because the water never

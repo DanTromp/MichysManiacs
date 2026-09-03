@@ -1,0 +1,946 @@
+/**
+ * TOUCH AND POINTER-CANCELLATION SMOKE TEST.
+ *
+ * Opens `release/PirateGame.html` from `file://` in a real browser and plays a whole turn
+ * with nothing but a finger — no mouse, no keyboard — at a desktop viewport AND at a
+ * phone-landscape one. Then it interrupts drags the four ways a browser actually
+ * interrupts them and checks that none of them costs the player anything.
+ *
+ * WHY THIS FILE EXISTS. At the Milestone 2 baseline, no instrument in this project
+ * dispatched a single touch event, and both browser suites ran at 1200x760 only. So
+ * "works on a phone" was not a weak claim, it was an unmeasured one. `npm test` is worse
+ * than useless here: it never mounts Phaser, never rasterises a frame and never dispatches
+ * input, so it cannot see any of this.
+ *
+ * HOW THE TOUCH IS REAL. Playwright's `page.touchscreen` can only tap, and a slingshot is
+ * a drag. So this drives Chromium's `Input.dispatchTouchEvent` over CDP directly, which is
+ * the same call Playwright's own touchscreen uses — the browser synthesises genuine
+ * `touchstart` / `touchmove` / `touchend` / `touchcancel` events, Phaser's TouchManager
+ * picks them up, and `pointer.wasTouch` proves after the fact that what arrived was a
+ * touch and not a mouse. That last assertion is deliberate: without it, a suite that
+ * silently fell back to mouse events would report a green "touch works".
+ *
+ * READ THE PRECONDITIONS. Three of the checks below exist only to stop this file passing
+ * while measuring nothing: touch emulation must be on, the game must have seen a TOUCH
+ * pointer, and a minimum number of checks must have run at each viewport.
+ *
+ *   TOUCH_OFF=1   run with touch emulation disabled. Every touch check must FAIL. That is
+ *                 how this instrument is shown to depend on touch actually being
+ *                 delivered rather than on the mouse quietly doing the work.
+ */
+import { chromium } from 'playwright';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import fs from 'node:fs/promises';
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const file = path.join(repoRoot, 'release', 'PirateGame.html');
+const shotDir = path.join(repoRoot, 'release', 'shots');
+await fs.access(file);
+await fs.mkdir(shotDir, { recursive: true });
+
+const touchEnabled = process.env.TOUCH_OFF !== '1';
+if (!touchEnabled) {
+  console.log('TOUCH_OFF=1 — touch emulation disabled; every touch check is expected to FAIL');
+}
+
+/**
+ * The two viewports.
+ *
+ * 1200x760 is what the existing suites use, so a failure here is comparable with them.
+ * 844x390 is an iPhone 12/13/14 in landscape, in CSS pixels — the smallest shape this
+ * game is meant to be playable in. Under `Phaser.Scale.FIT` the 960x540 stage is scaled
+ * by min(844/960, 390/540) = 0.722, so the canvas is 693x390 and every hit area is 72% of
+ * its authored size. That is exactly the case nothing had ever tested.
+ */
+const VIEWPORTS = [
+  { name: 'desktop', width: 1200, height: 760 },
+  { name: 'phone-landscape', width: 844, height: 390 },
+];
+
+/** Every check must fail by a stated margin, so thresholds are named once, here. */
+const MARGINS = {
+  /** Camera zoom at rest. `CAMERA.idleZoom`. */
+  idleZoom: 1.0,
+  /** Below this while a drag is live, the aim zoom has demonstrably engaged. */
+  aimingZoomBelow: 0.99,
+  /** Above this after a cancel, the camera has demonstrably come back. */
+  restoredZoomAbove: 0.995,
+  /** The drag the GAME held at release. Well clear of `SLING.deadZonePx` = 10. */
+  minDragLenPx: 45,
+  /** A move that displaced the pirate by less than this did not happen. */
+  minMovePx: 25,
+  /** Minimum checks per viewport. An empty run must never look like a clean one. */
+  minChecksPerViewport: 35,
+};
+
+/** `HUD.weaponBar.centreFromBottom` — the weapon bar's centre line, from the bottom. */
+const HUD_BAR_CENTRE_FROM_BOTTOM = 64;
+
+const url = pathToFileURL(file).href;
+let browser;
+for (const channel of ['msedge', 'chrome', undefined]) {
+  try {
+    browser = await chromium.launch(channel ? { channel } : {});
+    console.log(`launched: ${channel ?? 'bundled chromium'}`);
+    break;
+  } catch {
+    /* try the next channel */
+  }
+}
+if (!browser) throw new Error('no usable browser found (tried msedge, chrome, bundled chromium)');
+
+const allResults = [];
+
+for (const viewport of VIEWPORTS) {
+  console.log('');
+  console.log(`=== ${viewport.name}  ${viewport.width}x${viewport.height} ===`);
+  allResults.push(await runViewport(viewport));
+}
+
+await browser.close();
+
+// ------------------------------------------------------------------------- report
+
+console.log('');
+let failures = 0;
+let totalChecks = 0;
+for (const r of allResults) {
+  console.log(`  --- ${r.viewport} ---`);
+  for (const [label, ok] of Object.entries(r.checks)) {
+    totalChecks++;
+    if (!ok) failures++;
+    console.log(`  ${ok ? 'PASS' : 'FAIL'}  [${r.viewport}] ${label}`);
+  }
+  if (r.errors.length) {
+    console.log('  console errors:');
+    for (const e of r.errors) console.log(`      ${e}`);
+  }
+}
+
+console.log('');
+console.log(`screenshots in ${path.relative(repoRoot, shotDir)}`);
+console.log(`${totalChecks} checks across ${allResults.length} viewports, ${failures} failing`);
+console.log(`TOUCH SMOKE TEST: ${failures === 0 ? 'PASS' : 'FAIL'}`);
+// `process.exitCode`, not `process.exit()`. The latter tears the process down before a
+// piped stdout has flushed on Windows, which silently truncated the summary this whole
+// file exists to produce — a report you cannot read is not evidence.
+process.exitCode = failures === 0 ? 0 : 1;
+
+// ------------------------------------------------------------------------- the run
+
+async function runViewport(viewport) {
+  const context = await browser.newContext({
+    viewport: { width: viewport.width, height: viewport.height },
+    hasTouch: touchEnabled,
+    isMobile: false,
+  });
+  const page = await context.newPage();
+  const cdp = await context.newCDPSession(page);
+
+  const errors = [];
+  /**
+   * One known-benign message, and only one.
+   *
+   * Chromium logs this when something calls `preventDefault()` on a `touchcancel` whose
+   * `cancelable` is false. That call is Phaser's — `TouchManager.onTouchCancel` runs
+   * `event.preventDefault()` whenever `capture` is set, which it is by default — and a
+   * real device produces the same warning whenever a scroll steals a touch. It is
+   * recorded and reported rather than dropped, so it cannot become the hole a genuine
+   * error slips through.
+   */
+  const KNOWN_BENIGN = 'Ignored attempt to cancel a touchcancel event with cancelable=false';
+  const benign = [];
+  page.on('pageerror', (e) => errors.push(`pageerror: ${e.message}`));
+  page.on('console', (m) => {
+    if (m.type() !== 'error') return;
+    if (m.text().includes(KNOWN_BENIGN)) benign.push(m.text());
+    else errors.push(`console.error: ${m.text()}`);
+  });
+
+  await page.goto(url);
+  await page.waitForTimeout(2200);
+
+  const shot = (name) =>
+    page.screenshot({ path: path.join(shotDir, `touch-${viewport.name}-${name}.png`) });
+
+  // ---------------------------------------------------------------- plumbing
+
+  /** Logical VIEW-space (960x540) -> page pixels, through Phaser's FIT scaling. */
+  async function toPage(vx, vy) {
+    const box = await page.locator('canvas').boundingBox();
+    const size = await page.evaluate(() => {
+      const g = window.__game;
+      return { w: g.scale.width, h: g.scale.height };
+    });
+    return { x: box.x + (vx / size.w) * box.width, y: box.y + (vy / size.h) * box.height };
+  }
+
+  const point = (x, y) => [{ x, y, id: 1, radiusX: 12, radiusY: 12, force: 1 }];
+  const send = (type, touchPoints) =>
+    cdp.send('Input.dispatchTouchEvent', { type, touchPoints });
+
+  /** A finger down, held, and lifted at the same spot. */
+  async function tapView(vx, vy) {
+    const p = await toPage(vx, vy);
+    await send('touchStart', point(p.x, p.y));
+    await page.waitForTimeout(80);
+    await send('touchEnd', []);
+    await page.waitForTimeout(140);
+  }
+
+  /**
+   * A finger down, dragged, and lifted — or cancelled part-way.
+   * `end` is 'touchEnd' for a real release and 'touchCancel' for an interruption.
+   */
+  async function dragView(from, to, { end = 'touchEnd', holdMs = 380, steps = 14 } = {}) {
+    await countMoves();
+    const a = await toPage(from.x, from.y);
+    const b = await toPage(to.x, to.y);
+    await send('touchStart', point(a.x, a.y));
+    await page.waitForTimeout(40);
+    for (let i = 1; i <= steps; i++) {
+      await send('touchMove', point(a.x + ((b.x - a.x) * i) / steps, a.y + ((b.y - a.y) * i) / steps));
+      await page.waitForTimeout(16);
+    }
+    await page.waitForTimeout(holdMs);
+    const held = await readAim();
+    await send(end, []);
+    await page.waitForTimeout(160);
+    return held;
+  }
+
+  const sceneKey = () =>
+    page.evaluate(() => window.__game.scene.getScenes(true).map((s) => s.scene.key).join(','));
+
+  const readState = () =>
+    page.evaluate(() => {
+      const scene = window.__game.scene.getScene('arena');
+      if (!scene || !scene.sim) return null;
+      const sim = scene.sim;
+      const snap = sim.turn.snapshot();
+      const active = sim.activeUnit;
+      return {
+        phase: snap.phase,
+        team: snap.team,
+        turnNumber: snap.turnNumber,
+        activeUnitId: snap.unitId,
+        canMove: snap.canMove,
+        canFire: snap.canFire,
+        hasMoved: snap.hasMoved,
+        hasFired: snap.hasFired,
+        settled: sim.isWorldSettled(),
+        armed: scene.armed,
+        weapon: scene.weapon,
+        ammo: sim.inventory(snap.team),
+        rail: scene.actionRail ? { ...scene.actionRail.state } : null,
+        overlay: scene.overlay !== null,
+        cancelVisible: scene.cancelButton ? scene.cancelButton.container.visible : null,
+        coach: scene.onboarding ? scene.onboarding.current.step : null,
+        activeAt: active ? { x: active.body.position.x, y: active.body.position.y } : null,
+      };
+    });
+
+  const readAim = () =>
+    page.evaluate(() => {
+      const scene = window.__game.scene.getScene('arena');
+      const u = scene.sim.activeUnit;
+      const drag = scene.drag;
+      return {
+        dragging: Boolean(drag),
+        mode: drag ? drag.mode : null,
+        zoom: scene.cameras.main.zoom,
+        // The drag vector the GAME is holding, in world units. This is what
+        // `performMove` will be handed, so it is the thing worth reporting: "the pirate
+        // did not move far" and "the game never received the drag" look identical from
+        // the outside, and they need different fixes.
+        dragLen:
+          drag && u
+            ? Math.hypot(
+                drag.pointer.x - u.body.position.x,
+                drag.pointer.y - u.body.position.y
+              )
+            : 0,
+        moves: window.__moveCount ?? 0,
+      };
+    });
+
+  /** Count the `pointermove` events the scene actually receives. Additive, read-only. */
+  const countMoves = () =>
+    page.evaluate(() => {
+      const scene = window.__game.scene.getScene('arena');
+      if (window.__moveHooked) {
+        window.__moveCount = 0;
+        return;
+      }
+      window.__moveHooked = true;
+      window.__moveCount = 0;
+      scene.input.on('pointermove', () => {
+        window.__moveCount++;
+      });
+    });
+
+  /** A living unit of a team, in VIEW-space coordinates. */
+  const unitsInView = (team) =>
+    page.evaluate((t) => {
+      const scene = window.__game.scene.getScene('arena');
+      const v = scene.cameras.main.worldView;
+      return scene.sim.units(t).map((u) => ({
+        id: u.id,
+        world: { x: u.body.position.x, y: u.body.position.y },
+        view: {
+          x: ((u.body.position.x - v.x) / v.width) * scene.scale.width,
+          y: ((u.body.position.y - v.y) / v.height) * scene.scale.height,
+        },
+      }));
+    }, team);
+
+  /**
+   * Wait for the world to come to rest and the turn to hand control back.
+   *
+   * Done with `requestAnimationFrame` INSIDE the page, not with a wall-clock sleep out
+   * here. The first version slept 8 s and then read whatever state it found, which is an
+   * assertion about how fast the runner is rather than about the game: on the CI runner
+   * the pirate was still in the air when the sleep expired, and `a touch drag slings the
+   * pirate` reported `displaced 8.9px` for a launch that was simply not finished. That is
+   * the same class of mistake as the Milestone 1 check that asserted a frame count after
+   * a fixed delay.
+   *
+   * Returns `{ settled, state }` so a timeout is visible instead of being read as a
+   * result.
+   */
+  const waitSettled = async (ms = 25000) => {
+    const settled = await page.evaluate(async (limit) => {
+      const sim = window.__game.scene.getScene('arena').sim;
+      const deadline = Date.now() + limit;
+      while (Date.now() < deadline) {
+        const p = sim.turn.phase;
+        if (sim.isWorldSettled() && (p === 'awaitMove' || p === 'awaitAction')) return true;
+        await new Promise((r) => requestAnimationFrame(r));
+      }
+      return false;
+    }, ms);
+    const state = await readState();
+    if (!settled) {
+      console.log(`       WARNING: not settled after ${ms}ms (phase ${state && state.phase})`);
+    }
+    return state;
+  };
+
+  /**
+   * Wait for the camera zoom to satisfy a predicate.
+   *
+   * Same reasoning: the zoom lerps `CAMERA.zoomLerp` per FRAME, so "wait 1500 ms then
+   * read it" measures the runner's frame rate. On CI that read 0.9910 against a 0.995
+   * floor for a camera that was recovering perfectly well. Polling for convergence still
+   * fails if the camera never comes back — which is the thing being guarded.
+   */
+  const waitForZoom = async (predicate, ms = 15000) => {
+    const deadline = Date.now() + ms;
+    let last = await readAim();
+    while (Date.now() < deadline) {
+      if (predicate(last.zoom)) return last;
+      await page.waitForTimeout(120);
+      last = await readAim();
+    }
+    return last;
+  };
+
+  /** Wait for the acting crew to have taken its weapon action, or for the turn to pass. */
+  const waitFired = (fromTurn, ms = 25000) =>
+    page.evaluate(
+      async ([limit, turnBefore]) => {
+        const sim = window.__game.scene.getScene('arena').sim;
+        const deadline = Date.now() + limit;
+        while (Date.now() < deadline) {
+          if (sim.turn.snapshot().hasFired || sim.turn.turnNumber > turnBefore) return true;
+          await new Promise((r) => requestAnimationFrame(r));
+        }
+        return false;
+      },
+      [ms, fromTurn]
+    );
+
+  /** Back to a clean turn 1, so each interruption check measures a full, unspent turn. */
+  const restart = async () => {
+    await page.evaluate(() => window.__game.scene.getScene('arena').scene.restart());
+    // Poll for the rebuilt scene rather than sleeping: `create()` re-runs, and on a slow
+    // runner a fixed sleep can return while the old scene is still tearing down.
+    const deadline = Date.now() + 20000;
+    while (Date.now() < deadline) {
+      const s = await readState().catch(() => null);
+      if (s && s.turnNumber === 1 && s.hasMoved === false && s.hasFired === false) break;
+      await page.waitForTimeout(150);
+    }
+  };
+
+  /** A mouse drag that is left HELD, so an interruption can arrive mid-gesture. */
+  const startMouseDrag = async (from, to) => {
+    const a = await toPage(from.x, from.y);
+    const b = await toPage(to.x, to.y);
+    await page.mouse.move(a.x, a.y);
+    await page.mouse.down();
+    await page.mouse.move(b.x, b.y, { steps: 12 });
+    await page.waitForTimeout(320);
+  };
+
+  const checks = {};
+  const note = (label, ok, detail) => {
+    checks[label] = Boolean(ok);
+    console.log(`  ${ok ? 'ok  ' : 'FAIL'} ${label}${detail ? `   ${detail}` : ''}`);
+  };
+
+  // ---------------------------------------------------------------- preconditions
+
+  /**
+   * Does the game believe it has a touchscreen at all?
+   *
+   * If this is false every `dispatchTouchEvent` below lands on a page that is not
+   * listening, and a suite full of "nothing happened, and nothing was spent" assertions
+   * would sail through. It is the first thing checked for that reason.
+   */
+  const touchCapable = await page.evaluate(() => ({
+    device: Boolean(window.__game.device.input.touch),
+    maxTouchPoints: navigator.maxTouchPoints,
+  }));
+  note(
+    'the game sees a touchscreen',
+    touchCapable.device,
+    `device.input.touch=${touchCapable.device} maxTouchPoints=${touchCapable.maxTouchPoints}`
+  );
+
+  // ---------------------------------------------------------------- menu, by touch
+
+  await tapView(480 + 236 / 2 + 6, 194); // "Hot seat"
+  await page.waitForTimeout(200);
+  await tapView(480, 318); // "Play"
+  // Poll for the arena rather than sleeping. A fixed sleep here would make "did touch
+  // reach the menu?" a question about how fast the runner boots Phaser.
+  {
+    const deadline = Date.now() + 20000;
+    while (Date.now() < deadline) {
+      if ((await sceneKey()).includes('arena')) break;
+      await page.waitForTimeout(150);
+    }
+  }
+
+  const inArena = (await sceneKey()).includes('arena');
+  note('the menu can be driven by touch alone', inArena);
+  if (!inArena) {
+    // Nothing below can mean anything. Fail the remaining checks explicitly rather than
+    // leaving them absent, so a broken run cannot look like a short clean one.
+    for (const label of [
+      'the game received a TOUCH pointer',
+      'tapping a mate selects him',
+      'selecting a mate spends nothing',
+      'a touch drag slings the pirate',
+      'the rail shows MOVE spent',
+      'tapping a weapon arms it',
+      'the Cancel control appears when armed',
+      'tapping the armed weapon disarms it',
+      'disarming spends no ammunition',
+      'the Cancel control disarms',
+      'a touch drag throws the weapon',
+      'a whole turn was played with touch only',
+      'the drag was genuinely live before the cancel',
+      'touchcancel abandons the drag',
+      'touchcancel spends nothing',
+      'the camera returns to idle zoom after a cancel',
+      'the drag was genuinely live before focus was lost',
+      'losing focus abandons the drag',
+      'the release after a focus loss spends nothing',
+      'a hidden tab abandons the drag',
+      'a hidden tab spends nothing',
+      'the drag was genuinely live before the off-canvas release',
+      'releasing off-canvas abandons the drag',
+      'releasing off-canvas spends nothing',
+      'no console errors',
+      'enough checks ran to mean anything',
+    ]) {
+      note(label, false, 'skipped: never reached the arena');
+    }
+    await context.close();
+    return { viewport: viewport.name, checks, errors };
+  }
+  await shot('01-arena');
+
+  const touchSeen = await page.evaluate(() => {
+    // `Phaser.Game#input` IS the InputManager; the scene-level `input` is the plugin.
+    const manager = window.__game.input;
+    const pointers = manager.pointers ?? [];
+    return {
+      any: pointers.some((p) => p.wasTouch),
+      types: pointers.map((p) => `${p.id}:${p.wasTouch ? 'touch' : 'mouse'}`).join(' '),
+    };
+  });
+  note('the game received a TOUCH pointer', touchSeen.any, `pointers ${touchSeen.types}`);
+
+  const start = await waitSettled();
+  console.log(`       turn ${start.turnNumber}, active unit ${start.activeUnitId}, rail ${JSON.stringify(start.rail)}`);
+
+  // The onboarding coach: it must be pointing at the pirate before anything has happened.
+  note(
+    'the coach points at the pirate on the first turn',
+    start.coach === 'move',
+    `coach step "${start.coach}"`
+  );
+
+  // ------------------------------------------------- tap a mate (the Tab equivalent)
+
+  const mates = await unitsInView(start.team);
+  const mate = mates.find((u) => u.id !== start.activeUnitId);
+  if (!mate) throw new Error('the acting crew has only one living pirate; cannot test selection');
+  console.log(`       mate ${mate.id} at view (${mate.view.x.toFixed(0)}, ${mate.view.y.toFixed(0)})`);
+  await tapView(mate.view.x, mate.view.y);
+  await page.waitForTimeout(250);
+  const afterSelect = await readState();
+  note(
+    'tapping a mate selects him',
+    afterSelect.activeUnitId === mate.id,
+    `active ${start.activeUnitId} -> ${afterSelect.activeUnitId} (wanted ${mate.id})`
+  );
+  note(
+    'selecting a mate spends nothing',
+    afterSelect.turnNumber === start.turnNumber &&
+      afterSelect.canMove === true &&
+      afterSelect.canFire === true &&
+      afterSelect.ammo.dynamite === start.ammo.dynamite,
+    `turn ${afterSelect.turnNumber}, canMove ${afterSelect.canMove}, dynamite ${afterSelect.ammo.dynamite}`
+  );
+
+  // ------------------------------------------------------------- sling him, by touch
+
+  /**
+   * Back to a fresh turn first, so the sling is thrown by the crew's DEFAULT pirate.
+   *
+   * The mate the check above selects stands on the left high platform, which is 190px
+   * wide with a drop on both sides — and the drag the game ends up holding is not
+   * identical between browsers, because the camera keeps lerping towards the unit while
+   * the finger is down and that moves the world point under it. Measured: 57.0px on Edge,
+   * 67.6px on the CI Chromium, from the same dispatched gesture. From that platform the
+   * two land very differently (107px against 8.7px), so asserting a travel distance there
+   * was measuring the arena's geometry, not whether touch works. The default pirate is on
+   * the 292px rock ledge, which is the same ground `verify-release.mjs` slings from.
+   */
+  await restart();
+  const before = await waitSettled();
+  const from = (await unitsInView(before.team)).find((u) => u.id === before.activeUnitId);
+  // Drag back and down: a real slingshot pull. 66x24 in VIEW units is the same gesture
+  // the mouse suite uses, and is comfortably beyond `INPUT.tapSlopPx`.
+  const held = await dragView(from.view, { x: from.view.x - 66, y: from.view.y + 24 });
+  console.log(
+    `       at release the game held a ${held.dragLen.toFixed(1)}px drag (mode ${held.mode}), ` +
+      `after ${held.moves} pointermove events, zoom ${held.zoom.toFixed(4)}`
+  );
+  note(
+    'the touch drag reached the game as a real drag',
+    held.dragging === true && held.dragLen > MARGINS.minDragLenPx,
+    `dragLen ${held.dragLen.toFixed(1)}px (floor ${MARGINS.minDragLenPx}, dead zone 10), ` +
+      `${held.moves} pointermove events for ${14} dispatched touchMoves`
+  );
+  await shot('02-touch-drag');
+  const afterMove = await waitSettled();
+  const moved = Math.hypot(
+    afterMove.activeAt.x - from.world.x,
+    afterMove.activeAt.y - from.world.y
+  );
+  note(
+    'a touch drag slings the pirate',
+    moved > MARGINS.minMovePx &&
+      afterMove.hasMoved === true &&
+      afterMove.canMove === false &&
+      afterMove.turnNumber === before.turnNumber,
+    `displaced ${moved.toFixed(1)}px (floor ${MARGINS.minMovePx}), hasMoved ${afterMove.hasMoved}, ` +
+      `canMove ${afterMove.canMove}, phase ${afterMove.phase}, turn ${afterMove.turnNumber}, ` +
+      `from a ${held.dragLen.toFixed(1)}px drag`
+  );
+  note(
+    'the rail shows MOVE spent',
+    afterMove.rail && afterMove.rail.move === 'spent',
+    `rail ${JSON.stringify(afterMove.rail)}`
+  );
+  note(
+    'the coach moves on to the attack step once the move has landed',
+    afterMove.coach === 'attack',
+    `coach step "${afterMove.coach}"`
+  );
+
+  // ------------------------------------------------------- arm, toggle off, cancel
+
+  const barY = 540 - HUD_BAR_CENTRE_FROM_BOTTOM;
+  const cherryX = await page.evaluate(() => {
+    const scene = window.__game.scene.getScene('arena');
+    return scene.weaponButtons.get('cherryBomb').container.x;
+  });
+
+  await tapView(cherryX, barY);
+  await page.waitForTimeout(220);
+  const armedState = await readState();
+  note(
+    'tapping a weapon arms it',
+    armedState.armed === true && armedState.weapon === 'cherryBomb',
+    `armed=${armedState.armed} weapon=${armedState.weapon}`
+  );
+  note(
+    'the Cancel control appears when armed',
+    armedState.cancelVisible === true,
+    `cancel visible=${armedState.cancelVisible}`
+  );
+  await shot('03-armed');
+
+  await tapView(cherryX, barY);
+  await page.waitForTimeout(220);
+  const toggled = await readState();
+  note(
+    'tapping the armed weapon disarms it',
+    toggled.armed === false && toggled.weapon === 'cherryBomb',
+    `armed=${toggled.armed} weapon=${toggled.weapon}`
+  );
+  note(
+    'disarming spends no ammunition',
+    toggled.canFire === true &&
+      toggled.turnNumber === armedState.turnNumber &&
+      toggled.ammo.dynamite === armedState.ammo.dynamite,
+    `canFire=${toggled.canFire} dynamite=${toggled.ammo.dynamite}`
+  );
+
+  // The Cancel pill: arm again, then put it away with the on-screen control.
+  await tapView(cherryX, barY);
+  await page.waitForTimeout(220);
+  const cancelPos = await page.evaluate(() => {
+    const scene = window.__game.scene.getScene('arena');
+    return { x: scene.cancelButton.container.x, y: scene.cancelButton.container.y };
+  });
+  await tapView(cancelPos.x, cancelPos.y);
+  await page.waitForTimeout(220);
+  const afterCancelTap = await readState();
+  note(
+    'the Cancel control disarms',
+    afterCancelTap.armed === false && afterCancelTap.canFire === true,
+    `armed=${afterCancelTap.armed} canFire=${afterCancelTap.canFire}`
+  );
+
+  // ------------------------------------------------------------- throw it, by touch
+
+  await tapView(cherryX, barY);
+  await page.waitForTimeout(220);
+  const beforeThrow = await readState();
+  const thrower = (await unitsInView(beforeThrow.team)).find(
+    (u) => u.id === beforeThrow.activeUnitId
+  );
+  const side = thrower.view.x < 480 ? -1 : 1;
+  await dragView(thrower.view, { x: thrower.view.x + side * 74, y: thrower.view.y + 34 });
+  await waitFired(beforeThrow.turnNumber);
+  await shot('04-thrown');
+  const afterThrow = await readState();
+  note(
+    'a touch drag throws the weapon',
+    afterThrow.hasFired === true || afterThrow.turnNumber > beforeThrow.turnNumber,
+    `hasFired=${afterThrow.hasFired} turn ${beforeThrow.turnNumber} -> ${afterThrow.turnNumber}`
+  );
+  note(
+    'a whole turn was played with touch only',
+    afterMove.hasMoved === true &&
+      (afterThrow.hasFired === true || afterThrow.turnNumber > beforeThrow.turnNumber),
+    'moved and attacked without a mouse or a key'
+  );
+
+  // ------------------------------------------------ pointer cancellation, for real
+
+  // Back to a clean turn 1 so the cancellation checks measure a full, unspent turn.
+  await restart();
+  const clean = await waitSettled();
+
+  // ------------------------------- arming before moving warns, and does not block
+
+  /**
+   * "Attack now to skip your move."
+   *
+   * The requirement is a warning, not a gate: an experienced player fires first on
+   * purpose and must not be asked to approve it every turn. So this checks BOTH halves —
+   * that the caption changes, and that nothing has been taken away or put in the way.
+   */
+  await tapView(cherryX, barY);
+  await page.waitForTimeout(250);
+  const warned = await readState();
+  note(
+    'arming before moving warns that the move will be lost',
+    warned.rail && warned.rail.caption === 'Attack now to skip your move.',
+    `caption "${warned.rail ? warned.rail.caption : 'none'}"`
+  );
+  note(
+    'that warning is non-modal and blocks nothing',
+    warned.overlay === false && warned.canMove === true && warned.canFire === true,
+    `overlay=${warned.overlay} canMove=${warned.canMove} canFire=${warned.canFire}`
+  );
+  await shot('06-skip-warning');
+  await tapView(cherryX, barY); // put it away again
+  await page.waitForTimeout(250);
+  const unwarned = await readState();
+  note(
+    'the warning clears when the weapon is put away',
+    unwarned.rail && unwarned.rail.caption.startsWith('Move if you want to'),
+    `caption "${unwarned.rail ? unwarned.rail.caption : 'none'}"`
+  );
+
+  const cancelFrom = (await unitsInView(clean.team)).find((u) => u.id === clean.activeUnitId);
+
+  const duringCancel = await dragView(
+    cancelFrom.view,
+    { x: cancelFrom.view.x - 70, y: cancelFrom.view.y + 26 },
+    { end: 'touchCancel' }
+  );
+  await page.waitForTimeout(200);
+  const afterTouchCancel = await readAim();
+  const afterCancelState = await readState();
+  console.log(
+    `       drag live before cancel: ${duringCancel.dragging}, zoom ${duringCancel.zoom.toFixed(4)}`
+  );
+  note(
+    'the drag was genuinely live before the cancel',
+    duringCancel.dragging === true && duringCancel.zoom < MARGINS.aimingZoomBelow,
+    `dragging=${duringCancel.dragging} zoom=${duringCancel.zoom.toFixed(4)} ` +
+      `(needs < ${MARGINS.aimingZoomBelow}, margin ${(MARGINS.aimingZoomBelow - duringCancel.zoom).toFixed(4)})`
+  );
+  note(
+    'touchcancel abandons the drag',
+    afterTouchCancel.dragging === false,
+    `dragging=${afterTouchCancel.dragging}`
+  );
+  note(
+    'touchcancel spends nothing',
+    afterCancelState.canMove === true &&
+      afterCancelState.hasMoved === false &&
+      afterCancelState.hasFired === false &&
+      afterCancelState.turnNumber === clean.turnNumber &&
+      afterCancelState.ammo.dynamite === clean.ammo.dynamite,
+    `canMove=${afterCancelState.canMove} hasMoved=${afterCancelState.hasMoved} ` +
+      `hasFired=${afterCancelState.hasFired} turn=${afterCancelState.turnNumber} ` +
+      `dynamite=${afterCancelState.ammo.dynamite}`
+  );
+
+  await page.waitForTimeout(200);
+  const restored = await waitForZoom((z) => z > MARGINS.restoredZoomAbove);
+  // The threshold margin is tiny by construction — the poll stops the moment it crosses.
+  // The number that means something is how much of the aim zoom was given back.
+  const recovered =
+    (restored.zoom - duringCancel.zoom) / (MARGINS.idleZoom - duringCancel.zoom);
+  note(
+    'the camera returns to idle zoom after a cancel',
+    restored.zoom > MARGINS.restoredZoomAbove,
+    `zoom ${duringCancel.zoom.toFixed(4)} -> ${restored.zoom.toFixed(4)} of ${MARGINS.idleZoom} ` +
+      `(${(recovered * 100).toFixed(1)}% of the aim zoom given back; floor ${MARGINS.restoredZoomAbove})`
+  );
+  await shot('05-after-cancel');
+
+  // ------------------------------------------------------------- losing focus
+
+  /**
+   * A REAL window `blur`, not a synthetic one.
+   *
+   * Playwright turns on Chromium's focus emulation by default, which pins every page to
+   * "focused" so headless tests behave predictably — and which silently swallows exactly
+   * the event this guard is about. Measured directly: with focus emulation on, bringing
+   * another tab to the front delivers nothing at all (`[]`); with it off, the page
+   * receives `window-blur`. The first version of this check passed a page that never lost
+   * focus, and was therefore asserting nothing.
+   */
+  await restart();
+  const blurState = await waitSettled();
+  const blurFrom = (await unitsInView(blurState.team)).find(
+    (u) => u.id === blurState.activeUnitId
+  );
+  await startMouseDrag(blurFrom.view, { x: blurFrom.view.x - 70, y: blurFrom.view.y + 26 });
+  const beforeBlur = await readAim();
+
+  await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: false });
+  const other = await context.newPage();
+  await other.goto('about:blank');
+  await other.bringToFront();
+  await page.waitForTimeout(500);
+  const afterBlur = await readAim();
+  await other.close();
+  await page.bringToFront();
+  await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true });
+  await page.waitForTimeout(200);
+  // The button is still physically held. Letting go of a gesture the game has already
+  // been told to forget must not quietly perform it after all.
+  await page.mouse.up();
+  await page.waitForTimeout(600);
+  const stateAfterBlur = await readState();
+
+  note(
+    'the drag was genuinely live before focus was lost',
+    beforeBlur.dragging === true,
+    `dragging=${beforeBlur.dragging} zoom=${beforeBlur.zoom.toFixed(4)}`
+  );
+  note(
+    'losing focus abandons the drag',
+    beforeBlur.dragging === true && afterBlur.dragging === false,
+    `dragging ${beforeBlur.dragging} -> ${afterBlur.dragging}`
+  );
+  note(
+    'the release after a focus loss spends nothing',
+    stateAfterBlur.hasMoved === false &&
+      stateAfterBlur.canMove === true &&
+      stateAfterBlur.turnNumber === blurState.turnNumber &&
+      stateAfterBlur.ammo.dynamite === blurState.ammo.dynamite,
+    `hasMoved=${stateAfterBlur.hasMoved} canMove=${stateAfterBlur.canMove} ` +
+      `turn=${stateAfterBlur.turnNumber} dynamite=${stateAfterBlur.ammo.dynamite}`
+  );
+
+  // ----------------------------------------------------------- a hidden document
+
+  /**
+   * The tab going into the background mid-drag.
+   *
+   * `document.hidden` is read-only and this harness cannot make Chromium background a
+   * page it is driving — the probe above showed `hidden` stays false even when focus is
+   * genuinely lost. So `hidden` is overridden for the duration and a real
+   * `visibilitychange` event is dispatched through the DOM. The listener under test is
+   * reached the same way it would be on a phone; what is simulated is the browser's
+   * decision to fire it, not the handler's behaviour.
+   */
+  await restart();
+  const hideState = await waitSettled();
+  const hideFrom = (await unitsInView(hideState.team)).find(
+    (u) => u.id === hideState.activeUnitId
+  );
+  await startMouseDrag(hideFrom.view, { x: hideFrom.view.x - 70, y: hideFrom.view.y + 26 });
+  const beforeHide = await readAim();
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await page.waitForTimeout(300);
+  const afterHide = await readAim();
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await page.mouse.up();
+  await page.waitForTimeout(600);
+  const stateAfterHide = await readState();
+  note(
+    'a hidden tab abandons the drag',
+    beforeHide.dragging === true && afterHide.dragging === false,
+    `dragging ${beforeHide.dragging} -> ${afterHide.dragging}`
+  );
+  note(
+    'a hidden tab spends nothing',
+    stateAfterHide.hasMoved === false && stateAfterHide.canMove === true,
+    `hasMoved=${stateAfterHide.hasMoved} canMove=${stateAfterHide.canMove}`
+  );
+
+  // --------------------------------------------------------- released off-canvas
+
+  await restart();
+  const offState = await waitSettled();
+  const offFrom = (await unitsInView(offState.team)).find((u) => u.id === offState.activeUnitId);
+  const offStart = await toPage(offFrom.view.x, offFrom.view.y);
+  const box = await page.locator('canvas').boundingBox();
+  // Somewhere in the page that is definitely NOT the canvas: below it if there is room,
+  // otherwise to the left of it. FIT letterboxes on one axis or the other.
+  const offTarget =
+    box.y + box.height + 12 < viewport.height
+      ? { x: offStart.x, y: box.y + box.height + 12 }
+      : { x: Math.max(2, box.x - 12), y: offStart.y };
+  await page.mouse.move(offStart.x, offStart.y);
+  await page.mouse.down();
+  await page.mouse.move(offTarget.x, offTarget.y, { steps: 12 });
+  await page.waitForTimeout(400);
+  const beforeOff = await readAim();
+  await page.mouse.up();
+  await page.waitForTimeout(700);
+  const afterOff = await readAim();
+  const stateAfterOff = await readState();
+  note(
+    'the drag was genuinely live before the off-canvas release',
+    beforeOff.dragging === true,
+    `dragging=${beforeOff.dragging}`
+  );
+  note(
+    'releasing off-canvas abandons the drag',
+    beforeOff.dragging === true && afterOff.dragging === false,
+    `released at (${offTarget.x.toFixed(0)}, ${offTarget.y.toFixed(0)}) vs canvas ` +
+      `(${box.x.toFixed(0)}, ${box.y.toFixed(0)}, ${box.width.toFixed(0)}x${box.height.toFixed(0)})`
+  );
+  note(
+    'releasing off-canvas spends nothing',
+    stateAfterOff.hasMoved === false && stateAfterOff.canMove === true,
+    `hasMoved=${stateAfterOff.hasMoved} canMove=${stateAfterOff.canMove}`
+  );
+
+  // --------------------------------------------- a wave released over the interface
+
+  /**
+   * Crates and the tidal wave now commit on RELEASE rather than on press. The press was
+   * already gated on `overHud`; the release was not, and the button kit only swallows a
+   * release a button actually CLAIMED. So a gesture that began on the play field and
+   * finished over the 118px weapon bar reached the scene and committed — and for the wave
+   * that is unconditional, because it ignores the pointer position entirely.
+   *
+   * Checked as a pair. The negative on its own would pass a build where the wave never
+   * fires at all.
+   */
+  await restart();
+  await waitSettled();
+  const waveX = await page.evaluate(() => {
+    const scene = window.__game.scene.getScene('arena');
+    return scene.weaponButtons.get('tidalWave').container.x;
+  });
+  await tapView(waveX, barY);
+  await page.waitForTimeout(250);
+  const waveArmed = await readState();
+  const waveFrom = (await unitsInView(waveArmed.team)).find(
+    (u) => u.id === waveArmed.activeUnitId
+  );
+  note(
+    'the tidal wave can be armed by touch',
+    waveArmed.armed === true && waveArmed.weapon === 'tidalWave',
+    `armed=${waveArmed.armed} weapon=${waveArmed.weapon} ammo=${waveArmed.ammo.tidalWave}`
+  );
+
+  // Drag off the pirate and let go over the weapon bar.
+  await dragView(waveFrom.view, { x: waveFrom.view.x, y: 540 - HUD_BAR_CENTRE_FROM_BOTTOM });
+  await page.waitForTimeout(700);
+  const afterHudRelease = await readState();
+  note(
+    'a wave released over the interface does not fire',
+    afterHudRelease.hasFired === false &&
+      afterHudRelease.ammo.tidalWave === waveArmed.ammo.tidalWave,
+    `hasFired=${afterHudRelease.hasFired} tidalWave ammo ` +
+      `${waveArmed.ammo.tidalWave} -> ${afterHudRelease.ammo.tidalWave}`
+  );
+
+  // The positive control: the same armed wave, released on the play field, must fire.
+  await tapView(waveFrom.view.x + 40, waveFrom.view.y - 60);
+  await waitFired(waveArmed.turnNumber);
+  const afterPlayfield = await readState();
+  note(
+    'that same wave fires when released on the play field',
+    afterPlayfield.hasFired === true ||
+      afterPlayfield.ammo.tidalWave < waveArmed.ammo.tidalWave,
+    `hasFired=${afterPlayfield.hasFired} tidalWave ammo ` +
+      `${waveArmed.ammo.tidalWave} -> ${afterPlayfield.ammo.tidalWave}`
+  );
+  await shot('07-wave');
+
+  note('no console errors', errors.length === 0, `${errors.length} error(s)`);
+  if (benign.length) {
+    console.log(
+      `       (${benign.length} known-benign Chromium touchcancel warning(s), not counted)`
+    );
+  }
+
+  // A run that quietly did half the work must not look like a clean one.
+  const count = Object.keys(checks).length;
+  note(
+    'enough checks ran to mean anything',
+    count >= MARGINS.minChecksPerViewport,
+    `${count} checks (floor ${MARGINS.minChecksPerViewport})`
+  );
+
+  await context.close();
+  return { viewport: viewport.name, checks, errors };
+}

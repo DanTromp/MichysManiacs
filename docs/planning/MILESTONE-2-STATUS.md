@@ -1,7 +1,7 @@
 # Milestone 2 — Status
 
 **Last updated:** 3 September 2026
-**Baseline commit:** `feebe57` (= `origin/main`)
+**Baseline commit:** `feebe57` (= `origin/main` at the time of the baseline; the planning docs landed as `fdf5c39`)
 **Companion documents:** [`MILESTONE-2-EXECUTION-CONTRACT.md`](./MILESTONE-2-EXECUTION-CONTRACT.md) · [`MILESTONE-2-BASELINE.md`](./MILESTONE-2-BASELINE.md)
 
 This is the living tracker for Milestone 2. **Each session updates its own row and appends to the Decision Log and Deferred Findings before opening its PR.**
@@ -27,6 +27,26 @@ Browser used: Microsoft Edge 152.0.4191.53. Node `v24.20.0`, npm `11.12.1`.
 
 **Known baseline limitations** (carried forward as standing risk): no human visual validation; no touch event dispatched by any instrument; no phone-sized viewport tested; Chromium-only; no mobile hardware performance data; AI bench sample too small to rank Normal vs Hard. See `MILESTONE-2-BASELINE.md` §11.
 
+### Verified after Session 1
+
+Captured on the Session 1 branch, built from `fdf5c39`. Browser: Microsoft Edge 152. Node `v24.20.0`, npm `11.12.1`.
+
+| Check | Result | Change from baseline |
+| --- | --- | --- |
+| `npm ci` | 61 packages, 62 audited, **0 vulnerabilities** | unchanged |
+| `npm run typecheck` | **exit 0** | unchanged |
+| `npm test` | **250 passed / 250**, 13 files | **+22 tests, +1 file** (`tests/intents.test.ts`) |
+| `npm run feel` | **exit 0** | unchanged — no gameplay or physics value was touched |
+| `npm run ai:bench` | **exit 0** — 9 pairings × 12 matches, **0 stalls**, 1 forfeit | unchanged |
+| `npm run build:release` | **exit 0** — `release\PirateGame.html`, **1.43 MB** | +~10 KB |
+| `npm run verify:release` | **PASS** — 16 checks | unchanged count; one check's fixture updated, discriminator preserved |
+| `npm run verify:touch` | **PASS** — **74 checks, 37 per viewport, 2 viewports** | **new** |
+| `npm run verify:ai` | **PASS** — 5 checks across easy / normal / hard | unchanged |
+
+**CI is green** on Linux + bundled Chromium, which is a different browser and a different machine from the local Edge run. It took four attempts, and each failure was in the *instrument*, not the game — recorded below, because two of them were the exact "green assertion that measures the wrong thing" the standing rule exists for.
+
+**Three of the baseline's six standing limitations are now closed:** an instrument dispatches real touch events; a phone-sized viewport (844×390) is tested; and a full turn has been completed with pointer input only. **Three remain:** no human visual validation (DF-16), Chromium-only, and no mobile hardware performance data.
+
 ---
 
 ## Sessions
@@ -36,7 +56,7 @@ Status values: **Pending** · **In progress** · **Blocked** · **In review** ·
 | # | Session | Status | Commit / branch | Validation evidence | Unresolved blockers | Deferred findings raised |
 | --- | --- | --- | --- | --- | --- | --- |
 | 0 | Planning & baseline | **Complete** | `dantromp-docs-milestone-2-planning` | All 8 commands pass at `feebe57`; both browser suites PASS | None | See table below (11 raised) |
-| 1 | The first five minutes | **Pending** | — | — | — | — |
+| 1 | The first five minutes | **In review** | `dantromp-m2-session-1-first-five-minutes` (from `fdf5c39`) | All 9 commands pass: typecheck exit 0; **250 tests / 13 files**; `verify:release` **16/16 PASS**; **`verify:touch` 74/74 PASS across 2 viewports**; `verify:ai` 5/5 PASS; feel + ai:bench unchanged. **15 guards each shown failing against the code they target**, in 7 falsification runs. **CI green** on Linux + Chromium | None. **No human playtest yet** — automation cannot prove the coach reads well to a first-time player | DF-12 … DF-16 (5 raised, none fixed) |
 | 2 | Make the sling delightful | **Pending** | — | — | — | — |
 | 3 | Match rhythm, fairness, and rematches | **Pending** | — | — | — | — |
 | 4 | Arena variety foundation | **Pending** | — | — | — | — |
@@ -47,24 +67,34 @@ Status values: **Pending** · **In progress** · **Blocked** · **In review** ·
 ### Session detail and acceptance criteria
 
 <details>
-<summary><strong>Session 1 — The first five minutes</strong> (Pending)</summary>
+<summary><strong>Session 1 — The first five minutes</strong> (In review)</summary>
 
 **Player outcome:** A first-time player can start a match and complete a valid move-and-attack turn without reading the instructions page or using a keyboard.
 
 **Acceptance criteria**
-- [ ] A new player can complete the first turn using pointer/touch only.
-- [ ] Every essential keyboard action has an on-screen equivalent.
-- [ ] Selected unit, available move, selected weapon, and attack consequence are visible without reading a paragraph.
-- [ ] Cancelling never spends movement, ammo, or the turn.
-- [ ] A cancelled or interrupted drag always clears its aim line and restores the camera.
-- [ ] Existing mouse smoke tests remain green.
-- [ ] New browser tests cover pointer cancellation and touch input at desktop **and phone-landscape** viewports.
+- [x] A new player can complete the first turn using pointer/touch only. — `verify:touch` plays a whole turn (tap a mate → touch drag to sling → tap Cherry Bomb → touch drag to throw) with zero keyboard events, at both viewports.
+- [x] Every essential keyboard action has an on-screen equivalent. — Tab → tap the mate; Space → the Cancel pill and tapping the armed weapon again; Enter → End turn; Escape → Cancel then the Menu icon; 1–5 → the weapon bar; M → the sound icon; R → Rematch. The hint line now reads "shortcuts:", because that is what they are.
+- [x] Selected unit, available move, selected weapon, and attack consequence are visible without reading a paragraph. — the two-step action rail (`1 MOVE (optional) → 2 ATTACK`, available/active/spent) replaced the "…move: ready" sentence.
+- [x] Cancelling never spends movement, ammo, or the turn. — asserted at both viewports for all four interruption paths, and again headlessly in `tests/intents.test.ts`.
+- [x] A cancelled or interrupted drag always clears its aim line and restores the camera. — zoom measured back from **0.9403 → 0.9999** against a **0.995** floor.
+- [x] Existing mouse smoke tests remain green. — `verify:release` 16/16.
+- [x] New browser tests cover pointer cancellation and touch input at desktop **and phone-landscape** viewports. — `tools/verify-touch.mjs`, 37 checks × 2 viewports, green on CI's Linux + Chromium as well as locally on Edge.
 
-**Architecture guardrail:** introduce a player-intent boundary (`selectUnit`, `selectWeapon`, `cancel`, `beginAim`, `updateAim`, `releaseAim`, `endTurn`, `openPause`). Mouse, touch, hotkeys, UI buttons and future mobile adapters all invoke the same intents. **Do not turn this into a broad `ArenaScene` rewrite.** The simulation remains the authority.
+**Two defects fixed rather than deferred, and why**
 
-**Exclusions:** no new weapons, arena, AI strategy, or balance changes; no long scripted tutorial.
+The scope-lock rule says a discovered defect goes in Deferred Findings, not in the diff. Two were judged to fall inside this session's own work rather than beside it:
 
-**Known starting points from baseline:** Tab and Space are the only keyboard-only actions with no UI equivalent. `pointerupoutside`, `pointercancel`, window `blur` and `visibilitychange` are unregistered. Input lives inline in `ArenaScene.bindInput()`.
+- **The crate burst always disarmed after its first crate.** `commitPlacement` re-armed from `canUseWeapon('crates')` evaluated immediately after `placeCrate()` — at which point `beginAction()` has moved the phase to `resolvingAction`, so `canFire()` is false and `canUseWeapon` is false for *every* weapon. The HUD went on saying "2 crate(s) left to place" while the placement ghost vanished and the only gesture it then offered was refused. The behaviour predates this session, but the session moved the line into the new authority boundary **and attached a comment asserting the opposite**. A comment that lies is worse than either outcome. Now keyed on `turn.inBurst`, which is phase-independent.
+- **A tidal wave released over the weapon bar fired.** This one is a regression *introduced* here: moving crates and the wave from commit-on-press to commit-on-release made it reachable, because the press was already `overHud`-gated and the release was not.
+
+**What shipped**
+- `src/input/intents.ts` — the player-intent boundary: `selectUnit`, `selectWeapon`, `cancel`, `beginAim`, `updateAim`, `releaseAim`, `endTurn`, `openPause`. Phaser-free and DOM-free, like the simulation. Mouse, touch, hotkeys and HUD buttons all invoke the same eight methods.
+- `src/ui/actionRail.ts` — the two-step rail.
+- `src/ui/onboarding.ts` — the onboarding director. Handed a read-only snapshot; returns a plan; draws Graphics and Text. It holds no reference to `Simulation`, so there is nothing for it to call.
+- `src/scenes/ArenaScene.ts` — pointer plumbing, the Cancel pill, the interruption handlers, coach rendering. Still the largest file in the project; deliberately **not** rewritten.
+- `tools/verify-touch.mjs` — real CDP touch events, two viewports.
+
+**Deliberately left alone:** the AI, the arena, weapon balance, art, the pause overlay (Session 3), and `ArenaScene`'s rendering, camera, VFX and minimap code. `openPause` exists as an intent and today does what Escape always did.
 </details>
 
 <details>
@@ -189,26 +219,45 @@ Append one row per decision. Never rewrite history — supersede instead.
 | 2026-09-03 | 0 | Record the feel bench as **two halves with opposite risk profiles**, not one hedge | The blast/damage figures are read off emitted simulation events, which is stronger than importing constants; the arena-geometry figures restate `440` with no shared symbol. Blending them into a single "partly audited" note hid an actionable defect behind an unquantified suspicion | — |
 | 2026-09-03 | 0 | **Session 4 must resolve DF-11 before adding arenas**; Session 2 must confirm which feel figures its gate covers | The tidal-wave bench uses the real `createArena()` while the others use a synthetic range, so new arenas would move some feel figures and not others with nothing failing | — |
 | 2026-09-03 | 0 | The Stage 0 gate's parity figure may **never** be cited as predictor parity | `tools\stage0\harness.mjs` compares itself to its own inline predictor and never imports `src\core\ballistics.ts`; ADR 0005 documents this and `tests\predictor-parity.test.ts` supersedes it | — |
+| 2026-09-03 | 1 | **A tap never slings.** A press-and-release that travels less than `INPUT.tapSlopPx` either selects a mate under the finger or does nothing | `SLING.requireGrab` is false, so a press anywhere launches the active pirate — meaning a bare tap was a full-power launch towards wherever the finger landed, which on a touchscreen is an accidental move on the very first contact. It was also the only gesture left over for "pick a different pirate", which had no pointer route at all (DF-01). Both problems have the same fix | — |
+| 2026-09-03 | 1 | Gesture travel is measured in **screen** pixels, not world pixels | The camera lerps towards `CAMERA.aimZoom` for the whole duration of a drag, so a perfectly still finger slides several world pixels while it is held. Measuring in world space would have made "did the player move their finger?" depend on how far the camera had got with its zoom | — |
+| 2026-09-03 | 1 | An **interruption** drops the gesture; only an explicit **cancel** also puts the weapon away | Losing focus mid-aim should not un-arm the bomb the player deliberately chose. `touchcancel` / `pointerupoutside` / `blur` / `visibilitychange` clear the aim and spend nothing; the Cancel pill, Escape, Space and right-click disarm as well | — |
+| 2026-09-03 | 1 | The action rail's pills sit **inside** `HUD.topBarHeight`; only its caption hangs below, and the rail is **not** added to `overHud()` | A readout drawn over the play field would have created a dead zone where a press does nothing — and a pirate on the crow's nest can sit high on screen, so it would have made a pirate untappable. That is the exact opposite of what tap-to-select is for | — |
+| 2026-09-03 | 1 | Crates and the tidal wave now commit on pointer **release**, not on press | Every button in `src/ui/kit.ts` already fires on release so a mis-press can be slid off and abandoned; a finger has no hover, so releasing is also the only way to see the placement ghost before committing. It costs nothing and removes a one-tap mistake | — |
+| 2026-09-03 | 1 | The onboarding coach retires for the **session**, not the match, via a module-scope flag | Same pattern as `lastSetup` in `MenuScene`. There is no persistence layer (DF-10, deliberate for `file://`), and re-teaching somebody who has just played a turn is worse than saying nothing | — |
+| 2026-09-03 | 1 | `verify-release.mjs`'s click-accuracy check now clears `armed` between samples | Tapping an armed weapon disarms it, so three clicks on one button read arm / DISARM / arm and the check reported the middle one as a miss. The discriminator is unchanged — it still asks which button answers a real mouse click at x, and a 56px displacement still answers with the neighbour | — |
+| 2026-09-03 | 1 | `tools/verify-touch.mjs` disables Chromium's **focus emulation** before the blur check | Playwright enables it by default, which pins every page to "focused". Measured: with it on, bringing another tab to the front delivers **no events at all**; with it off the page receives a real `window-blur`. The first version of that check passed a page that never lost focus, and was asserting nothing | — |
+| 2026-09-03 | 1 | The `visibilitychange` check is **partly synthetic** and is labelled as such in the file | `document.hidden` is read-only and this harness cannot make Chromium background a page it is driving. `hidden` is overridden and a real `visibilitychange` is dispatched through the DOM, so the listener is reached exactly as it would be on a phone. What is simulated is the browser's decision to fire it, not the handler | — |
+| 2026-09-03 | 1 | Two review findings were **fixed rather than deferred**: the crate-burst disarm and the wave-over-HUD release | Neither is adjacent work. The wave case is a regression this session introduced by moving crates and the wave from commit-on-press to commit-on-release. The crate case predates the session, but the session moved the line into the new authority boundary and wrote a comment asserting the opposite of what it did — and a lying comment is worse than either fixing or deferring | — |
+| 2026-09-03 | 1 | The sling vector is taken from the **last reported `pointermove`**, not from the release event | A real mouse or finger always reports a move at the release position before the release, so the two agree in practice. Where they disagree, a release that reports a stale or reconstructed position turns a committed full-power drag into a stub just outside the dead zone. The release position is still what the tap test uses, where there are no moves to read | — |
+| 2026-09-03 | 1 | A browser check may **not** assert a wall-clock duration, and may not assert a physics outcome from marginal terrain | CI caught three instrument defects that a local run could not: an 8 s sleep that read a pirate still in the air as "displaced 8.9px"; a 1500 ms sleep that measured the frame rate rather than the camera coming back; and a travel-distance assertion thrown from a 190px platform, where a 57px drag and a 68px drag — both legal, the difference being camera lerp between browsers — land 107px and 8.7px apart. All three now assert convergence, and the drag the game actually held is reported as a number | — |
 
 ---
 
 ## Deferred findings
 
-Discovered during baseline. **None were fixed** — the baseline changed no product code. Each is assigned to the session that owns it.
+DF-01 to DF-11 were discovered during the baseline, which changed no product code. DF-12 onwards were discovered during implementation sessions. Each is assigned to the session that owns it.
+
+**Closed by Session 1:** DF-01 (keyboard-only Tab and Space), DF-02 (`pointerupoutside`, `pointercancel`, `gameout`, `blur`, `visibilitychange`), DF-04 (mandatory `1 … 2 … 3` on the instructions screen).
 
 | # | Finding | Evidence | Owner | Severity |
 | --- | --- | --- | --- | --- |
-| DF-01 | **Tab** (cycle unit) and **Space** (disarm / move instead of attack) are keyboard-only with no on-screen equivalent | `src\scenes\ArenaScene.ts`, `bindInput()` | Session 1 | P0 |
-| DF-02 | `pointerupoutside`, `pointercancel` and `gameout` are not registered; no window `blur` or `visibilitychange` handler. A drag released off-canvas or interrupted by focus loss leaves `this.drag` set and the aim line drawing every frame | `src\scenes\ArenaScene.ts` pointer registrations | Session 1 | P0 |
-| DF-03 | Escape and the Menu icon exit a live match **directly** to the menu, with no pause layer and no confirmation | `src\scenes\ArenaScene.ts` Escape handler and menu button | Session 3 | P0 |
-| DF-04 | Instructions screen numbers its steps `1 … 2 … 3`, implying movement must precede attacking; corrected only by a later footer sentence | `src\scenes\InstructionsScene.ts` | Session 1 | P1 |
-| DF-05 | No multi-touch rejection and no `addPointer` / `maxPointers` configuration | `src\main.ts` game config | Session 1 / 7 | P1 |
-| DF-06 | No `resize` handler; layout is composed once at 960×540 under `Phaser.Scale.FIT`. Icon buttons ~34 px against the 44 px touch target; hint text 11 px | `src\main.ts`, `HUD` group in `src\config\tuning.ts` | Session 7 | P1 |
+| DF-01 | ~~**Tab** (cycle unit) and **Space** (disarm / move instead of attack) are keyboard-only with no on-screen equivalent~~ **CLOSED (Session 1)** — tap a mate to select him; tap the armed weapon again, or the Cancel pill, to put it away | `src\input\intents.ts`, `src\scenes\ArenaScene.ts` | Session 1 | P0 |
+| DF-02 | ~~`pointerupoutside`, `pointercancel` and `gameout` are not registered; no window `blur` or `visibilitychange` handler~~ **CLOSED (Session 1)** — all five are registered, and each is guarded by a check proven to fail with the handler removed. Note the defect was worse than the finding said: Phaser routes `touchcancel` through `processUpEvents`, so it arrived as an ordinary `pointerup` and **fired the weapon** rather than merely stranding the aim line | `src\scenes\ArenaScene.ts` `bindInput()` / `bindLifecycle()` | Session 1 | P0 |
+| DF-03 | Escape and the Menu icon exit a live match **directly** to the menu, with no pause layer and no confirmation. Session 1 added the `openPause` intent as the single funnel for it; the overlay and the confirmation are still absent | `src\input\intents.ts` `openPause()`, wired to `scene.start('menu')` in `ArenaScene.create()` | Session 3 | P0 |
+| DF-04 | ~~Instructions screen numbers its steps `1 … 2 … 3`, implying movement must precede attacking~~ **CLOSED (Session 1)** — section numbering removed, the turn is the same two-step rail as the HUD, and both read `TURN_RULE.sentence` from one constant | `src\scenes\InstructionsScene.ts`, `src\config\tuning.ts` `TURN_RULE` | Session 1 | P1 |
+| DF-05 | No multi-touch rejection and no `addPointer` / `maxPointers` configuration. Phaser's default of one touch pointer means a second finger is currently ignored rather than rejected, which is adequate but unstated and untested | `src\main.ts` game config | Session 7 | P1 |
+| DF-06 | No `resize` handler; layout is composed once at 960×540 under `Phaser.Scale.FIT`. Icon buttons ~34 px against the 44 px touch target; hint text 11 px. **Now measured**: at 844×390 (iPhone landscape) the FIT scale is 0.722, so a 90×58 weapon button is 65×42 device px and the 11 px hint line renders at 8 px | `src\main.ts`, `HUD` group in `src\config\tuning.ts`; `release\shots\touch-phone-landscape-*.png` | Session 7 | P1 |
 | DF-07 | Default seed is always `'michy'`, including rematches, so ordinary matches repeat the same AI and presentation randomness | `src\scenes\ArenaScene.ts` seed parsing | Session 3 | P1 |
 | DF-08 | No reduced-motion or shake-intensity option; camera shake fires unconditionally on wave start and on every explosion | `src\scenes\ArenaScene.ts` | Session 2 | P1 |
-| DF-09 | Audio context is resumed only inside `unlock()`. A context suspended by tab backgrounding is never resumed | `src\audio\sfx.ts` | Session 7 | P2 |
-| DF-10 | No persistence layer of any kind (no `localStorage` / `sessionStorage` / IndexedDB); `lastSetup` is a module-scope variable. Deliberate for `file://`, but the mobile gate requires a storage abstraction | `src\scenes\MenuScene.ts` | Session 7 | P2 |
-| DF-11 | **Feel bench is partly arena-coupled and partly not.** `tools\feel.ts:30` declares `const GROUND_TOP = 440`, duplicating the Two Sisters rock-ledge top at `src\game\arena.ts:54` and `:62` with **no shared symbol** binding them. The weapon, boulder-shove and barrel-chain benches build synthetic arenas from it (lines 39, 259; used at 52, 225, 286), but the **tidal-wave bench uses the real `createArena()`** (line 333). Adding arenas can therefore move some feel figures and not others, with nothing failing. Not a silent-pass defect today — the synthetic range is intentional — but the "matches the shipped ledge height" intent is undocumented and unenforced | `tools\feel.ts:30`, `:39`, `:259`, `:333`; `src\game\arena.ts:54`, `:62` | **Session 4** (resolve before adding arenas); **Session 2** (confirm which figures its gate covers) | P1 |
+| DF-09 | Audio context is resumed only inside `unlock()`. A context suspended by tab backgrounding is never resumed. Session 1 added a `visibilitychange` listener in `ArenaScene` for the drag; audio was deliberately left out of it | `src\audio\sfx.ts` | Session 7 | P2 |
+| DF-10 | No persistence layer of any kind (no `localStorage` / `sessionStorage` / IndexedDB); `lastSetup` is a module-scope variable, and Session 1's `taughtThisSession` coach flag is a second one. Deliberate for `file://`, but the mobile gate requires a storage abstraction | `src\scenes\MenuScene.ts`, `src\ui\onboarding.ts` | Session 7 | P2 |
+| DF-11 | **Feel bench is partly arena-coupled and partly not.** `tools\feel.ts:30` declares `const GROUND_TOP = 440`, duplicating the Two Sisters rock-ledge top at `src\game\arena.ts:54` and `:62` with **no shared symbol** binding them. The weapon, boulder-shove and barrel-chain benches build synthetic arenas from it (lines 39, 259; used at 52, 225, 286), but the **tidal-wave bench uses the real `createArena()`** (line 333). Adding arenas can therefore move some feel figures and not others, with nothing failing | `tools\feel.ts:30`, `:39`, `:259`, `:333`; `src\game\arena.ts:54`, `:62` | **Session 4** (resolve before adding arenas); **Session 2** (confirm which figures its gate covers) | P1 |
+| DF-12 | **`HUD.topBarHeight` and `HUD.bottomBarHeight` are full-width dead bands, and a pirate can stand behind either one.** `overHud()` treats every pixel above y=58 and below y=422 as interface, so a press there does nothing at all — which now also means such a pirate cannot be tapped to select. Verified arithmetically against the shipped geometry: the camera is bounded to `WORLD.height` 760 against a 540-tall view, so `scrollY` runs 0…220 and is `clamp(activeUnitY - 270, 0, 220)`. **Top band:** a pirate resting on the sand-island top (`arena.ts:53`, y=470 → centre ≈455) puts `scrollY` at 185, which places a mate in the crow's nest (`arena.ts:70`, y=250 → centre ≈235) at screen y=50 — inside the 58 px top strip. On a stepping stone (y=540 → centre ≈525) `scrollY` clamps to 220 and the nest pirate is at screen y=15. **Bottom band:** conversely, with the active pirate *in* the crow's nest `scrollY` is 0, so a mate on the rock ledge (y=440 → centre ≈425) sits at screen y=425 — under the weapon bar. Session 1 kept the action rail's pills inside the existing top band rather than adding a third region, precisely so as not to make this worse. The fix is per-element hit rects instead of two full-width strips, which is a layout change rather than an input one | `src\scenes\ArenaScene.ts` `overHud()`; `src\config\tuning.ts` `HUD.topBarHeight` / `bottomBarHeight`, `WORLD.height`; `src\game\arena.ts:53`, `:70` | Session 7 | P1 |
+| DF-13 | **Phaser calls `preventDefault()` on a non-cancelable `touchcancel`.** `TouchManager.onTouchCancel` runs `event.preventDefault()` whenever `capture` is set, which it is by default, so Chromium logs `Ignored attempt to cancel a touchcancel event with cancelable=false` on every interrupted touch — including every time a scroll steals a gesture on a real device. Harmless, but it is a console error in a project whose smoke tests assert there are none, so `verify-touch.mjs` carries an explicit one-message allow-list that reports the count rather than hiding it | `node_modules\phaser\dist\phaser.js` `TouchManager.onTouchCancel`; allow-list at `tools\verify-touch.mjs` `KNOWN_BENIGN` | Session 7 | P2 |
+| DF-14 | **`tools/verify-ai.mjs` and `tools/verify-release.mjs` still run at 1200×760 only.** Session 1 added a second viewport to the new touch suite but did not touch the two existing ones, so the AI path and the full five-weapon match are still unverified at phone-landscape sizes | `tools\verify-release.mjs:40`, `tools\verify-ai.mjs` | Session 7 | P2 |
+| DF-15 | **The instructions screen is still laid out at fixed pixel offsets for 960×540** and was only checked by eye at that size. Its two `inset()` boxes and the weapon table assume the full stage; the `wordWrap` width added in Session 1 for `TURN_RULE.sentence` is the only responsive measurement on the screen | `src\scenes\InstructionsScene.ts` | Session 7 | P2 |
+| DF-16 | **No playtest has been conducted, and automation cannot substitute.** `verify:touch` proves a finger *can* complete a turn; it cannot prove the coach's wording, timing or the mimed pull-back actually teach anybody. The roadmap requires at least three observed playtests after Sessions 1–3 | `docs\planning\MILESTONE-2-STATUS.md` § Playtest evidence | Sessions 1–3 (standing) | P1 |
 
 **Audit-hygiene item (not product code):** the Stage 0 gate does **not** validate the shipped predictor. `tools\stage0\harness.mjs` never imports `src\core\ballistics.ts`; it restates gravity constants locally (lines 20–21, 37) and integrates its own inline predicted trajectory (lines 445–461), so its parity figure compares the harness to itself. This is documented in `docs\decisions\0005-predictor-resting-contact.md` (lines 153–157) and superseded by `tests\predictor-parity.test.ts`, which imports the real `predictTrajectory`. **No session may quote the Stage 0 figure as predictor parity — cite the parity test.** — *Owner: all sessions, standing.*
 
@@ -218,7 +267,7 @@ Discovered during baseline. **None were fixed** — the baseline changed no prod
 
 Automation proves correctness; it cannot prove delight. Per the roadmap, run **at least three short observed playtests after Sessions 1–3**, ideally including someone who has not read the design document. Do not explain the controls unless the player is completely blocked.
 
-**Status: none conducted.** No playtest has been run at any point in Milestone 2.
+**Status: none conducted.** No playtest has been run at any point in Milestone 2. Session 1 raised this as **DF-16**: `verify:touch` proves a finger *can* complete a turn, and cannot prove that the onboarding coach's wording, timing or mimed pull-back teach anybody anything.
 
 ### Observation record
 

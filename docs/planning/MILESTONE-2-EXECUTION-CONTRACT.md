@@ -102,7 +102,18 @@ Both input defects found in Milestone 1 were invisible to the entire unit suite.
 
 > **Any new UI surface needs a browser check, not a unit test.**
 
-Browser coverage means `tools\verify-release.mjs` / `tools\verify-ai.mjs` (Playwright, real `file://`, real input) — or a new equivalent. A passing `npm test` is not evidence that a button can be clicked, that a control is reachable, or that a drag completes.
+Browser coverage means `tools\verify-release.mjs` / `tools\verify-touch.mjs` / `tools\verify-ai.mjs` (Playwright, real `file://`, real input) — or a new equivalent. A passing `npm test` is not evidence that a button can be clicked, that a control is reachable, or that a drag completes.
+
+### A browser check may not assert a wall-clock duration
+
+Added after Session 1, which produced three of these in one file and only found them because CI runs on slower hardware than the machine they were written on:
+
+- an 8-second sleep before reading the world read a pirate who was *still in the air* as `displaced 8.9px`;
+- a 1500 ms sleep before reading the camera zoom measured the **frame rate**, because the zoom lerps per frame — CI read `0.9910` against a `0.995` floor for a camera that was recovering perfectly well;
+- a travel-distance assertion thrown from a 190px platform turned a difference of 11px in the drag the game held — both drags legal, the difference being how far the camera had lerped — into 107px against 8.7px of travel.
+
+> **Wait for the condition, not for the clock.** Poll `requestAnimationFrame` *inside the page* for the state you actually want, put a generous ceiling on it, and report a timeout loudly rather than reading whatever you find. Where an assertion depends on physics, prefer a state flag the simulation owns (`hasMoved`, `hasFired`, ammunition) over a measured distance, and do not place the test where the arena's geometry is marginal.
+
 
 ### Known instrument caveats
 
@@ -126,6 +137,7 @@ Every session must run all of these and paste the results into its PR. A command
 | `npm run ai:bench` | AI is side-neutral, no stalls or forfeit spikes | exit 0, 12 matches per pairing |
 | `npm run build:release` | The single-file offline release still builds | exit 0, 1.42 MB |
 | `npm run verify:release` | Real browser, real mouse, real `file://` — 16 checks | PASS |
+| `npm run verify:touch` | Real browser, real **touch**, at a desktop **and** a phone-landscape viewport — 37 checks each. Also the four ways a browser interrupts a drag | Added in Session 1; PASS, 74 checks |
 | `npm run verify:ai` | Real browser vs the computer at all 3 difficulties — 5 checks | PASS |
 
 Additional rules:
