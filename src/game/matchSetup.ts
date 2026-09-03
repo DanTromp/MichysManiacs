@@ -46,6 +46,29 @@ export function setupForNewMatch(
   };
 }
 
+/** The label of the arena stream. Named, so it cannot silently become a different one. */
+export const ARENA_STREAM = 'arena';
+
+/**
+ * The arena stream for one rotation.
+ *
+ * This used to be `createRng(`${seed}:arena:${rotation}`)` — a seed assembled by string
+ * concatenation, which bypasses `fork()` entirely. It happened to be deterministic, which
+ * is why nothing caught it, but ADR 0008 records the rule that all randomness travels
+ * through *named injected streams*: `fork()` derives from the parent's state without
+ * advancing it, so adding a consumer can never shift an existing stream's sequence, and a
+ * concatenated seed gives up that guarantee along with any relationship to the match's
+ * other streams. Arena choice picks the gameplay geometry, so it is exactly the kind of
+ * decision the rule exists for.
+ *
+ * `tests/seeding.test.ts` guards the call site: it asserts the selection matches this
+ * derivation *and* that this derivation differs from the old concatenated one, so a revert
+ * cannot pass quietly.
+ */
+export function arenaStreamFor(seed: MatchSeed, rotation: number): Rng {
+  return createRng(seed).fork(ARENA_STREAM).fork(`rotation-${rotation}`);
+}
+
 export function resolveArenaSelection(
   selection: ArenaSelection,
   seed: MatchSeed,
@@ -55,7 +78,7 @@ export function resolveArenaSelection(
   if (selection !== 'default' && selection !== 'random') return selection;
   if (selection === 'default') return DEFAULT_ARENA_ID;
   const choices = exclude ? ARENA_IDS.filter((id) => id !== exclude) : [...ARENA_IDS];
-  return createRng(`${seed}:arena:${rotation}`).pick(choices);
+  return arenaStreamFor(seed, rotation).pick(choices);
 }
 
 export function setupForRematch(setup: MatchSetup, now = Date.now()): MatchSetup {
@@ -106,6 +129,8 @@ export interface MatchStreams {
   root: Rng;
   sim: Rng;
   ai: Rng;
+  /** Arena selection. Chooses gameplay geometry, so it gets its own named stream. */
+  arena: Rng;
 }
 
 export function createMatchStreams(setup: MatchSetup): MatchStreams {
@@ -114,5 +139,6 @@ export function createMatchStreams(setup: MatchSetup): MatchStreams {
     root,
     sim: root.fork('sim'),
     ai: root.fork(`ai-${setup.difficulty}`),
+    arena: root.fork(ARENA_STREAM),
   };
 }

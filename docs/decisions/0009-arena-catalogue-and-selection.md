@@ -1,4 +1,4 @@
-# 0008 — Arena catalogue and match selection
+# 0009 — Arena catalogue and match selection
 
 - **Status:** Accepted
 - **Date:** 2026-09-03

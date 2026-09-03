@@ -25,7 +25,7 @@ interface BenchArena {
   arena: Arena;
 }
 
-export function resolveBenchArenas(value?: string): BenchArena[] {
+export function resolveBenchArenas(value?: string, strict = false): BenchArena[] {
   const requested = value?.split(',').map((id) => id.trim()).filter(Boolean);
   const ids = requested?.length ? requested : ['two-sisters'];
   if (ids.includes('all') && ids.length > 1) {
@@ -46,7 +46,9 @@ export function resolveBenchArenas(value?: string): BenchArena[] {
       validateArena(arena);
       arenas.push({ id, arena });
     } catch (error) {
-      if (!ids.includes('all')) throw error;
+      // A silent skip is how a "9 pairings, 0 stalls" line can be reported for an arena
+      // that was never actually benched. Under --strict that is a failure, not a warning.
+      if (strict || !ids.includes('all')) throw error;
       console.warn(`Skipping invalid arena "${id}": ${(error as Error).message}`);
     }
   }
@@ -62,12 +64,13 @@ function arenaArg(args: string[]): string | undefined {
 
 export function run(args = process.argv.slice(2)): void {
   const requestedArenas = arenaArg(args);
+  const strict = args.includes('--strict');
   if (!requestedArenas) {
     console.log(
       'Arena not specified; using Two Sisters (run with --arenas=... for cross-arena)'
     );
   }
-  const arenas = resolveBenchArenas(requestedArenas);
+  const arenas = resolveBenchArenas(requestedArenas, strict);
   const positional = args.filter(
     (arg, index) =>
       arg !== '--arenas' &&
@@ -104,6 +107,7 @@ export function run(args = process.argv.slice(2)): void {
   const pairings: [Difficulty, Difficulty][] = [];
   for (const a of DIFFICULTIES) for (const b of DIFFICULTIES) pairings.push([a, b]);
   const allRefusals: string[] = [];
+  let totalStalls = 0;
 
   for (const { id, arena } of arenas) {
     for (const [a, b] of pairings) {
@@ -135,6 +139,7 @@ export function run(args = process.argv.slice(2)): void {
         dealt1 += (r.startHp[0] - r.finalHp[0]) / Math.max(1, r.turns / 2);
         allRefusals.push(...r.refusals.map((x) => `[${id}/${seed}] ${x}`));
       }
+      totalStalls += stalls;
 
       console.log(
         `${id.padEnd(14)}${`${a} vs ${b}`.padEnd(22)}${pad(w0, 7)}${pad(w1, 9)}` +
@@ -145,15 +150,55 @@ export function run(args = process.argv.slice(2)): void {
     }
   }
 
+  const totalGames = runs * pairings.length * arenas.length;
   console.log(
-    `\nTotal: ${runs * pairings.length * arenas.length} games across ${arenas.length} ` +
+    `\nTotal: ${totalGames} games across ${arenas.length} ` +
       `${arenas.length === 1 ? 'arena' : 'arenas'} × ${DIFFICULTIES.length} difficulties`
   );
   if (allRefusals.length > 0) {
     console.log(`\n${allRefusals.length} REFUSED action(s) — the AI asked for something illegal:`);
     for (const refusal of [...new Set(allRefusals)].slice(0, 5)) console.log(`  ${refusal}`);
   }
-  console.log('');
+
+  // Fail closed. This used to PRINT stalls and refusals and then exit 0, so a run with a
+  // stalled match reported "exit 0" and was quoted as evidence that the AI completes
+  // matches. A stall is an AI that cannot finish a turn; a refusal is an AI asking for an
+  // illegal action. Neither is ever acceptable, on any arena.
+  const failures: string[] = [];
+  if (totalStalls > 0) {
+    failures.push(`${totalStalls} stalled match(es) — the AI failed to complete a turn`);
+  }
+  if (allRefusals.length > 0) {
+    failures.push(`${allRefusals.length} refused action(s) — the AI asked for something illegal`);
+  }
+  if (strict) {
+    // Population floor, and proof that every arena in the catalogue was actually benched
+    // rather than skipped. Without this, an arena that failed `validateArena()` could
+    // vanish from the run and the summary line would still read as a clean sweep.
+    const benched = arenas.map((a) => a.id);
+    const missing = ARENA_IDS.filter((id) => !benched.includes(id));
+    if (missing.length > 0) {
+      failures.push(`--strict: these arenas were not benched: ${missing.join(', ')}`);
+    }
+    if (totalGames < ARENA_IDS.length * pairings.length) {
+      failures.push(
+        `--strict: only ${totalGames} games played, expected at least ` +
+          `${ARENA_IDS.length * pairings.length} (every arena × every pairing)`
+      );
+    }
+  }
+  if (failures.length > 0) {
+    console.error(`\nAI BENCH FAILED:`);
+    for (const failure of failures) console.error(`  - ${failure}`);
+    console.error('');
+    process.exitCode = 1;
+    return;
+  }
+  console.log(
+    strict
+      ? `\nAI BENCH: PASS — ${arenas.length} arena(s), ${totalGames} games, 0 stalls, 0 refusals\n`
+      : ''
+  );
 }
 
 if (!process.env.VITEST) {

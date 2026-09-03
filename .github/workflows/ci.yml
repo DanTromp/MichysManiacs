@@ -36,6 +36,13 @@ jobs:
       - name: Test
         run: npm test
 
+      # The AI across EVERY arena, failing closed on stalls, refused actions, or an arena
+      # that silently did not get benched. Session 4's acceptance criterion is "AI completes
+      # matches on all arenas"; before this ran here, the default bench covered Two Sisters
+      # only and the all-arena matrix depended on someone remembering `--arenas=all`.
+      - name: Benchmark the AI on every arena
+        run: npm run ai:bench:all
+
       # `build:release` is what the player actually receives, and it has its own verifier
       # baked in (single file, classic script, nothing fetched at runtime). Building it
       # here is what stops a merge from silently breaking distribution.
@@ -58,6 +65,12 @@ jobs:
 
       - name: Play the release from file:// in a real browser
         run: npm run verify:release
+
+      # Arena selection, rematch and Random rotation, driven through the real menu and
+      # game-over buttons. It shares the build-provenance gate with the other three, so a
+      # stale artifact stops it before a browser is launched.
+      - name: Check arena selection, rematch and rotation in a real browser
+        run: npm run verify:arenas
 
       # The same artifact, driven by a FINGER, at a desktop viewport and at a
       # phone-landscape one. Nothing in this project dispatched a touch event before
