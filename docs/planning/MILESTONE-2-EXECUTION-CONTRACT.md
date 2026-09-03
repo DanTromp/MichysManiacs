@@ -104,6 +104,13 @@ Both input defects found in Milestone 1 were invisible to the entire unit suite.
 
 Browser coverage means `tools\verify-release.mjs` / `tools\verify-ai.mjs` (Playwright, real `file://`, real input) — or a new equivalent. A passing `npm test` is not evidence that a button can be clicked, that a control is reachable, or that a drag completes.
 
+### Known instrument caveats
+
+Two standing caveats, verified at `feebe57` and detailed in `MILESTONE-2-BASELINE.md` §11:
+
+- **Never cite the Stage 0 gate's parity figure as predictor parity.** `tools\stage0\harness.mjs` never imports `src\core\ballistics.ts` — it compares itself to its own inline predictor. ADR 0005 documents this; `tests\predictor-parity.test.ts` supersedes it and is the figure to cite.
+- **The feel bench is partly arena-coupled (DF-11).** Its blast and damage figures are read off emitted simulation events and are trustworthy. Its arena-geometry figures restate `GROUND_TOP = 440` with no link to `src\game\arena.ts`, and the tidal-wave bench alone uses the real `createArena()`. Session 4 must resolve this before adding arenas; Session 2 must confirm which figures its gate actually covers.
+
 ---
 
 ## 6. Required validation commands

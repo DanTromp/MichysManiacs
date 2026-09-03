@@ -35,7 +35,7 @@ Status values: **Pending** · **In progress** · **Blocked** · **In review** ·
 
 | # | Session | Status | Commit / branch | Validation evidence | Unresolved blockers | Deferred findings raised |
 | --- | --- | --- | --- | --- | --- | --- |
-| 0 | Planning & baseline | **Complete** | `dantromp-docs-milestone-2-planning` | All 8 commands pass at `feebe57`; both browser suites PASS | None | See table below (10 raised) |
+| 0 | Planning & baseline | **Complete** | `dantromp-docs-milestone-2-planning` | All 8 commands pass at `feebe57`; both browser suites PASS | None | See table below (11 raised) |
 | 1 | The first five minutes | **Pending** | — | — | — | — |
 | 2 | Make the sling delightful | **Pending** | — | — | — | — |
 | 3 | Match rhythm, fairness, and rematches | **Pending** | — | — | — | — |
@@ -82,6 +82,8 @@ Status values: **Pending** · **In progress** · **Blocked** · **In review** ·
 **Guardrails:** presentation may consume simulation events but must not change damage, trajectories, settling, or gameplay RNG. Camera shake and flashes need reduced-motion/intensity settings (none exist today). Avoid long non-interactive animations.
 
 **Seam available:** the `SimEvent` union (`explosion`, `damage`, `death`, `launch`, `place`, `shove`, `settle`, `wave`, `phase`, `gameOver`) is already drained one-way by `ArenaScene.consumeEvents()`.
+
+**Gate caveat — read DF-11 before relying on "feel-bench numbers remain unchanged".** The bench is partly arena-coupled and partly not. Confirm the specific figures you gate on trace either to `src\config\tuning.ts` or to an emitted simulation event; the blast and damage figures do (they are read off `explosion` and `damage` events), the arena-geometry-dependent ones may not.
 </details>
 
 <details>
@@ -113,6 +115,8 @@ Status values: **Pending** · **In progress** · **Blocked** · **In review** ·
 **Guardrails:** do not copy Nitrome layouts. Keep terrain static and axis-aligned for predictor parity. No arena-specific rule exceptions — differences come from data and geometry. Keep `Two Sisters` as the balanced reference. New arenas: **Powder Run** (tight lanes, barrel chains) and **Crow's Perch** (vertical routes, exposed high ground, meaningful Tidal Wave safety).
 
 **Seam available and confirmed:** `Simulation({ arena })` already accepts an injected arena and calls `validateArena()`. This is a low-risk extension.
+
+**Blocking prerequisite — DF-11.** Resolve the feel bench's arena coupling **before** adding arenas. `tools\feel.ts:30` restates `GROUND_TOP = 440` (the Two Sisters ledge top, `src\game\arena.ts:54` / `:62`) with no shared symbol, and the tidal-wave bench uses the real `createArena()` (line 333) while the other benches use a synthetic range. Add arenas without fixing this and feel-bench output becomes partly meaningless while still reporting green.
 </details>
 
 <details>
@@ -182,6 +186,9 @@ Append one row per decision. Never rewrite history — supersede instead.
 | 2026-09-03 | 0 | Session 1 must build the **player-intent boundary**; it is confirmed absent, not merely undocumented | Input is inline in `ArenaScene.bindInput()`; making the work additive avoids an `ArenaScene` rewrite | — |
 | 2026-09-03 | 0 | Do **not** rank Normal vs Hard from the current AI bench | n=12 per pairing gives 12–12 across both orientations; that is noise, not a signal | — |
 | 2026-09-03 | 0 | Keep the desktop single-file release as a first-class target through Milestone 2 | It is the shipped distribution and CI already guards it (asserts `release/` contains exactly one file) | — |
+| 2026-09-03 | 0 | Record the feel bench as **two halves with opposite risk profiles**, not one hedge | The blast/damage figures are read off emitted simulation events, which is stronger than importing constants; the arena-geometry figures restate `440` with no shared symbol. Blending them into a single "partly audited" note hid an actionable defect behind an unquantified suspicion | — |
+| 2026-09-03 | 0 | **Session 4 must resolve DF-11 before adding arenas**; Session 2 must confirm which feel figures its gate covers | The tidal-wave bench uses the real `createArena()` while the others use a synthetic range, so new arenas would move some feel figures and not others with nothing failing | — |
+| 2026-09-03 | 0 | The Stage 0 gate's parity figure may **never** be cited as predictor parity | `tools\stage0\harness.mjs` compares itself to its own inline predictor and never imports `src\core\ballistics.ts`; ADR 0005 documents this and `tests\predictor-parity.test.ts` supersedes it | — |
 
 ---
 
@@ -201,8 +208,9 @@ Discovered during baseline. **None were fixed** — the baseline changed no prod
 | DF-08 | No reduced-motion or shake-intensity option; camera shake fires unconditionally on wave start and on every explosion | `src\scenes\ArenaScene.ts` | Session 2 | P1 |
 | DF-09 | Audio context is resumed only inside `unlock()`. A context suspended by tab backgrounding is never resumed | `src\audio\sfx.ts` | Session 7 | P2 |
 | DF-10 | No persistence layer of any kind (no `localStorage` / `sessionStorage` / IndexedDB); `lastSetup` is a module-scope variable. Deliberate for `file://`, but the mobile gate requires a storage abstraction | `src\scenes\MenuScene.ts` | Session 7 | P2 |
+| DF-11 | **Feel bench is partly arena-coupled and partly not.** `tools\feel.ts:30` declares `const GROUND_TOP = 440`, duplicating the Two Sisters rock-ledge top at `src\game\arena.ts:54` and `:62` with **no shared symbol** binding them. The weapon, boulder-shove and barrel-chain benches build synthetic arenas from it (lines 39, 259; used at 52, 225, 286), but the **tidal-wave bench uses the real `createArena()`** (line 333). Adding arenas can therefore move some feel figures and not others, with nothing failing. Not a silent-pass defect today — the synthetic range is intentional — but the "matches the shipped ledge height" intent is undocumented and unenforced | `tools\feel.ts:30`, `:39`, `:259`, `:333`; `src\game\arena.ts:54`, `:62` | **Session 4** (resolve before adding arenas); **Session 2** (confirm which figures its gate covers) | P1 |
 
-**Audit-hygiene item (not product code):** `npm run feel` was only **partly** audited for the Milestone 1 defect class in which the bench re-declared tuning constants as literals. `tools\feel.ts` does import `MATERIALS`, `SLING`, `UNIT`, `WEAPONS`, `WEAPON_ORDER` and `WORLD` from `src\config\tuning`, but **not** `BLAST` or `PHYSICS`. Before any session cites feel-bench output as a regression gate, confirm the specific figures it depends on trace back to tuning. — *Owner: whichever session first relies on feel-bench as a gate.*
+**Audit-hygiene item (not product code):** the Stage 0 gate does **not** validate the shipped predictor. `tools\stage0\harness.mjs` never imports `src\core\ballistics.ts`; it restates gravity constants locally (lines 20–21, 37) and integrates its own inline predicted trajectory (lines 445–461), so its parity figure compares the harness to itself. This is documented in `docs\decisions\0005-predictor-resting-contact.md` (lines 153–157) and superseded by `tests\predictor-parity.test.ts`, which imports the real `predictTrajectory`. **No session may quote the Stage 0 figure as predictor parity — cite the parity test.** — *Owner: all sessions, standing.*
 
 ---
 
