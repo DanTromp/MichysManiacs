@@ -401,27 +401,31 @@ Browser suites at the Phase 4C boundary exercised the unchanged default Two Sist
 - Rematch retained Crow's Perch and its named intent.
 - Next Arena changed Crow's Perch to Powder Run for explicit seed `arena-flow`, recorded `arenaSelection: random`, and incremented rotation to 1.
 - New Match after that rotated match kept Random as the menu default; replay resolved deterministically to Crow's Perch at rotation 0.
-- **9/9 checks passed with no console errors.**
+- **11/11 checks passed with no console errors.**
 
-| Phase 4D / final Session 4 gate | Result |
+| Session 4 gate, re-run after rebase and remediation | Result |
 | --- | --- |
 | `npm run typecheck` | **exit 0** |
-| `npm test` | **exit 0 — 324 tests / 18 files** |
+| `npm test` | **exit 0 — 352 tests / 19 files** |
 | `npm run feel` | **exit 0 — every Phase 4A figure unchanged** |
-| `npm run ai:bench -- --arenas=all` | **exit 0 — 324 games, 0 stalls; every Phase 4C deterministic row unchanged** |
-| `npm run build:release` | **exit 0 — 1.44 MB single-file release** |
-| `npm run verify:release` | **19/19 PASS** |
-| `npm run verify:arenas` | **9/9 PASS — compatibility default, post-match Random promotion, named selection/persistence, rematch, rotation and identity propagation** |
+| `npm run ai:bench:all` | **exit 0 — 324 games across 3 arenas, 0 stalls, 0 refusals**; fails closed, and runs in CI |
+| `npm run build:release` | **exit 0 — 1.44 MB single-file release, provenance over 31 production inputs** |
+| `npm run verify:release` | **21/21 PASS** |
+| `npm run verify:arenas` | **11/11 PASS** — provenance-gated, real game-over, condition waits, rotation asserted, control included |
 | `npm run verify:touch` | **78/78 PASS across 2 viewports** |
 | `npm run verify:ai` | **5/5 PASS** |
 | `git diff --check` | **exit 0** |
 | `git diff -- src/config/tuning.ts` | **empty — no tuning/weapon changes** |
 
+Browser: Microsoft Edge **152.0.4191.53**. **CI green** on Linux + bundled Chromium.
+
+**The pre-rebase figures this table used to carry are void.** It previously recorded `324 tests / 18 files`, a non-strict `ai:bench -- --arenas=all`, `verify:release 19/19` and `verify:arenas 9/9`. Those runs predate both the rebase onto merged Session 3 and the build-provenance gate, so they carry the DF-18 stale-artifact caveat and cannot be cited.
+
 **Durable decision:** [0009 — Arena catalogue and match selection](../decisions/0009-arena-catalogue-and-selection.md) records catalogue ownership, defensive copies, selection intent, seeded Random resolution, rematch retention and rotation semantics.
 
 **Human-playtest boundary:** automated evidence still cannot establish whether Powder Run's continuous lane feels sufficiently tight, whether its chains or Boulder dominate human play, whether Crow's Perch's summit leap feels rewarding, or whether Crow's 9–3 Normal/Normal sample indicates practical opener bias. These are playtest uncertainties, not automated gate failures.
 
-**Session 4 completion verdict:** all four phases and acceptance criteria are green. Existing deterministic baselines, release behavior and tuning remain unchanged outside the intended arena catalogue and selection flow.
+**Session 4 completion verdict:** the **objective** gate is met — AC3 and AC4 are proven, the architecture holds, and every validation command passes locally and in CI. **AC1 and AC2 are not met and are not claimed**: they are judgements about how the arenas play, and the structural proxies in `tests/arena.test.ts`, though real, are not the criterion. Session 4 is **not complete** until the standing playtest (DF-16) settles them or they are explicitly deferred by a product decision.
 </details>
 
 <details>
@@ -556,7 +560,8 @@ DF-01 to DF-11 were discovered during the baseline, which changed no product cod
 | DF-15 | **The instructions screen is still laid out at fixed pixel offsets for 960×540** and was only checked by eye at that size. Its two `inset()` boxes and the weapon table assume the full stage; the `wordWrap` width added in Session 1 for `TURN_RULE.sentence` is the only responsive measurement on the screen | `src\scenes\InstructionsScene.ts` | Session 7 | P2 |
 | DF-16 | **No playtest has been conducted, and automation cannot substitute.** `verify:touch` proves a finger *can* complete a turn; it cannot prove the coach's wording, timing or the mimed pull-back actually teach anybody. The roadmap requires at least three observed playtests after Sessions 1–3 | `docs\planning\MILESTONE-2-STATUS.md` § Playtest evidence | Sessions 1–3 (standing) | P1 |
 | DF-17 | **`Simulation` stores a PRNG stream it never draws from.** `this.rng = opts.rng` at `src\game\simulation.ts:227` is the only reference to it in the class; no simulation code path consumes randomness. **Resolved as an accepted dormant seam — see [ADR 0008](../decisions/0008-simulation-randomness.md).** The core rules are input-deterministic by design and stay that way; no randomness was invented to justify the stream. A seed reproduces the **AI** and the **presentation**, not hot-seat outcomes, and the overstated claims in `README.md` and `ArenaScene` were corrected. **Activation point: Session 5 treasure spawning**, the first simulation-owned random mechanic. Standing rule: no session may cite "same seed reproduces the same hot-seat match" as evidence that seeding works — that assertion cannot fail today | `src\game\simulation.ts:178`, `docs\decisions\0008-simulation-randomness.md` | Session 5 | P2 |
-| DF-18 | ~~**A failed build leaves the previous release artifact in place, and the browser suites verify it.**~~ **CLOSED (Session 3).** Found while falsifying a Session 3 guard: `build:release` exited non-zero on a `TS6133`, `PirateGame.html` was never rewritten, and `verify:release` reported **21/21 PASS** against the stale file for code that did not compile. All three verifiers now share one provenance gate (`tools\release-provenance.mjs`): `build:release` stamps a SHA-256 fingerprint of every production input into the artifact, and each verifier recomputes it and **refuses to launch a browser** on a mismatch, missing stamp, malformed stamp, or version change. Content hashes, not mtimes, because timestamps do not survive ZIP extraction or `git checkout`. Shown failing on all three verifiers, including a re-run of the original failed-build scenario | `tools\release-provenance.mjs`, `tools\build-release.mjs`, all three `tools\verify-*.mjs` | Session 3 | P1 |
+| DF-19 | **`tests/predictor-parity.test.ts` does not sweep the new arenas.** It runs against the default Two Sisters (`:21-23`) and a synthetic parity arena (`:137-158`). Powder Run and Crow's Perch terrain *is* static and axis-aligned, so predictor parity should hold — but "should hold" is an argument, not a measurement, and predictor parity is a protected foundation that a session adding arenas is exactly the wrong moment to stop measuring. A parity sweep over `ARENA_IDS` would close it. Recorded rather than fixed: Session 4's remit was arena variety, and the review that found this classified it Moderate, not blocking | `tests\predictor-parity.test.ts:21`, `:137` | Session 6 | P2 |
+| DF-18 | ~~**A failed build leaves the previous release artifact in place, and the browser suites verify it.**~~ **CLOSED (Session 3, extended in Session 4).** Found while falsifying a Session 3 guard: `build:release` exited non-zero on a `TS6133`, `PirateGame.html` was never rewritten, and `verify:release` reported **21/21 PASS** against the stale file for code that did not compile. All **four** verifiers now share one provenance gate (`tools\release-provenance.mjs`): `build:release` stamps a SHA-256 fingerprint of every production input into the artifact, and each verifier recomputes it and **refuses to launch a browser** on a mismatch, missing stamp, malformed stamp, or version change. Content hashes, not mtimes, because timestamps do not survive ZIP extraction or `git checkout`. Shown failing on all three original verifiers, including a re-run of the failed-build scenario; Session 4 added `verify:arenas`, which had shipped without the gate | `tools\release-provenance.mjs`, `tools\build-release.mjs`, all four `tools\verify-*.mjs` | Session 3 | P1 |
 
 **Audit-hygiene item (not product code):** the Stage 0 gate does **not** validate the shipped predictor. `tools\stage0\harness.mjs` never imports `src\core\ballistics.ts`; it restates gravity constants locally (lines 20–21, 37) and integrates its own inline predicted trajectory (lines 445–461), so its parity figure compares the harness to itself. This is documented in `docs\decisions\0005-predictor-resting-contact.md` (lines 153–157) and superseded by `tests\predictor-parity.test.ts`, which imports the real `predictTrajectory`. **No session may quote the Stage 0 figure as predictor parity — cite the parity test.** — *Owner: all sessions, standing.*
 

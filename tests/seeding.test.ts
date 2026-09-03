@@ -221,6 +221,12 @@ describe('arena selection uses a named stream, not an ad-hoc seed', () => {
   });
 
   it('picks the arena through that stream, across seeds and rotations', () => {
+    // Honest note on where this test's weight actually sits. `resolveArenaSelection` calls
+    // `arenaStreamFor` internally, so the equality below is close to a tautology — it
+    // pins the call site to the helper, which is worth something, but it would survive
+    // both being changed together. The load-bearing assertion is the disagreement count:
+    // it compares the shipped derivation against the concatenated-seed one that used to be
+    // here, and a revert collapses it to zero.
     const seeds = ['alpha', 'bravo', 'charlie', 42, 7];
     for (const seed of seeds) {
       for (const rotation of [0, 1, 2, 3]) {
@@ -229,8 +235,6 @@ describe('arena selection uses a named stream, not an ad-hoc seed', () => {
         );
       }
     }
-    // Over 20 seed/rotation pairs the two derivations must disagree somewhere; if the
-    // implementation reverted to the concatenated seed this is what would catch it.
     const disagreements = seeds.flatMap((seed) =>
       [0, 1, 2, 3].map(
         (rotation) =>

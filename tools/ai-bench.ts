@@ -175,6 +175,15 @@ export function run(args = process.argv.slice(2)): void {
     // Population floor, and proof that every arena in the catalogue was actually benched
     // rather than skipped. Without this, an arena that failed `validateArena()` could
     // vanish from the run and the summary line would still read as a clean sweep.
+    //
+    // A review raised the `0 < 0` case — an empty catalogue would make both the game count
+    // and the expectation zero, and the floor would not fire. It is not reachable:
+    // `ARENA_IDS` is a `const` tuple, so its length is known at compile time and
+    // `ARENA_IDS.length === 0` is a type error rather than a runtime possibility. The
+    // runtime-reachable version of that worry is an empty `arenas`, which is checked.
+    if (arenas.length === 0) {
+      failures.push('--strict: no arenas were benched, so this run proved nothing');
+    }
     const benched = arenas.map((a) => a.id);
     const missing = ARENA_IDS.filter((id) => !benched.includes(id));
     if (missing.length > 0) {
