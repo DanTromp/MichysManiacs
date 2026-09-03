@@ -19,6 +19,8 @@ export type SfxName =
   | 'splash'
   | 'hit'
   | 'death'
+  | 'shove'
+  | 'settle'
   | 'wave'
   | 'turn'
   | 'click'
@@ -179,6 +181,14 @@ export class Sfx {
 
       case 'hit':
         this.tone('triangle', 420, 190, 0.1, 0.004, 0.1);
+        break;
+
+      case 'shove':
+        this.tone('square', 280, 140, 0.12, 0.005, 0.18);
+        break;
+
+      case 'settle':
+        this.tone('sine', 260, 100, 0.07, 0.003, 0.12);
         break;
 
       case 'death':
