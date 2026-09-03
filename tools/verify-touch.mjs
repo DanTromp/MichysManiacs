@@ -66,10 +66,12 @@ const MARGINS = {
   aimingZoomBelow: 0.99,
   /** Above this after a cancel, the camera has demonstrably come back. */
   restoredZoomAbove: 0.995,
+  /** The drag the GAME held at release. Well clear of `SLING.deadZonePx` = 10. */
+  minDragLenPx: 45,
   /** A move that displaced the pirate by less than this did not happen. */
   minMovePx: 25,
   /** Minimum checks per viewport. An empty run must never look like a clean one. */
-  minChecksPerViewport: 34,
+  minChecksPerViewport: 35,
 };
 
 /** `HUD.weaponBar.centreFromBottom` — the weapon bar's centre line, from the bottom. */
@@ -192,6 +194,7 @@ async function runViewport(viewport) {
    * `end` is 'touchEnd' for a real release and 'touchCancel' for an interruption.
    */
   async function dragView(from, to, { end = 'touchEnd', holdMs = 380, steps = 14 } = {}) {
+    await countMoves();
     const a = await toPage(from.x, from.y);
     const b = await toPage(to.x, to.y);
     await send('touchStart', point(a.x, a.y));
@@ -241,11 +244,40 @@ async function runViewport(viewport) {
   const readAim = () =>
     page.evaluate(() => {
       const scene = window.__game.scene.getScene('arena');
+      const u = scene.sim.activeUnit;
+      const drag = scene.drag;
       return {
-        dragging: Boolean(scene.drag),
-        mode: scene.drag ? scene.drag.mode : null,
+        dragging: Boolean(drag),
+        mode: drag ? drag.mode : null,
         zoom: scene.cameras.main.zoom,
+        // The drag vector the GAME is holding, in world units. This is what
+        // `performMove` will be handed, so it is the thing worth reporting: "the pirate
+        // did not move far" and "the game never received the drag" look identical from
+        // the outside, and they need different fixes.
+        dragLen:
+          drag && u
+            ? Math.hypot(
+                drag.pointer.x - u.body.position.x,
+                drag.pointer.y - u.body.position.y
+              )
+            : 0,
+        moves: window.__moveCount ?? 0,
       };
+    });
+
+  /** Count the `pointermove` events the scene actually receives. Additive, read-only. */
+  const countMoves = () =>
+    page.evaluate(() => {
+      const scene = window.__game.scene.getScene('arena');
+      if (window.__moveHooked) {
+        window.__moveCount = 0;
+        return;
+      }
+      window.__moveHooked = true;
+      window.__moveCount = 0;
+      scene.input.on('pointermove', () => {
+        window.__moveCount++;
+      });
     });
 
   /** A living unit of a team, in VIEW-space coordinates. */
@@ -483,7 +515,16 @@ async function runViewport(viewport) {
   // Drag back and down: a real slingshot pull. 66x24 in VIEW units is the same gesture
   // the mouse suite uses, and is comfortably beyond `INPUT.tapSlopPx`.
   const held = await dragView(from.view, { x: from.view.x - 66, y: from.view.y + 24 });
-  console.log(`       zoom while dragging: ${held.zoom.toFixed(4)} (mode ${held.mode})`);
+  console.log(
+    `       at release the game held a ${held.dragLen.toFixed(1)}px drag (mode ${held.mode}), ` +
+      `after ${held.moves} pointermove events, zoom ${held.zoom.toFixed(4)}`
+  );
+  note(
+    'the touch drag reached the game as a real drag',
+    held.dragging === true && held.dragLen > MARGINS.minDragLenPx,
+    `dragLen ${held.dragLen.toFixed(1)}px (floor ${MARGINS.minDragLenPx}, dead zone 10), ` +
+      `${held.moves} pointermove events for ${14} dispatched touchMoves`
+  );
   await shot('02-touch-drag');
   const afterMove = await waitSettled();
   const moved = Math.hypot(
