@@ -415,9 +415,9 @@ async function runViewport(viewport) {
 
   // ---------------------------------------------------------------- menu, by touch
 
-  await tapView(480 + 236 / 2 + 6, 194); // "Hot seat"
+  await tapView(480 + 236 / 2 + 6, 146); // "Hot seat"
   await page.waitForTimeout(200);
-  await tapView(480, 318); // "Play"
+  await tapView(480, 336); // "Play"
   // Poll for the arena rather than sleeping. A fixed sleep here would make "did touch
   // reach the menu?" a question about how fast the runner boots Phaser.
   {

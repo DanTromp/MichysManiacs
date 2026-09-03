@@ -2,7 +2,10 @@ import { describe, expect, it } from 'vitest';
 import {
   createMatchStreams,
   generatedSeed,
+  menuSelectionAfterCompletedMatch,
+  resolveArenaSelection,
   resolveMatchSeed,
+  setupForNextArena,
   setupForNewMatch,
   setupForRematch,
   startingTeam,
@@ -14,6 +17,51 @@ const choice = { mode: 'hotseat' as const, difficulty: 'normal' as const, hotsea
 const draws = (rng: { next(): number }, n = 8): number[] => Array.from({ length: n }, () => rng.next());
 
 describe('match seed policy', () => {
+  it('defaults to Two Sisters and preserves the arena on rematch', () => {
+    const implicit = setupForNewMatch(choice, '', 10);
+    const explicit = setupForNewMatch({ ...choice, arenaId: 'two-sisters' }, '', 10);
+
+    expect(implicit.arenaId).toBe('two-sisters');
+    expect(explicit).toEqual(implicit);
+    expect(setupForRematch(explicit, 11).arenaId).toBe('two-sisters');
+    expect(setupForRematch(explicit, 11).arenaSelection).toBe('default');
+  });
+
+  it('resolves Random deterministically from the match seed', () => {
+    const first = setupForNewMatch({ ...choice, arenaSelection: 'random' }, '?seed=arena-seed', 1);
+    const second = setupForNewMatch({ ...choice, arenaSelection: 'random' }, '?seed=arena-seed', 999);
+
+    expect(first.arenaSelection).toBe('random');
+    expect(first.arenaId).toBe(second.arenaId);
+    expect(resolveArenaSelection('random', 'arena-seed', 0)).toBe(first.arenaId);
+  });
+
+  it('keeps named intent but promotes implicit completed matches to Random in the menu', () => {
+    const implicit = setupForNewMatch(choice, '', 10);
+    const named = setupForNewMatch({ ...choice, arenaSelection: 'powder-run' }, '', 10);
+
+    expect(menuSelectionAfterCompletedMatch(implicit)).toBe('random');
+    expect(menuSelectionAfterCompletedMatch(named)).toBe('powder-run');
+  });
+
+  it('retains the current arena on rematch and rotates on Next Arena', () => {
+    const first = setupForNewMatch(
+      { ...choice, arenaSelection: 'crows-perch' },
+      '?seed=rotation-seed',
+      10
+    );
+    const rematch = setupForRematch(first, 11);
+    const next = setupForNextArena(first, 11);
+    const replayed = setupForNextArena(first, 999);
+
+    expect(rematch.arenaId).toBe('crows-perch');
+    expect(rematch.arenaSelection).toBe('crows-perch');
+    expect(next.arenaSelection).toBe('random');
+    expect(next.arenaId).not.toBe(first.arenaId);
+    expect(next.arenaId).toBe(replayed.arenaId);
+    expect(next.arenaRotation).toBe(first.arenaRotation + 1);
+  });
+
   it('generates ordinary match seeds from the current time instead of a fixed seed', () => {
     expect(generatedSeed(123456)).toBe(123456);
     expect(setupForNewMatch(choice, '', 123456).seed).toBe(123456);

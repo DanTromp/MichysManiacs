@@ -39,10 +39,10 @@ const ONLY = process.env.AI_ONLY ? process.env.AI_ONLY.split(',') : null;
 
 /** Menu geometry, in the same 960x540 logical space the menu is composed in. */
 const MENU = {
-  vsComputer: { x: 480 - (236 / 2 + 6), y: 194 },
-  hotSeat: { x: 480 + (236 / 2 + 6), y: 194 },
-  difficulty: { xs: [356, 480, 604], y: 254 },
-  play: { x: 480, y: 318 },
+  vsComputer: { x: 480 - (236 / 2 + 6), y: 146 },
+  hotSeat: { x: 480 + (236 / 2 + 6), y: 146 },
+  difficulty: { xs: [356, 480, 604], y: 204 },
+  play: { x: 480, y: 336 },
 };
 
 let browser;

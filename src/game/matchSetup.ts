@@ -1,8 +1,10 @@
 import type { Difficulty, GameMode } from '../config/tuning';
 import { createRng, type Rng } from '../core/rng';
+import { ARENA_IDS, DEFAULT_ARENA_ID, type ArenaId } from './arenas';
 
 export type MatchSeed = string | number;
 export type TeamId = 0 | 1;
+export type ArenaSelection = 'default' | 'random' | ArenaId;
 
 export interface MatchSetup {
   mode: GameMode;
@@ -10,6 +12,9 @@ export interface MatchSetup {
   seed: MatchSeed;
   explicitSeed: boolean;
   hotseatStartingTeam: TeamId;
+  arenaId: ArenaId;
+  arenaSelection: ArenaSelection;
+  arenaRotation: number;
 }
 
 export function generatedSeed(now = Date.now()): number {
@@ -22,17 +27,35 @@ export function resolveMatchSeed(query: string): string | null {
 }
 
 export function setupForNewMatch(
-  choice: Pick<MatchSetup, 'mode' | 'difficulty' | 'hotseatStartingTeam'>,
+  choice: Pick<MatchSetup, 'mode' | 'difficulty' | 'hotseatStartingTeam'> &
+    Partial<Pick<MatchSetup, 'arenaId' | 'arenaSelection'>>,
   query: string,
   now = Date.now()
 ): MatchSetup {
   const explicit = resolveMatchSeed(query);
+  const seed = explicit ?? generatedSeed(now);
+  const arenaSelection = choice.arenaSelection ?? 'default';
   return {
     ...choice,
-    seed: explicit ?? generatedSeed(now),
+    seed,
     explicitSeed: explicit !== null,
     hotseatStartingTeam: choice.mode === 'hotseat' ? choice.hotseatStartingTeam : 0,
+    arenaId: choice.arenaId ?? resolveArenaSelection(arenaSelection, seed, 0),
+    arenaSelection,
+    arenaRotation: 0,
   };
+}
+
+export function resolveArenaSelection(
+  selection: ArenaSelection,
+  seed: MatchSeed,
+  rotation: number,
+  exclude?: ArenaId
+): ArenaId {
+  if (selection !== 'default' && selection !== 'random') return selection;
+  if (selection === 'default') return DEFAULT_ARENA_ID;
+  const choices = exclude ? ARENA_IDS.filter((id) => id !== exclude) : [...ARENA_IDS];
+  return createRng(`${seed}:arena:${rotation}`).pick(choices);
 }
 
 export function setupForRematch(setup: MatchSetup, now = Date.now()): MatchSetup {
@@ -42,6 +65,24 @@ export function setupForRematch(setup: MatchSetup, now = Date.now()): MatchSetup
     hotseatStartingTeam:
       setup.mode === 'hotseat' ? ((setup.hotseatStartingTeam === 0 ? 1 : 0) as TeamId) : 0,
   };
+}
+
+export function setupForNextArena(setup: MatchSetup, now = Date.now()): MatchSetup {
+  const seed = setup.explicitSeed ? setup.seed : generatedSeed(now);
+  const arenaRotation = setup.arenaRotation + 1;
+  return {
+    ...setup,
+    seed,
+    arenaId: resolveArenaSelection('random', seed, arenaRotation, setup.arenaId),
+    arenaSelection: 'random',
+    arenaRotation,
+    hotseatStartingTeam:
+      setup.mode === 'hotseat' ? ((setup.hotseatStartingTeam === 0 ? 1 : 0) as TeamId) : 0,
+  };
+}
+
+export function menuSelectionAfterCompletedMatch(setup: MatchSetup): ArenaSelection {
+  return setup.arenaSelection === 'default' ? 'random' : setup.arenaSelection;
 }
 
 export function startingTeam(setup: MatchSetup): TeamId {

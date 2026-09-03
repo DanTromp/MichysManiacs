@@ -12,6 +12,7 @@ import { Simulation } from '../../src/game/simulation';
 import { AiBrain, AiDriver } from '../../src/game/ai';
 import { createRng } from '../../src/core/rng';
 import { FIXED_DT_MS, type Difficulty } from '../../src/config/tuning';
+import type { Arena } from '../../src/game/arena';
 import { Matter } from './matter';
 
 export interface MatchResult {
@@ -37,6 +38,8 @@ export interface MatchResult {
 
 export interface MatchOptions {
   maxTurns?: number;
+  arena?: Arena;
+  startingTeam?: number;
 }
 
 export function playMatch(
@@ -47,7 +50,12 @@ export function playMatch(
 ): MatchResult {
   const maxTurns = opts.maxTurns ?? 80;
   const rng = createRng(seed);
-  const sim = new Simulation({ matter: Matter, rng: rng.fork('sim') });
+  const sim = new Simulation({
+    matter: Matter,
+    rng: rng.fork('sim'),
+    arena: opts.arena,
+    startingTeam: opts.startingTeam,
+  });
   const drivers = [
     new AiDriver(new AiBrain(a, rng.fork('ai0')), sim, 0),
     new AiDriver(new AiBrain(b, rng.fork('ai1')), sim, 1),
