@@ -191,6 +191,14 @@ if (before.units !== 4) throw new Error(`expected 4 units, got ${before.units}`)
  * So each button is clicked at its centre AND a quarter of its hit width either side, and
  * all three must arm the same weapon. Under the centred convention the right-hand sample
  * is a clear ~26px outside the button, so the check fails by a real distance.
+ *
+ * SESSION 1 NOTE. Tapping an already-armed weapon now puts it away again — the on-screen
+ * equivalent of the Space hotkey, which was the only way back to moving and therefore a
+ * dead end on a touchscreen. That made three consecutive clicks on the same button read
+ * arm / DISARM / arm, and this check reported the middle one as a miss. The fix is to
+ * clear the presentation-level `armed` flag between samples so every click is an arming
+ * click; the discriminator is untouched — the question is still "which button answers a
+ * real mouse click at x", and a 56px displacement still answers with the neighbour.
  */
 const buttonGeometry = await page.evaluate(() => {
   const arena = window.__game.scene.getScene('arena');
@@ -216,13 +224,24 @@ for (const b of buttonGeometry) {
     ['right', b.offset],
     ['left', -b.offset],
   ]) {
+    // Start every sample disarmed, so the click under test is unambiguously an ARM and
+    // never a toggle-off of the weapon the previous sample armed.
+    await page.evaluate(() => {
+      window.__game.scene.getScene('arena').armed = false;
+    });
     await clickView(b.x + dx, b.y);
     await page.waitForTimeout(140);
     const armed = await page.evaluate(() => {
       const a = window.__game.scene.getScene('arena');
       return { weapon: a.weapon, armed: a.armed };
     });
-    samples.push({ label, dx, got: armed.weapon, ok: armed.armed && armed.weapon === b.id });
+    samples.push({
+      label,
+      dx,
+      got: armed.weapon,
+      armedFlag: armed.armed,
+      ok: armed.armed && armed.weapon === b.id,
+    });
   }
   clickAccuracy.push({ ...b, samples, ok: samples.every((s) => s.ok) });
 }
@@ -653,7 +672,8 @@ if (!buttonsHitWhatTheyShow) {
   for (const c of clickAccuracy.filter((x) => !x.ok)) {
     for (const s of c.samples.filter((x) => !x.ok)) {
       console.log(
-        `        (clicking ${c.id} at x=${c.x + s.dx} [${s.label}] armed ${s.got} instead)`
+        `        (clicking ${c.id} at x=${c.x + s.dx} [${s.label}] armed ` +
+          `${s.armedFlag ? s.got : `nothing (weapon=${s.got})`} instead)`
       );
     }
   }

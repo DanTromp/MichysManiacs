@@ -254,6 +254,26 @@ export const SLING = {
   invertDrag: false,
 } as const;
 
+/**
+ * POINTER GESTURES — the same numbers for a mouse and for a finger.
+ *
+ * `requireGrab` is false, so a press anywhere on the play field slings the active pirate.
+ * That makes a bare *tap* indistinguishable from a full-power launch, which on a
+ * touchscreen is an accidental move waiting to happen — and it is also the only gesture
+ * left over for "pick a different pirate", which had no pointer route at all (DF-01).
+ *
+ * So a gesture that never travels beyond `tapSlopPx` is a tap, and a tap never slings.
+ * Measured in SCREEN pixels on purpose: the camera zooms towards `CAMERA.aimZoom` while a
+ * drag is live, which drifts world coordinates under a perfectly still finger by several
+ * pixels — enough to turn a tap into a launch at the far end of the arena.
+ */
+export const INPUT = {
+  /** A press and release within this many screen px of each other is a tap. */
+  tapSlopPx: 12,
+  /** How far beyond a mate's own box a tap still counts as picking him. */
+  tapSelectPaddingPx: 12,
+} as const;
+
 /** Predictive aim line. Pure presentation, but it is most of the feel. */
 export const AIM = {
   /** Simulated frames of trajectory to preview. 150 = 2.5s. */
@@ -679,6 +699,8 @@ export const HUD = {
 
   /** Anything above this is interface, not play field. */
   topBarHeight: 58,
+  /** Centre line of the turn banner, above the action rail. Both fit inside the strip. */
+  bannerY: 14,
   /** Anything below `VIEW.height - this` is interface. */
   bottomBarHeight: 118,
 
@@ -706,6 +728,39 @@ export const HUD = {
 
   /** The "End turn" pill that sits left of the icon buttons. */
   endTurn: { width: 104, height: 34 },
+
+  /**
+   * The Cancel pill, left of "End turn". Visible only while a weapon is armed or a drag
+   * is live — it is the on-screen equivalent of Escape and of the Space "sling instead"
+   * hotkey, both of which were keyboard-only (DF-01).
+   */
+  cancel: { width: 96, height: 34 },
+
+  /**
+   * THE ACTION RAIL — `1 MOVE (optional) -> 2 ATTACK`.
+   *
+   * This replaces a dense status sentence that read "drag from your pirate to sling him
+   * ... move: ready". Two labelled steps, each visibly available -> active -> spent, say
+   * the same thing without asking anybody to parse a paragraph mid-turn.
+   *
+   * The two pills sit INSIDE `topBarHeight`, which the pointer test already treats as
+   * interface, so the rail adds no new dead zone over the play field. That matters: a
+   * pirate on the crow's nest can sit high on screen, and a pirate you cannot tap because
+   * a readout is drawn over him would have undone the whole point of tap-to-select. Only
+   * the caption — plain text, nothing to press — hangs below the band.
+   */
+  actionRail: {
+    /** Centre line of the pills, from the top of the view. */
+    y: 42,
+    stepWidth: 140,
+    stepHeight: 26,
+    /** Gap between the two steps, which is where the arrow is drawn. */
+    gap: 26,
+    arrowWidth: 12,
+    arrowHeight: 9,
+    /** The consequence line, directly under the rail. */
+    captionOffsetY: 20,
+  },
 
   /** Team health, bottom corners, with a circular portrait as the endcap. */
   teamBar: {
@@ -749,6 +804,91 @@ export const HUD = {
   /** Status line (what a click does now) and the keyboard hint, from the bottom. */
   statusFromBottom: 114,
   hintFromBottom: 20,
+} as const;
+
+/**
+ * THE TURN RULE, in one sentence, used verbatim everywhere it is explained.
+ *
+ * The simulation has always permitted firing before moving — `TurnController.canFire()` is
+ * true in `awaitMove` — and doing so forfeits the move, because `_hasFired` latches and
+ * `canMove()` reads it. Some of the shipped copy implied the opposite: the instructions
+ * screen numbered the turn `1 ... 2 ... 3` and only corrected itself in a later footer.
+ *
+ * One string, imported by the HUD and by "How to play", so the two can never drift.
+ */
+export const TURN_RULE = {
+  /** The whole rule. Used under the action rail and on the instructions screen. */
+  sentence: 'Move if you want to, then attack. Attacking ends your turn and gives up any unused move.',
+  /** The short form, for when there is no room for the sentence. */
+  short: 'Attacking ends your turn.',
+  /** Shown the moment a weapon is armed while the move is still available. */
+  skipWarning: 'Attack now to skip your move.',
+  /** The two rail steps, in order. */
+  moveStep: 'MOVE (optional)',
+  attackStep: 'ATTACK',
+} as const;
+
+/**
+ * ONBOARDING — the first five minutes.
+ *
+ * A presentation-only director. It *observes* the simulation and the player's intents and
+ * draws over the top; it cannot grant an action, change a rule, or touch a gameplay RNG
+ * stream. Everything below is either a duration, a distance, or a string.
+ *
+ * It is deliberately not a scripted tutorial level: it points at the pirate, mimes the
+ * pull-back once, and gets out of the way the moment the player does the thing.
+ */
+export const ONBOARDING = {
+  /**
+   * The coach only speaks during the player's first match, and only while the match is
+   * this young. Past it, a player who is still lost is better served by "How to play".
+   */
+  maxTurnNumber: 4,
+  /** Radius of the ring drawn around the pirate the coach is pointing at. */
+  ringRadiusPx: 32,
+  /** Peak-to-peak pulse on that ring, and its period in ms. */
+  ringPulsePx: 7,
+  ringPeriodMs: 1150,
+  /** Length of the mimed pull-back, and how long one full mime takes. */
+  demoDragPx: 76,
+  demoPeriodMs: 2100,
+  /** Direction of the mimed pull, in degrees. Down and behind him, as a real drag is. */
+  demoAngleDeg: 152,
+  /** Dots along the mimed launch arc. */
+  demoArcDots: 12,
+  demoArcRisePx: 46,
+  /** Fade in/out of the whole coach layer, in ms. */
+  fadeMs: 320,
+  /** How long the "step 2" highlight stays on the weapon bar after a move lands. */
+  attackHighlightMs: 6000,
+
+  /**
+   * The coach's caption, in SCREEN space.
+   *
+   * It sits above the bottom bar rather than following the pirate: a caption pinned to a
+   * body that is about to be flung across the arena is a caption you read twice.
+   */
+  captionX: 480,
+  captionY: 344,
+  asideOffsetY: 20,
+
+  /** The arrow that points down at the Cherry Bomb button, and the ring around it. */
+  pointerRiseAbovePx: 40,
+  pointerRingWidthPx: 100,
+  pointerRingHeightPx: 66,
+
+  /**
+   * Every string the coach can say. One sentence each — a paragraph is the thing this
+   * whole session exists to remove.
+   */
+  copy: {
+    pickUp: 'Drag away from your pirate and let go.',
+    aiming: 'Let go to launch. Tap without dragging to cancel.',
+    attack: 'Now tap a weapon, then drag to throw it.',
+    armed: 'Drag from your pirate to throw it.',
+    throwing: 'Let go to throw it.',
+    tapMate: 'Tap another of your crew to switch to him.',
+  },
 } as const;
 
 export const TEAMS = [

@@ -2,13 +2,19 @@
  * How to play.
  *
  * The two things a new player cannot guess are the slingshot (you pull *away* from the
- * pirate and he flies the other way) and the move→fire→end rule (firing permanently ends
- * your movement for the turn). Everything else on this screen is detail; those two are
- * the ones that make the game make sense.
+ * pirate and he flies the other way) and what attacking costs you (it ends the turn, and
+ * gives up the move if you had not used it). Everything else on this screen is detail;
+ * those two are the ones that make the game make sense.
+ *
+ * This screen used to number its sections `1 ... 2 ... 3` and, inside the turn section,
+ * number the turn itself `1 ... 2 ... 3` as well — which reads as a mandatory order and
+ * was only corrected by a sentence further down the box (DF-04). The simulation has always
+ * allowed firing first. The numbering is gone from the sections, and the turn now uses the
+ * same two-step rail and the same sentence as the match HUD, from `TURN_RULE`.
  */
 
 import Phaser from 'phaser';
-import { UNIT, VIEW, WEAPONS, WEAPON_ORDER } from '../config/tuning';
+import { TURN_RULE, UNIT, VIEW, WEAPONS, WEAPON_ORDER } from '../config/tuning';
 import { sfx } from '../audio/sfx';
 import { hex, inset, makeButton, PALETTE, panel, textStyle, title } from '../ui/kit';
 import { ensurePlaceholderArt, TEX } from '../render/art';
@@ -55,7 +61,7 @@ export class InstructionsScene extends Phaser.Scene {
     inset(g, 40, 76, 304, 164);
 
     this.add
-      .text(cx, cy - 72, '1.  The slingshot', textStyle(17, hex(PALETTE.gold)))
+      .text(cx, cy - 72, 'The slingshot', textStyle(17, hex(PALETTE.gold)))
       .setOrigin(0.5)
       .setDepth(2);
     this.add
@@ -101,50 +107,63 @@ export class InstructionsScene extends Phaser.Scene {
       .text(
         cx,
         cy + 72,
-        'The dotted line is the same maths the physics runs.',
+        'Mouse or finger — the whole game plays with either.',
         textStyle(11, PALETTE.inkFaint, { align: 'center' })
       )
       .setOrigin(0.5)
       .setDepth(2);
   }
 
+  /**
+   * The turn, as the match HUD shows it: two steps, and one sentence about the cost.
+   *
+   * Not "1 ... 2 ... 3". The numbers are the rail's step numbers, and the second step is
+   * reachable from the start — which is what `TURN_RULE.sentence` says, in the same words
+   * the HUD uses.
+   */
   private drawTurnRule(g: Phaser.GameObjects.Graphics, x: number, y: number): void {
     inset(g, x - 20, 76, VIEW.width - x - 24, 164);
 
-    this.add.text(x, y, '2.  Your turn, in order', textStyle(17, hex(PALETTE.gold))).setDepth(2);
+    this.add.text(x, y, 'Your turn', textStyle(17, hex(PALETTE.gold))).setDepth(2);
 
     const steps: [string, string][] = [
-      ['ONE free throw', 'sling your pirate anywhere you can reach'],
-      ['ONE weapon action', 'throw, place or unleash — your choice'],
-      ['Turn ends', 'when everything has stopped moving'],
+      [`1   ${TURN_RULE.moveStep}`, 'sling your pirate — or skip it entirely'],
+      [`2   ${TURN_RULE.attackStep}`, 'throw, place or unleash. Once.'],
     ];
     steps.forEach(([label, detail], i) => {
-      const sy = y + 30 + i * 34;
-      this.add.text(x, sy, `${i + 1}.  ${label}`, textStyle(14)).setDepth(2);
-      this.add.text(x + 150, sy + 1, detail, textStyle(12, PALETTE.inkDim)).setDepth(2);
+      const sy = y + 32 + i * 32;
+      this.add.text(x, sy, label, textStyle(14)).setDepth(2);
+      this.add.text(x + 170, sy + 1, detail, textStyle(12, PALETTE.inkDim)).setDepth(2);
     });
+
+    this.add
+      .text(x, y + 104, TURN_RULE.sentence, {
+        ...textStyle(12, '#ff9c6b'),
+        wordWrap: { width: VIEW.width - x - 64 },
+      })
+      .setDepth(2);
 
     this.add
       .text(
         x,
-        y + 122,
-        'You may fire before or after moving — but once you have fired, your move\nis gone. The water is instant death, for both crews.',
-        textStyle(12, '#ff9c6b')
+        y + 140,
+        'Tapping the chosen weapon again puts it away. So does Cancel, top right.',
+        textStyle(11, PALETTE.inkFaint)
       )
       .setDepth(2);
   }
 
   /**
-   * The one thing that is different when the opponent is the computer, and the one thing a
-   * player will otherwise think is a bug: the controls stop responding on its turn.
+   * The two things a player will otherwise think are bugs: the water kills instantly, and
+   * the controls stop responding while the computer takes its turn.
    */
   private drawComputerNote(y: number): void {
     this.add
       .text(
         VIEW.width / 2,
         y,
-        'Against the computer you are the Red Crew. Your controls lock while the Blue Crew ' +
-          'thinks — watch its aim line to see what is coming.',
+        'The water is instant death, for both crews.  ·  Against the computer you are the Red Crew: ' +
+          'your controls lock while the Blue Crew thinks — watch its aim line to see what is coming.',
         textStyle(11, PALETTE.inkFaint)
       )
       .setOrigin(0.5)
@@ -154,7 +173,7 @@ export class InstructionsScene extends Phaser.Scene {
   private drawWeaponTable(g: Phaser.GameObjects.Graphics, x: number, y: number): void {
     inset(g, x - 8, y - 6, VIEW.width - 2 * x + 16, 172, PALETTE.goldDim);
 
-    this.add.text(x + 8, y, '3.  The five weapons', textStyle(17, hex(PALETTE.gold))).setDepth(2);
+    this.add.text(x + 8, y, 'The five weapons', textStyle(17, hex(PALETTE.gold))).setDepth(2);
 
     WEAPON_ORDER.forEach((id, i) => {
       const spec = WEAPONS[id];

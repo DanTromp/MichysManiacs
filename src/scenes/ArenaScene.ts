@@ -8,8 +8,18 @@
  *
  * Three input modes, because the five weapons genuinely need three:
  *   sling  — drag from the pirate (movement, and every thrown weapon)
- *   place  — click a validated spot (crates), with an X cursor when it is not valid
- *   global — one click anywhere to commit (tidal wave)
+ *   place  — tap a validated spot (crates), with an X cursor when it is not valid
+ *   global — one tap anywhere to commit (tidal wave)
+ *
+ * INPUT DOES NOT LIVE HERE ANY MORE. Every mouse event, touch event, hotkey and HUD
+ * button in this file resolves to one of the eight intents in `src/input/intents.ts`, and
+ * that module is the only thing that talks to the simulation about player actions. The
+ * point is that a finger and a mouse cannot drift apart: there is one implementation of
+ * "what does releasing a drag mean", not two.
+ *
+ * What this file still owns, deliberately: pointer *plumbing* (screen -> world, which
+ * region is interface, which native events mean "that gesture is over"), the camera, and
+ * every pixel drawn.
  */
 
 import Phaser from 'phaser';
@@ -22,8 +32,10 @@ import {
   FIXED_DT_MS,
   HUD,
   MATERIALS,
+  ONBOARDING,
   SLING,
   TEAMS,
+  TURN_RULE,
   UNIT,
   VIEW,
   WEAPONS,
@@ -36,7 +48,7 @@ import { AiBrain, AiDriver } from '../game/ai';
 import { createRng, type Rng } from '../core/rng';
 import type { MatterNamespace, Vec2 } from '../core/matter';
 import { ensurePlaceholderArt, preloadArt, spriteSize, TEX } from '../render/art';
-import { sfx } from '../audio/sfx';
+import { sfx, type SfxName } from '../audio/sfx';
 import {
   FONT,
   hex,
@@ -49,11 +61,10 @@ import {
   type Button,
   type IconButton,
 } from '../ui/kit';
+import { makeActionRail, type ActionRail, type StepState } from '../ui/actionRail';
+import { Onboarding, type CoachSnapshot } from '../ui/onboarding';
+import { PlayerIntents, type AimMode, type PointerAt } from '../input/intents';
 import { currentSetup, type MatchSetup } from './MenuScene';
-
-type AimMode = 'move' | 'throw';
-/** What the pointer is currently for. */
-type InputMode = 'sling' | 'place' | 'global' | 'none';
 
 export class ArenaScene extends Phaser.Scene {
   private sim!: Simulation;
@@ -83,12 +94,39 @@ export class ArenaScene extends Phaser.Scene {
   private views = new Map<number, Phaser.GameObjects.Image>();
   private hpBars = new Map<number, Phaser.GameObjects.Graphics>();
 
-  private drag: { active: boolean; mode: AimMode; pointer: Vec2 } | null = null;
-  /** The weapon the player has selected. Movement is always available alongside it. */
-  private weapon: WeaponId = 'cherryBomb';
-  /** True once the player has explicitly armed the weapon; a bare drag still moves. */
-  private armed = false;
+  /**
+   * Every player action, behind one surface. See `src/input/intents.ts`.
+   *
+   * Non-null from `create()` onwards. `weapon`, `armed` and `drag` below are accessors
+   * onto it, kept because `tools/verify-release.mjs` reads and writes them by name and a
+   * guard that has to be rewritten alongside the code it guards has stopped being a guard.
+   */
+  private intents!: PlayerIntents;
+
+  /** The last pointer position seen, in world space. Drives the placement ghost. */
   private pointerWorld: Vec2 = { x: 0, y: 0 };
+
+  /** @deprecated for external inspection only — the intent layer owns this. */
+  get drag(): { active: boolean; mode: AimMode; pointer: Vec2 } | null {
+    const aim = this.intents?.aim;
+    return aim && aim.kind === 'sling'
+      ? { active: true, mode: aim.mode, pointer: aim.pointer }
+      : null;
+  }
+  /** The weapon the player has selected. Movement is always available alongside it. */
+  get weapon(): WeaponId {
+    return this.intents.weapon;
+  }
+  set weapon(id: WeaponId) {
+    this.intents.weapon = id;
+  }
+  /** True once the player has explicitly armed the weapon; a bare drag still moves. */
+  get armed(): boolean {
+    return this.intents.armed;
+  }
+  set armed(v: boolean) {
+    this.intents.armed = v;
+  }
 
   private hudText!: Phaser.GameObjects.Text;
   private hintText!: Phaser.GameObjects.Text;
@@ -96,7 +134,15 @@ export class ArenaScene extends Phaser.Scene {
   private teamNameLabels: Phaser.GameObjects.Text[] = [];
   private weaponButtons = new Map<WeaponId, Button>();
   private endTurnButton!: Button;
+  /** The on-screen equivalent of Escape and of the Space "sling instead" hotkey. */
+  private cancelButton!: Button;
   private soundButton!: IconButton;
+  /** `1 MOVE (optional) -> 2 ATTACK`, each step available / active / spent. */
+  private actionRail!: ActionRail;
+  /** Points at the pirate and mimes the sling for a first-time player. */
+  onboarding!: Onboarding;
+  /** Ring drawn on a weapon button while the coach is pointing at it. */
+  private coachHighlightGfx!: Phaser.GameObjects.Graphics;
   /** The minimap and the team bars, repainted every frame. */
   private minimapGfx!: Phaser.GameObjects.Graphics;
   /** The "P1"/"P2" plaque above the active pirate. Lives in WORLD space. */
@@ -107,6 +153,19 @@ export class ArenaScene extends Phaser.Scene {
   private minimapRect!: Phaser.Geom.Rectangle;
 
   private overlay: Phaser.GameObjects.Container | null = null;
+
+  /**
+   * Native lifecycle listeners, kept so `shutdown` can remove them.
+   *
+   * They are not optional garnish. `pointercancel`, `pointerupoutside`, window `blur` and
+   * `visibilitychange` were all unregistered (DF-02), and each of them ends a drag in the
+   * browser's eyes while leaving it live in ours. The touch case was the worst of the
+   * three: Phaser routes `touchcancel` through `processUpEvents`, so it arrives as an
+   * ordinary scene-level `pointerup` with `pointer.wasCanceled` set — which the old
+   * handler treated as a deliberate release and *fired the weapon*.
+   */
+  private onWindowBlur: (() => void) | null = null;
+  private onVisibilityChange: (() => void) | null = null;
 
   private waterPhase = 0;
   private cameraTargetX = 0;
@@ -161,9 +220,6 @@ export class ArenaScene extends Phaser.Scene {
     this.views.clear();
     this.hpBars.clear();
     this.weaponButtons.clear();
-    this.drag = null;
-    this.armed = false;
-    this.weapon = 'cherryBomb';
     this.accumulator = 0;
     this.waterPhase = 0;
     this.lastTurnNumber = 0;
@@ -179,6 +235,18 @@ export class ArenaScene extends Phaser.Scene {
     // Phaser's vendored Matter namespace — the exact copy the Stage 0 gate measured.
     const matter = (Phaser.Physics.Matter as unknown as { Matter: MatterNamespace }).Matter;
     this.sim = new Simulation({ matter, rng: this.rng.fork('sim') });
+
+    // Everything the player can ask for, behind one surface. Built here rather than in a
+    // field initialiser because it holds a reference to `sim`, which a rematch replaces.
+    this.intents = new PlayerIntents(this.sim, {
+      isLocked: () => this.cpuTurn(),
+      isBlocked: () => this.overlay !== null,
+      sound: (name: SfxName) => sfx.play(name),
+      // Session 1 adds the intent; Session 3 owns the pause overlay and the confirmation
+      // that stops a stray tap abandoning a live match (DF-03). Until then this is exactly
+      // what Escape and the Menu icon have always done.
+      pause: () => this.scene.start('menu'),
+    });
 
     // The computer crew, if there is one. It gets its own PRNG stream so its dice never
     // shift the simulation's, and a match is reproducible from the seed either way.
@@ -228,6 +296,7 @@ export class ArenaScene extends Phaser.Scene {
 
     this.buildHud();
     this.bindInput();
+    this.bindLifecycle();
 
     const unit = this.sim.activeUnit;
     if (unit) {
@@ -235,6 +304,32 @@ export class ArenaScene extends Phaser.Scene {
       this.cameraTargetY = unit.body.position.y;
       this.cameras.main.centerOn(this.cameraTargetX, this.cameraTargetY);
     }
+  }
+
+  /**
+   * Native events that mean "that gesture is over, and not because the player finished it".
+   *
+   * Registered on `window` and `document` rather than through Phaser's `Core.Events`,
+   * because the DF this closes is written in terms of these exact events and a guard that
+   * removes "the blur listener" should have one unambiguous line to remove. Both are torn
+   * down on scene shutdown, which also covers `scene.restart()` for a rematch.
+   */
+  private bindLifecycle(): void {
+    this.onWindowBlur = () => this.intents.cancel('focusLost');
+    this.onVisibilityChange = () => {
+      if (document.hidden) this.intents.cancel('hidden');
+    };
+    window.addEventListener('blur', this.onWindowBlur);
+    document.addEventListener('visibilitychange', this.onVisibilityChange);
+
+    this.events.once(Phaser.Scenes.Events.SHUTDOWN, () => {
+      if (this.onWindowBlur) window.removeEventListener('blur', this.onWindowBlur);
+      if (this.onVisibilityChange) {
+        document.removeEventListener('visibilitychange', this.onVisibilityChange);
+      }
+      this.onWindowBlur = null;
+      this.onVisibilityChange = null;
+    });
   }
 
   // ------------------------------------------------------------------ static art
@@ -336,8 +431,10 @@ export class ArenaScene extends Phaser.Scene {
       )
     );
 
+    // The banner moves up to make room for the action rail beneath it. Both live inside
+    // `HUD.topBarHeight`, so neither adds a region where a press does nothing.
     this.bannerText = this.add
-      .text(VIEW.width / 2, HUD.iconButton.y, '', textStyle(17))
+      .text(VIEW.width / 2, HUD.bannerY, '', textStyle(15))
       .setOrigin(0.5);
     this.uiRoot.add(this.bannerText);
 
@@ -346,12 +443,24 @@ export class ArenaScene extends Phaser.Scene {
     this.buildWeaponBar();
     this.buildActiveMarker();
 
+    // The action rail: the primary readout of where the player is in the turn.
+    this.actionRail = makeActionRail(this);
+    this.uiRoot.add(this.actionRail.container);
+
+    // The coach's own layers. The ring lives in world space so it tracks the pirate; the
+    // arrow at the weapon bar lives in screen space so aim zoom cannot shrink it.
+    this.coachHighlightGfx = this.add.graphics();
+    this.uiRoot.add(this.coachHighlightGfx);
+    const coachUi = this.add.container(0, 0);
+    this.uiRoot.add(coachUi);
+    this.onboarding = new Onboarding(this, this.fxLayer, coachUi);
+
     this.hudText = this.add
       .text(
         VIEW.width / 2,
         VIEW.height - HUD.statusFromBottom,
         '',
-        textStyle(13, PALETTE.ink, { align: 'center' })
+        textStyle(12, PALETTE.ink, { align: 'center' })
       )
       .setOrigin(0.5, 0);
     this.hintText = this.add
@@ -365,23 +474,29 @@ export class ArenaScene extends Phaser.Scene {
     this.uiRoot.add([this.hudText, this.hintText]);
   }
 
-  /** End turn, sound and menu, clustered where they cannot be hit by accident mid-aim. */
+  /**
+   * End turn, Cancel, sound and menu, clustered where they cannot be hit by accident
+   * mid-aim.
+   *
+   * Cancel is new, and it is the point of the cluster now: Escape and Space were the only
+   * ways to put a weapon away or get back to moving, so a touch player who armed a bomb
+   * had no route back (DF-01). It is hidden while there is nothing to cancel, because a
+   * permanently dead button teaches people to ignore that corner of the screen.
+   */
   private buildTopRightControls(): void {
     const { radius, gap, marginRight, y } = HUD.iconButton;
 
     const menuX = VIEW.width - marginRight - radius;
     const soundX = menuX - radius * 2 - gap;
     const endTurnX = soundX - radius - gap - HUD.endTurn.width / 2;
+    const cancelX = endTurnX - HUD.endTurn.width / 2 - gap - HUD.cancel.width / 2;
 
     this.endTurnButton = makeButton(
       this,
       endTurnX,
       y,
       'End turn',
-      () => {
-        sfx.play('click');
-        this.sim.endTurnEarly();
-      },
+      () => this.intents.endTurn(),
       {
         width: HUD.endTurn.width,
         height: HUD.endTurn.height,
@@ -389,6 +504,24 @@ export class ArenaScene extends Phaser.Scene {
         badge: '\u21b5',
       }
     );
+
+    this.cancelButton = makeButton(
+      this,
+      cancelX,
+      y,
+      'Cancel',
+      () => {
+        sfx.play('click');
+        this.intents.cancel('player');
+      },
+      {
+        width: HUD.cancel.width,
+        height: HUD.cancel.height,
+        fontSize: 14,
+        badge: 'esc',
+      }
+    );
+    this.cancelButton.container.setVisible(false);
 
     this.soundButton = makeIconButton(
       this,
@@ -410,13 +543,14 @@ export class ArenaScene extends Phaser.Scene {
       TEX.uiMenu,
       () => {
         sfx.play('click');
-        this.scene.start('menu');
+        this.intents.openPause();
       },
       { tooltip: 'menu [esc]' }
     );
 
     this.uiRoot.add([
       this.endTurnButton.container,
+      this.cancelButton.container,
       this.soundButton.container,
       menu.container,
     ]);
@@ -560,12 +694,7 @@ export class ArenaScene extends Phaser.Scene {
   }
 
   private selectWeapon(id: WeaponId): void {
-    if (this.cpuTurn()) return;
-    if (!this.sim.canUseWeapon(id)) return;
-    sfx.play('click');
-    this.weapon = id;
-    this.armed = true;
-    this.drag = null;
+    this.intents.selectWeapon(id);
   }
 
   // ------------------------------------------------------------------ input
@@ -574,7 +703,11 @@ export class ArenaScene extends Phaser.Scene {
   private overHud(p: Phaser.Input.Pointer): boolean {
     if (p.y < HUD.topBarHeight) return true;
     if (p.y > VIEW.height - HUD.bottomBarHeight) return true;
-    // The minimap hangs below the top strip, so it needs testing on its own.
+    // The minimap hangs below the top strip, so it needs testing on its own. The action
+    // rail deliberately does NOT get an entry here: its pills sit inside `topBarHeight`,
+    // and its caption is bare text with nothing to press. Adding a dead zone over the
+    // play field would make a pirate standing high on screen untappable, which is the
+    // opposite of what tap-to-select is for.
     return this.minimapRect.contains(p.x, p.y);
   }
 
@@ -590,121 +723,116 @@ export class ArenaScene extends Phaser.Scene {
     return { x: wp.x, y: wp.y };
   }
 
+  /**
+   * A pointer, in both spaces.
+   *
+   * The intent layer needs screen coordinates as well as world ones to tell a tap from a
+   * drag: the camera lerps towards `CAMERA.aimZoom` for the whole duration of a drag, so a
+   * perfectly still finger slides several world pixels while it is held. Measuring the
+   * gesture in world space made "did the player move their finger?" depend on how far the
+   * camera had got with its zoom, which is not a question about the player at all.
+   */
+  private pointerAt(p: Phaser.Input.Pointer): PointerAt {
+    return { world: this.worldPoint(p), screen: { x: p.x, y: p.y } };
+  }
+
   private bindInput(): void {
     this.input.on('pointermove', (p: Phaser.Input.Pointer) => {
-      this.pointerWorld = this.worldPoint(p);
-      if (this.drag?.active) this.drag.pointer = this.pointerWorld;
+      const at = this.pointerAt(p);
+      this.pointerWorld = at.world;
+      this.intents.updateAim(at);
     });
 
     this.input.on('pointerdown', (p: Phaser.Input.Pointer) => {
-      if (this.overlay || this.overHud(p) || this.cpuTurn()) {
+      const at = this.pointerAt(p);
+      if (this.overlay || this.overHud(p)) {
         // Belt and braces. A press on the HUD can only happen with no button held, so any
-        // drag still marked active here was stranded by a release the HUD swallowed.
-        this.drag = null;
+        // gesture still marked live here was stranded by a release the HUD swallowed.
+        // Drop the GESTURE only — pressing the bar between two weapon buttons must not
+        // disarm the weapon, and must not abandon a crate burst halfway through.
+        this.intents.releaseAim(at, false, 'player');
         return;
       }
-      const at = this.worldPoint(p);
-      this.pointerWorld = at;
-
-      switch (this.inputMode()) {
-        case 'place':
-          if (p.rightButtonDown()) {
-            this.armed = false;
-            return;
-          }
-          this.tryPlaceCrate(at);
-          return;
-
-        case 'global':
-          if (p.rightButtonDown()) {
-            this.armed = false;
-            return;
-          }
-          this.tryTidalWave();
-          return;
-
-        case 'sling': {
-          const mode = this.slingMode();
-          if (mode === null) return;
-          if (SLING.requireGrab) {
-            const unit = this.sim.activeUnit;
-            if (!unit) return;
-            const d = Phaser.Math.Distance.Between(
-              at.x,
-              at.y,
-              unit.body.position.x,
-              unit.body.position.y
-            );
-            if (d > SLING.grabRadiusPx) return;
-          }
-          this.drag = { active: true, mode, pointer: at };
-          return;
-        }
-
-        default:
-          return;
+      this.pointerWorld = at.world;
+      // Right-click is the desktop accelerator for Cancel. It is not the only route —
+      // that is what the Cancel pill is for.
+      if (p.rightButtonDown()) {
+        this.intents.cancel('player');
+        return;
       }
+      this.intents.beginAim(at);
     });
 
     this.input.on('pointerup', (p: Phaser.Input.Pointer) => {
-      if (!this.drag?.active) return;
-      const drag = this.drag;
-      this.drag = null;
-      if (p.rightButtonReleased()) return; // right click cancels
-      // A drag that started legally and finished after the computer took over must not
-      // fire. It cannot normally happen — handover needs a settled world — but the rule is
-      // "the player never acts on the computer's turn", not "usually does not".
-      if (this.cpuTurn()) return;
-
-      const unit = this.sim.activeUnit;
-      if (!unit) return;
-      const vector = {
-        x: drag.pointer.x - unit.body.position.x,
-        y: drag.pointer.y - unit.body.position.y,
-      };
-
-      try {
-        if (drag.mode === 'move') {
-          this.sim.performMove(vector);
-        } else {
-          this.sim.performThrow(vector, this.weapon);
-          sfx.play('throw');
-        }
-        this.armed = false;
-      } catch {
-        // The simulation is the authority on legality; a rejected action is a no-op.
+      const at = this.pointerAt(p);
+      this.pointerWorld = at.world;
+      // `wasCanceled` is Phaser's flag for a native `touchcancel`, which it routes through
+      // `processUpEvents` — so it arrives here as an ordinary release. Not checking it
+      // meant a gesture the *browser* had abandoned (a system gesture, a call, the app
+      // being swiped away mid-drag) still threw the weapon.
+      if (p.wasCanceled) {
+        this.intents.releaseAim(at, false, 'pointerCancel');
+        return;
       }
+      if (p.rightButtonReleased()) {
+        this.intents.releaseAim(at, false, 'player');
+        return;
+      }
+      this.intents.releaseAim(at, true);
+    });
+
+    // Released off the canvas entirely. Phaser emits this instead of `pointerup`, and it
+    // was unregistered, so the gesture stayed live and the aim line kept drawing with no
+    // button held (DF-02).
+    this.input.on('pointerupoutside', (p: Phaser.Input.Pointer) => {
+      this.intents.releaseAim(this.pointerAt(p), false, 'releasedOutside');
+    });
+
+    // The pointer left the game canvas.
+    //
+    // Only acted on when nothing is held down. A mouse dragged off the canvas and back is
+    // an ordinary gesture — Phaser listens for the move on `window` — and cancelling it
+    // here would break aiming at anything near the edge of the arena. With no button
+    // held, though, a gesture still marked live was stranded by a release that never
+    // arrived, and this is the last net under it.
+    this.input.on('gameout', () => {
+      if (this.input.activePointer.isDown) return;
+      this.intents.releaseAim(
+        { world: this.pointerWorld, screen: { x: 0, y: 0 } },
+        false,
+        'releasedOutside'
+      );
     });
 
     WEAPON_ORDER.forEach((id, i) => {
       this.input.keyboard?.on(`keydown-${['ONE', 'TWO', 'THREE', 'FOUR', 'FIVE'][i]}`, () =>
-        this.selectWeapon(id)
+        this.intents.selectWeapon(id)
       );
     });
 
+    // Every hotkey below is an ACCELERATOR for something with an on-screen control.
+    //   1-5     the weapon bar
+    //   space   the Cancel pill
+    //   tab     tapping another of your crew
+    //   enter   the End turn pill
+    //   esc     the Cancel pill, then the Menu icon
+    //   m       the sound icon
+    //   r       the Rematch button on the win screen
     this.input.keyboard?.on('keydown-SPACE', () => {
-      if (this.cpuTurn()) return;
-      if (this.sim.turn.canMove()) {
-        this.armed = false;
-        sfx.play('click');
-      }
+      this.intents.cancel('player');
     });
     this.input.keyboard?.on('keydown-TAB', (e: KeyboardEvent) => {
       e.preventDefault();
-      if (this.cpuTurn()) return;
       this.cycleUnit();
     });
     this.input.keyboard?.on('keydown-ENTER', () => {
-      if (this.cpuTurn()) return;
-      this.sim.endTurnEarly();
+      this.intents.endTurn();
     });
     this.input.keyboard?.on('keydown-ESC', () => {
-      if (this.drag || this.armed) {
-        this.drag = null;
-        this.armed = false;
-        return;
-      }
-      this.scene.start('menu');
+      // Cancel first, leave second. Escape has always done both; keeping the order means
+      // one key never both disarms and abandons the match.
+      if (this.intents.cancel('player') === 'cancelled') return;
+      this.intents.openPause();
     });
     this.input.keyboard?.on('keydown-R', () => {
       if (this.sim.turn.phase === 'gameOver') this.scene.restart(this.setup);
@@ -717,72 +845,19 @@ export class ArenaScene extends Phaser.Scene {
     });
   }
 
-  private tryPlaceCrate(at: Vec2): void {
-    if (!this.sim.placementAt(at).ok) return;
-    try {
-      this.sim.placeCrate(at);
-      sfx.play('place');
-      // Stay armed while the burst still owes placements.
-      this.armed = this.sim.canUseWeapon('crates');
-    } catch {
-      /* rejected by the simulation; nothing to do */
-    }
-  }
-
-  private tryTidalWave(): void {
-    try {
-      this.sim.performTidalWave();
-      sfx.play('wave');
-      this.armed = false;
-    } catch {
-      /* not available */
-    }
-  }
-
+  /** The Tab accelerator. Pointer players tap the mate they want instead. */
   private cycleUnit(): void {
     const units = this.sim.units(this.sim.turn.team);
     if (units.length < 2) return;
     const current = this.sim.turn.activeUnitId;
     const index = units.findIndex((u) => u.id === current);
     const next = units[(index + 1) % units.length]!;
-    if (this.sim.turn.selectUnit(next.id)) sfx.play('click');
+    this.intents.selectUnit(next.id);
   }
 
   /** True while the computer holds the turn. The player must not be able to act at all. */
   private cpuTurn(): boolean {
     return this.ai !== null && this.sim.turn.team === CPU_TEAM && this.sim.turn.phase !== 'gameOver';
-  }
-
-  /** What the pointer is currently for. */
-  private inputMode(): InputMode {
-    // The single structural lock. Every pointer path and every hotkey that can change the
-    // game state goes through here or through `cpuTurn()` directly, so "the player must
-    // never act during the computer's turn" is one condition rather than a convention
-    // repeated in eight handlers.
-    if (this.cpuTurn()) return 'none';
-    const spec = WEAPONS[this.weapon];
-    if (this.armed && this.sim.canUseWeapon(this.weapon)) {
-      if (spec.kind === 'placed') return 'place';
-      if (spec.kind === 'global') return 'global';
-      return 'sling';
-    }
-    if (this.sim.turn.canMove() || this.sim.turn.canFire()) return 'sling';
-    return 'none';
-  }
-
-  /**
-   * For a drag: does it move the pirate or throw the selected weapon? Movement is the
-   * default so the most common gesture never needs a mode switch, and arming a weapon is
-   * what opts into throwing it.
-   */
-  private slingMode(): AimMode | null {
-    if (this.cpuTurn()) return null;
-    const t = this.sim.turn;
-    const thrown = WEAPONS[this.weapon].kind === 'thrown';
-    if (this.armed && thrown && this.sim.canUseWeapon(this.weapon)) return 'throw';
-    if (t.canMove()) return 'move';
-    if (thrown && this.sim.canUseWeapon(this.weapon)) return 'throw';
-    return null;
   }
 
   // ------------------------------------------------------------------ main loop
@@ -813,6 +888,8 @@ export class ArenaScene extends Phaser.Scene {
     this.drawAim();
     this.updateCamera();
     this.updateHud();
+    this.onboarding.render(this.coachSnapshot(), deltaMs);
+    this.drawCoachHighlight();
   }
 
   /**
@@ -826,9 +903,54 @@ export class ArenaScene extends Phaser.Scene {
     if (turnNumber === this.lastTurnNumber) return;
     if (this.lastTurnNumber !== 0) sfx.play('turn');
     this.lastTurnNumber = turnNumber;
-    this.armed = false;
-    this.weapon = 'cherryBomb';
-    this.drag = null;
+    this.intents.resetForNewTurn();
+  }
+
+  // ------------------------------------------------------------------ onboarding
+
+  /** The read-only view of the game the coach is allowed to see. */
+  private coachSnapshot(): CoachSnapshot {
+    const t = this.sim.turn;
+    const unit = this.sim.activeUnit;
+    const aim = this.intents.aim;
+    const button = this.weaponButtons.get('cherryBomb');
+    return {
+      nowMs: this.time.now,
+      turnNumber: t.turnNumber,
+      playerMayAct:
+        !this.cpuTurn() &&
+        this.overlay === null &&
+        (t.phase === 'awaitMove' || t.phase === 'awaitAction'),
+      canMove: t.canMove(),
+      canFire: t.canFire(),
+      hasFired: t.snapshot().hasFired,
+      armed: this.intents.armed,
+      aiming: aim && aim.kind === 'sling' ? aim.mode : null,
+      unitAt: unit ? { x: unit.body.position.x, y: unit.body.position.y } : null,
+      crewAlive: this.sim.units(t.team).length,
+      weaponButtonAt: button ? { x: button.container.x, y: button.container.y } : null,
+    };
+  }
+
+  /** The ring the coach puts round the weapon button it is pointing at. */
+  private drawCoachHighlight(): void {
+    const g = this.coachHighlightGfx;
+    g.clear();
+    const highlight = this.onboarding.current.highlight;
+    if (!highlight) return;
+    const button = this.weaponButtons.get(highlight);
+    if (!button) return;
+    const spec = HUD.weaponBar;
+    const pulse =
+      (Math.sin((this.time.now / ONBOARDING.ringPeriodMs) * Math.PI * 2) + 1) / 2;
+    g.lineStyle(2 + pulse * 1.5, PALETTE.gold, 0.55 + pulse * 0.4);
+    g.strokeRoundedRect(
+      button.container.x - spec.buttonWidth / 2 - 5,
+      button.container.y - spec.buttonHeight / 2 - 5,
+      spec.buttonWidth + 10,
+      spec.buttonHeight + 10,
+      9
+    );
   }
 
   // ------------------------------------------------------------------ views
@@ -1003,7 +1125,7 @@ export class ArenaScene extends Phaser.Scene {
     const unit = this.sim.activeUnit;
     if (!unit) return;
 
-    if (this.inputMode() === 'place') {
+    if (this.intents.inputMode() === 'place') {
       this.drawPlacementCursor(g, unit);
       return;
     }
@@ -1020,6 +1142,7 @@ export class ArenaScene extends Phaser.Scene {
      * the same `previewSling` output the AI scored it with.
      */
     const telegraph = this.ai?.telegraph ?? null;
+    const live = this.drag;
     const aim: { mode: AimMode; vector: Vec2; weaponId: WeaponId; byComputer: boolean } | null =
       telegraph
         ? {
@@ -1028,15 +1151,15 @@ export class ArenaScene extends Phaser.Scene {
             weaponId: telegraph.mode === 'throw' ? telegraph.weapon : 'cherryBomb',
             byComputer: true,
           }
-        : this.drag?.active
+        : live
           ? {
-              mode: this.drag.mode,
+              mode: live.mode,
               vector: {
-                x: this.drag.pointer.x - anchor.x,
-                y: this.drag.pointer.y - anchor.y,
+                x: live.pointer.x - anchor.x,
+                y: live.pointer.y - anchor.y,
               },
               weaponId:
-                this.drag.mode === 'throw' && WEAPONS[this.weapon].kind === 'thrown'
+                live.mode === 'throw' && WEAPONS[this.weapon].kind === 'thrown'
                   ? this.weapon
                   : 'cherryBomb',
               byComputer: false,
@@ -1241,10 +1364,15 @@ export class ArenaScene extends Phaser.Scene {
     }
 
     // Pull right back for the wave — the whole point is watching it come.
-    const aiming = this.drag?.active || this.ai?.telegraph;
+    //
+    // `this.drag` is null the instant a gesture ends for ANY reason, including a
+    // `pointercancel` or a lost focus, so the aim zoom cannot be left held by an
+    // interrupted drag. That was the second half of DF-02: the stranded aim line was
+    // visible, the stuck zoom merely felt wrong.
+    const aiming = this.drag !== null || this.ai?.telegraph;
     const wantZoom = wave
       ? CAMERA.waveZoom
-      : aiming || this.inputMode() === 'global'
+      : aiming || this.intents.inputMode() === 'global'
         ? CAMERA.aimZoom
         : CAMERA.idleZoom;
     const zoom = Phaser.Math.Linear(this.cameras.main.zoom, wantZoom, CAMERA.zoomLerp);
@@ -1532,11 +1660,11 @@ export class ArenaScene extends Phaser.Scene {
       }
       switch (t.phase) {
         case 'awaitMove':
-          return t.canMove() ? 'MOVE or FIRE' : 'FIRE';
+          return t.canMove() ? 'your move' : 'your attack';
         case 'resolvingMove':
           return 'flying...';
         case 'awaitAction':
-          return t.inBurst ? `${t.actionsRemaining} crate(s) left to place` : 'FIRE';
+          return t.inBurst ? `${t.actionsRemaining} crate(s) left to place` : 'your attack';
         case 'resolvingAction':
           return this.sim.activeWave ? 'here it comes...' : 'boom...';
         case 'handover':
@@ -1553,16 +1681,22 @@ export class ArenaScene extends Phaser.Scene {
 
     this.updateWeaponBar();
     this.updateActiveMarker();
+    this.updateActionRail();
 
-    const mode = this.inputMode();
+    const mode = this.intents.inputMode();
     const spec = WEAPONS[this.weapon];
-    const moveState = t.canMove() ? 'ready' : 'used';
+    this.cancelButton.container.setVisible(!cpu && (this.armed || this.drag !== null));
+    this.cancelButton.setEnabled(!cpu);
+
     if (t.phase === 'gameOver') {
       // "drag from your pirate to sling him" is not advice anybody needs now.
       this.hudText.setText('');
       this.hintText.setText('');
+      this.actionRail.setVisible(false);
+      this.cancelButton.container.setVisible(false);
       return;
     }
+    this.actionRail.setVisible(true);
 
     if (cpu) {
       this.hudText.setText(this.ai?.reason ? `the computer is ${this.ai.reason}` : 'the computer is taking its turn');
@@ -1571,20 +1705,55 @@ export class ArenaScene extends Phaser.Scene {
       return;
     }
 
+    // One short line about the gesture, and nothing about the turn — the rail says that.
     const action =
       mode === 'place'
-        ? `click a valid spot to drop a crate  (${t.actionsRemaining} left this turn)`
+        ? `tap a valid spot to drop a crate  (${t.actionsRemaining} left)`
         : mode === 'global'
-          ? 'click anywhere to unleash it — it will hit YOUR crew too'
+          ? 'tap anywhere to unleash it \u2014 it will hit YOUR crew too'
           : this.armed && spec.kind === 'thrown'
             ? `drag from your pirate to throw the ${spec.name.toLowerCase()}`
             : 'drag from your pirate to sling him';
-    this.hudText.setText(`${action}          move: ${moveState}`);
+    this.hudText.setText(action);
     this.hudText.setColor(mode === 'global' ? '#5ec8f0' : this.armed ? '#ff9c6b' : '#9ce8a8');
 
+    // Hotkeys are accelerators, and the line now says so. Every one of them has a control
+    // on screen: the weapon bar, the Cancel pill, tapping a mate, the End turn pill, the
+    // sound icon.
     this.hintText.setText(
-      '[1-5] weapon  \u00b7  [space] sling instead  \u00b7  [tab] other pirate  \u00b7  ' +
-        '[enter] end turn  \u00b7  [m] mute  \u00b7  right-click / [esc] cancels'
+      'shortcuts:  [1-5] weapon  \u00b7  [space] cancel  \u00b7  [tab] other pirate  \u00b7  ' +
+        '[enter] end turn  \u00b7  [m] mute'
+    );
+  }
+
+  /**
+   * The action rail, and the one line under it that explains the consequence.
+   *
+   * MOVE is spent the moment `canMove()` goes false, which happens either because the
+   * pirate has been flung or because a weapon action latched `hasFired` — the two ways a
+   * move can be used up. ATTACK is spent when `canFire()` goes false. Both read straight
+   * off the turn controller, so the rail cannot claim something the rules disagree with.
+   */
+  private updateActionRail(): void {
+    const t = this.sim.turn;
+    const live = this.drag;
+    const move: StepState = t.canMove()
+      ? live?.mode === 'move'
+        ? 'active'
+        : 'available'
+      : 'spent';
+    const attack: StepState = t.canFire()
+      ? this.armed || live?.mode === 'throw'
+        ? 'active'
+        : 'available'
+      : 'spent';
+
+    const warn = this.intents.willSkipMove;
+    this.actionRail.update(
+      move,
+      attack,
+      warn ? TURN_RULE.skipWarning : TURN_RULE.sentence,
+      warn
     );
   }
 
