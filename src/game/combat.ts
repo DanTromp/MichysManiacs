@@ -76,6 +76,64 @@ export function wavePush(
   return { x: spec.pushX * sign, y: spec.pushY };
 }
 
+/** Axis-aligned bounds in Matter's shape. */
+export interface Bounds {
+  min: Vec2;
+  max: Vec2;
+}
+
+/**
+ * The point on a victim that a blast is measured to.
+ *
+ * Damage falls off from the blast centre, but not to the victim's *centre* — to the
+ * nearest point on its surface, with the exploding body's own radius discounted. A crate
+ * is 34px across; measuring to its middle under-damages it by most of a blast radius at
+ * close range.
+ *
+ * This lives here, shared, because two things need it and they must not disagree: the
+ * simulation, which applies the damage, and the Stage 4 AI, which decides whether a shot
+ * is worth taking. An AI scoring blasts with its own geometry would systematically
+ * mis-price exactly the shots that matter most — the close ones, including the ones that
+ * land on its own crew. `tests/ai.test.ts` pins predicted damage against applied damage.
+ */
+export function blastDamagePoint(
+  origin: Vec2,
+  target: { position: Vec2; bounds: Bounds; circleRadius?: number },
+  originRadius: number
+): Vec2 {
+  // Matter's `Bodies.rectangle` sets `circleRadius` to 0, NOT undefined, so a `??` here
+  // silently sends every box body down the circle branch with radius 0 — which collapses
+  // to plain centre-distance falloff and makes the AABB branch below dead code. Units and
+  // crates were consequently under-damaged at range (~18% at mid radius horizontally,
+  // more vertically, where the half-extent is 15 and not 10) while barrels, being genuine
+  // circles, quietly got the intended surface-distance model.
+  const circleRadius = target.circleRadius;
+
+  let dx: number;
+  let dy: number;
+  let dist: number;
+  let surface: number;
+
+  if (circleRadius !== undefined && circleRadius > 0) {
+    dx = origin.x - target.position.x;
+    dy = origin.y - target.position.y;
+    dist = Math.hypot(dx, dy);
+    surface = Math.max(0, dist - (circleRadius + originRadius));
+  } else {
+    const b = target.bounds;
+    const nearestX = Math.max(b.min.x, Math.min(origin.x, b.max.x));
+    const nearestY = Math.max(b.min.y, Math.min(origin.y, b.max.y));
+    dx = origin.x - nearestX;
+    dy = origin.y - nearestY;
+    dist = Math.hypot(dx, dy);
+    surface = Math.max(0, dist - originRadius);
+  }
+
+  if (surface === 0 || dist === 0) return origin;
+  const scale = surface / dist;
+  return { x: origin.x - dx * scale, y: origin.y - dy * scale };
+}
+
 export interface DamageResult {
   hp: number;
   died: boolean;

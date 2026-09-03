@@ -361,10 +361,18 @@ Measured rather than guessed — see
 Tidal wave, win/lose detection, HUD (per-unit HP + per-team bar), weapon selection UI, rematch and
 restart. **← A complete, playable 2P game exists here.**
 
-### Stage 4 — AI  ← next
-Standalone ballistic predictor against static terrain, coarse grid + hill-climb refine,
-outcome-scored with a friendly-fire penalty, difficulty as injected noise. Reuse the same solver
-for movement throws. Pace it 1.2–1.9 s so it doesn't read as broken.
+### Stage 4 — AI  ✅ DONE
+Built on `previewSling()` — the player's own aim line — rather than on a second predictor
+or a fast-forwarded Matter world. Coarse grid over drag angle × power, local hill-climb
+refine, outcome scoring with a 2.4× friendly-fire penalty, difficulty layered as noise
+*plus* search resolution *plus* whether the refine pass runs at all. The same solver picks
+the movement throw, scored on where the pirate lands instead of on what explodes. Paced at
+1.2–1.9 s, with the search sliced across the frames of that pause so it is real thinking
+rather than a sleep.
+
+What that model can honestly see — and what it only *thought* it could, which is dynamite's
+detonation point — is measured in
+[decisions/0007-ai-shot-model.md](decisions/0007-ai-shot-model.md).
 
 ### Stage 5 — Presentation
 Menu, instructions screen, sound + volume controls, audio, camera polish, particles, death VFX,

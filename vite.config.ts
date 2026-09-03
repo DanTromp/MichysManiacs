@@ -49,5 +49,19 @@ export default defineConfig({
   test: {
     environment: 'node',
     include: ['tests/**/*.test.ts'],
+    /**
+     * Vitest's default is 5s, and several tests here play WHOLE MATCHES of a real
+     * physics simulation at a fixed 1/60 timestep. That is a few seconds on a developer
+     * machine and rather more on a shared CI runner — so at the default those tests were
+     * asserting the runner's speed rather than the game's behaviour, which is the exact
+     * failure mode this project keeps producing. `tests/ai.test.ts` timed out in CI on a
+     * determinism check that passes locally in under three seconds.
+     *
+     * A generous ceiling costs nothing in correctness here: the AI's own searches are
+     * bounded by `AI.search.maxPreviews` and its driver by an attempt cap, so a genuine
+     * hang is caught by those rather than by this number. This exists only to stop a slow
+     * machine reporting a failure the code does not have.
+     */
+    testTimeout: 120_000,
   },
 });

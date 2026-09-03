@@ -45,6 +45,7 @@ import { predictTrajectory, solveSling, clearOffsetAlong, type Rect, type Trajec
 import {
   applyDamage,
   blastDamage,
+  blastDamagePoint,
   blastKnockback,
   shoveDamage,
   shoveImpulse,
@@ -1152,42 +1153,12 @@ export class Simulation {
   }
 
   private damagePoint(origin: Vec2, entity: Entity, originRadius: number): Vec2 {
-    // Matter's `Bodies.rectangle` sets `circleRadius` to 0, NOT undefined, so a `??` here
-    // silently sent every box body down the circle branch with radius 0 — which collapses
-    // to plain centre-distance falloff and made the AABB branch below dead code. Units
-    // and crates were consequently under-damaged at range (~18% at mid radius
-    // horizontally, more vertically, where the half-extent is 15 and not 10) while
-    // barrels, being genuine circles, quietly got the intended surface-distance model.
-    const circleRadius = entity.body.circleRadius;
-    if (circleRadius !== undefined && circleRadius > 0) {
-      const dx = origin.x - entity.body.position.x;
-      const dy = origin.y - entity.body.position.y;
-      const dist = Math.hypot(dx, dy);
-      const surface = Math.max(0, dist - (circleRadius + originRadius));
-      if (surface === 0 || dist === 0) return origin;
-      const scale = surface / dist;
-      return {
-        x: origin.x - dx * scale,
-        y: origin.y - dy * scale,
-      };
-    }
-
-    const minX = entity.body.bounds.min.x;
-    const maxX = entity.body.bounds.max.x;
-    const minY = entity.body.bounds.min.y;
-    const maxY = entity.body.bounds.max.y;
-    const nearestX = Math.max(minX, Math.min(origin.x, maxX));
-    const nearestY = Math.max(minY, Math.min(origin.y, maxY));
-    const dx = origin.x - nearestX;
-    const dy = origin.y - nearestY;
-    const dist = Math.hypot(dx, dy);
-    const surface = Math.max(0, dist - originRadius);
-    if (surface === 0 || dist === 0) return origin;
-    const scale = surface / dist;
-    return {
-      x: origin.x - dx * scale,
-      y: origin.y - dy * scale,
-    };
+    // Shared with the AI (`blastDamagePoint` in game/combat.ts). The two must agree: the
+    // AI decides whether a shot is worth taking from the same geometry that decides what
+    // it does. Note that Matter's `Bodies.rectangle` sets `circleRadius` to 0, not
+    // undefined — which is what once sent every box body down the circle branch with
+    // radius 0 and made the AABB branch dead code.
+    return blastDamagePoint(origin, entity.body, originRadius);
   }
 
   /**

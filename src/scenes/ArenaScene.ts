@@ -14,9 +14,11 @@
 
 import Phaser from 'phaser';
 import {
+  AI,
   AIM,
   BLAST,
   CAMERA,
+  CPU_TEAM,
   FIXED_DT_MS,
   HUD,
   MATERIALS,
@@ -30,6 +32,7 @@ import {
   type WeaponId,
 } from '../config/tuning';
 import { Simulation, type Entity, type SimEvent } from '../game/simulation';
+import { AiBrain, AiDriver } from '../game/ai';
 import { createRng, type Rng } from '../core/rng';
 import type { MatterNamespace, Vec2 } from '../core/matter';
 import { ensurePlaceholderArt, preloadArt, spriteSize, TEX } from '../render/art';
@@ -46,6 +49,7 @@ import {
   type Button,
   type IconButton,
 } from '../ui/kit';
+import { currentSetup, type MatchSetup } from './MenuScene';
 
 type AimMode = 'move' | 'throw';
 /** What the pointer is currently for. */
@@ -110,8 +114,37 @@ export class ArenaScene extends Phaser.Scene {
   /** Tracks turn changes so per-turn UI state can be cleared exactly once. */
   private lastTurnNumber = 0;
 
+  /** Hot seat, or one human against the computer. Chosen in the menu. */
+  private setup: MatchSetup = { mode: 'hotseat', difficulty: 'normal' };
+  /** Non-null only in `cpu` mode. Drives team `CPU_TEAM` through the public API. */
+  private ai: AiDriver | null = null;
+  /**
+   * Divides the AI's think and telegraph pauses, from `?aiPace=`.
+   *
+   * Exists for `tools/verify-ai.mjs`, which plays whole matches against the computer in a
+   * real browser: at the shipping pace one match is several minutes of wall clock, which
+   * is not a thing to put in CI. It scales only the PAUSES — every decision, every rule
+   * check and every physics frame is untouched, so the match it plays is the real one.
+   *
+   * The driver counts its pauses DOWN (`timerMs -= dtMs`), so making them elapse faster
+   * means handing it MORE elapsed time per frame, not less. Shipped the wrong way round
+   * first: `dt / 14` made one computer turn take 47.8s of wall clock against 6.6s at
+   * shipping pace — 7.2x slower, when the flag exists to make it faster. `dt * 14` is
+   * 4.6s, which is the physics settling and not the pauses.
+   */
+  private aiPace = 1;
+
   constructor() {
     super('arena');
+  }
+
+  /** Scene data comes from the menu, and survives a rematch. */
+  init(data?: Partial<MatchSetup>): void {
+    const fallback = currentSetup();
+    this.setup = {
+      mode: data?.mode ?? fallback.mode,
+      difficulty: data?.difficulty ?? fallback.difficulty,
+    };
   }
 
   preload(): void {
@@ -137,12 +170,26 @@ export class ArenaScene extends Phaser.Scene {
     this.teamNameLabels = [];
     this.overlay = null;
 
-    const seed = new URLSearchParams(location.search).get('seed') ?? 'michy';
+    const params = new URLSearchParams(location.search);
+    const seed = params.get('seed') ?? 'michy';
     this.rng = createRng(seed);
+    const pace = Number(params.get('aiPace'));
+    this.aiPace = Number.isFinite(pace) && pace > 0 ? pace : 1;
 
     // Phaser's vendored Matter namespace — the exact copy the Stage 0 gate measured.
     const matter = (Phaser.Physics.Matter as unknown as { Matter: MatterNamespace }).Matter;
     this.sim = new Simulation({ matter, rng: this.rng.fork('sim') });
+
+    // The computer crew, if there is one. It gets its own PRNG stream so its dice never
+    // shift the simulation's, and a match is reproducible from the seed either way.
+    this.ai =
+      this.setup.mode === 'cpu'
+        ? new AiDriver(
+            new AiBrain(this.setup.difficulty, this.rng.fork(`ai-${this.setup.difficulty}`)),
+            this.sim,
+            CPU_TEAM
+          )
+        : null;
 
     const { width, height } = this.sim.bounds;
     this.cameras.main.setBounds(0, 0, width, height);
@@ -483,7 +530,13 @@ export class ArenaScene extends Phaser.Scene {
 
     this.activeMarker.setVisible(true);
     this.activeMarker.setPosition(unit.body.position.x, unit.body.position.y - m.riseAbovePx + bob);
-    this.activeMarkerText.setText(`P${unit.team + 1}`);
+    this.activeMarkerText.setText(
+      this.setup.mode === 'cpu'
+        ? unit.team === CPU_TEAM
+          ? 'CPU'
+          : 'YOU'
+        : `P${unit.team + 1}`
+    );
     this.activeMarkerText.setColor(PALETTE.ink);
 
     const g = this.activeMarkerGfx;
@@ -507,6 +560,7 @@ export class ArenaScene extends Phaser.Scene {
   }
 
   private selectWeapon(id: WeaponId): void {
+    if (this.cpuTurn()) return;
     if (!this.sim.canUseWeapon(id)) return;
     sfx.play('click');
     this.weapon = id;
@@ -543,7 +597,7 @@ export class ArenaScene extends Phaser.Scene {
     });
 
     this.input.on('pointerdown', (p: Phaser.Input.Pointer) => {
-      if (this.overlay || this.overHud(p)) {
+      if (this.overlay || this.overHud(p) || this.cpuTurn()) {
         // Belt and braces. A press on the HUD can only happen with no button held, so any
         // drag still marked active here was stranded by a release the HUD swallowed.
         this.drag = null;
@@ -597,6 +651,10 @@ export class ArenaScene extends Phaser.Scene {
       const drag = this.drag;
       this.drag = null;
       if (p.rightButtonReleased()) return; // right click cancels
+      // A drag that started legally and finished after the computer took over must not
+      // fire. It cannot normally happen — handover needs a settled world — but the rule is
+      // "the player never acts on the computer's turn", not "usually does not".
+      if (this.cpuTurn()) return;
 
       const unit = this.sim.activeUnit;
       if (!unit) return;
@@ -625,6 +683,7 @@ export class ArenaScene extends Phaser.Scene {
     });
 
     this.input.keyboard?.on('keydown-SPACE', () => {
+      if (this.cpuTurn()) return;
       if (this.sim.turn.canMove()) {
         this.armed = false;
         sfx.play('click');
@@ -632,9 +691,13 @@ export class ArenaScene extends Phaser.Scene {
     });
     this.input.keyboard?.on('keydown-TAB', (e: KeyboardEvent) => {
       e.preventDefault();
+      if (this.cpuTurn()) return;
       this.cycleUnit();
     });
-    this.input.keyboard?.on('keydown-ENTER', () => this.sim.endTurnEarly());
+    this.input.keyboard?.on('keydown-ENTER', () => {
+      if (this.cpuTurn()) return;
+      this.sim.endTurnEarly();
+    });
     this.input.keyboard?.on('keydown-ESC', () => {
       if (this.drag || this.armed) {
         this.drag = null;
@@ -644,7 +707,7 @@ export class ArenaScene extends Phaser.Scene {
       this.scene.start('menu');
     });
     this.input.keyboard?.on('keydown-R', () => {
-      if (this.sim.turn.phase === 'gameOver') this.scene.restart();
+      if (this.sim.turn.phase === 'gameOver') this.scene.restart(this.setup);
     });
     this.input.keyboard?.on('keydown-M', () => {
       const muted = sfx.toggleMute();
@@ -685,8 +748,18 @@ export class ArenaScene extends Phaser.Scene {
     if (this.sim.turn.selectUnit(next.id)) sfx.play('click');
   }
 
-  /** What a click right now would do. */
+  /** True while the computer holds the turn. The player must not be able to act at all. */
+  private cpuTurn(): boolean {
+    return this.ai !== null && this.sim.turn.team === CPU_TEAM && this.sim.turn.phase !== 'gameOver';
+  }
+
+  /** What the pointer is currently for. */
   private inputMode(): InputMode {
+    // The single structural lock. Every pointer path and every hotkey that can change the
+    // game state goes through here or through `cpuTurn()` directly, so "the player must
+    // never act during the computer's turn" is one condition rather than a convention
+    // repeated in eight handlers.
+    if (this.cpuTurn()) return 'none';
     const spec = WEAPONS[this.weapon];
     if (this.armed && this.sim.canUseWeapon(this.weapon)) {
       if (spec.kind === 'placed') return 'place';
@@ -703,6 +776,7 @@ export class ArenaScene extends Phaser.Scene {
    * what opts into throwing it.
    */
   private slingMode(): AimMode | null {
+    if (this.cpuTurn()) return null;
     const t = this.sim.turn;
     const thrown = WEAPONS[this.weapon].kind === 'thrown';
     if (this.armed && thrown && this.sim.canUseWeapon(this.weapon)) return 'throw';
@@ -724,6 +798,12 @@ export class ArenaScene extends Phaser.Scene {
       steps++;
     }
     if (steps === 6) this.accumulator = 0;
+
+    // The computer crew. Driven with real wall-clock time so it visibly thinks and aims,
+    // and so its search runs in slices across the frames of that pause rather than in one
+    // frame-stalling lump. `aiPace` MULTIPLIES that elapsed time: the driver counts its
+    // pauses down, so more elapsed time per frame is a shorter pause.
+    this.ai?.tick(Math.min(deltaMs, 200) * this.aiPace);
 
     this.resetPerTurnState();
     this.consumeEvents(this.sim.drainEvents());
@@ -928,14 +1008,46 @@ export class ArenaScene extends Phaser.Scene {
       return;
     }
 
-    if (!this.drag?.active) return;
-
     const anchor = { x: unit.body.position.x, y: unit.body.position.y };
-    const vector = { x: this.drag.pointer.x - anchor.x, y: this.drag.pointer.y - anchor.y };
-    const throwing = this.drag.mode === 'throw';
-    const spec = WEAPONS[this.weapon];
-    const weaponId: WeaponId = throwing && spec.kind === 'thrown' ? this.weapon : 'cherryBomb';
-    const preview = this.sim.previewSling(this.drag.mode, vector, weaponId);
+
+    /**
+     * What to draw an aim line for: the player's live drag, or the shot the computer is
+     * about to take.
+     *
+     * The AI's telegraph goes through the SAME rendering path on purpose. A separate
+     * "computer aiming" visual would be a second thing to keep in step with the physics,
+     * and the whole point is that the player sees exactly the arc the shot will follow —
+     * the same `previewSling` output the AI scored it with.
+     */
+    const telegraph = this.ai?.telegraph ?? null;
+    const aim: { mode: AimMode; vector: Vec2; weaponId: WeaponId; byComputer: boolean } | null =
+      telegraph
+        ? {
+            mode: telegraph.mode,
+            vector: telegraph.drag,
+            weaponId: telegraph.mode === 'throw' ? telegraph.weapon : 'cherryBomb',
+            byComputer: true,
+          }
+        : this.drag?.active
+          ? {
+              mode: this.drag.mode,
+              vector: {
+                x: this.drag.pointer.x - anchor.x,
+                y: this.drag.pointer.y - anchor.y,
+              },
+              weaponId:
+                this.drag.mode === 'throw' && WEAPONS[this.weapon].kind === 'thrown'
+                  ? this.weapon
+                  : 'cherryBomb',
+              byComputer: false,
+            }
+          : null;
+    if (!aim) return;
+
+    const throwing = aim.mode === 'throw';
+    const weaponId = aim.weaponId;
+    const vector = aim.vector;
+    const preview = this.sim.previewSling(aim.mode, vector, weaponId);
     if (!preview) return;
 
     const { solution, trajectory, origin, blocked } = preview;
@@ -960,14 +1072,18 @@ export class ArenaScene extends Phaser.Scene {
       return;
     }
 
-    // Rubber band: from the pointer to the unit, coloured by power.
+    // Rubber band: from the pointer to the unit, coloured by power. The computer's band is
+    // painted in its crew colour instead, so a shot coming at you never looks like one of
+    // your own.
     const bandColor = Phaser.Display.Color.Interpolate.ColorWithColor(
       Phaser.Display.Color.IntegerToColor(AIM.bandColorLow),
       Phaser.Display.Color.IntegerToColor(AIM.bandColorHigh),
       100,
       Math.round(solution.rawPower * 100)
     );
-    const bandHex = Phaser.Display.Color.GetColor(bandColor.r, bandColor.g, bandColor.b);
+    const bandHex = aim.byComputer
+      ? TEAMS[CPU_TEAM]!.color
+      : Phaser.Display.Color.GetColor(bandColor.r, bandColor.g, bandColor.b);
 
     const dragLen = Math.hypot(vector.x, vector.y);
     const clamped = Math.min(dragLen, SLING.maxDragPx);
@@ -979,9 +1095,12 @@ export class ArenaScene extends Phaser.Scene {
     g.lineBetween(anchor.x, anchor.y, bandEnd.x, bandEnd.y);
     g.fillStyle(bandHex, 1);
     g.fillCircle(bandEnd.x, bandEnd.y, 5);
-    // Max-drag ring: shows exactly where power saturates.
-    g.lineStyle(1, 0xffffff, 0.22);
-    g.strokeCircle(anchor.x, anchor.y, SLING.maxDragPx);
+    // Max-drag ring: shows exactly where power saturates. It is an affordance for a hand
+    // on a mouse, so the computer does not get one.
+    if (!aim.byComputer) {
+      g.lineStyle(1, 0xffffff, 0.22);
+      g.strokeCircle(anchor.x, anchor.y, SLING.maxDragPx);
+    }
 
     // Predicted arc.
     const points = trajectory.points;
@@ -1122,9 +1241,10 @@ export class ArenaScene extends Phaser.Scene {
     }
 
     // Pull right back for the wave — the whole point is watching it come.
+    const aiming = this.drag?.active || this.ai?.telegraph;
     const wantZoom = wave
       ? CAMERA.waveZoom
-      : this.drag?.active || this.inputMode() === 'global'
+      : aiming || this.inputMode() === 'global'
         ? CAMERA.aimZoom
         : CAMERA.idleZoom;
     const zoom = Phaser.Math.Linear(this.cameras.main.zoom, wantZoom, CAMERA.zoomLerp);
@@ -1307,27 +1427,34 @@ export class ArenaScene extends Phaser.Scene {
       );
     }
 
+    const vsCpu = this.setup.mode === 'cpu';
+    const playerWon = vsCpu && !draw && winner !== CPU_TEAM;
+    const headline = draw
+      ? 'Both crews lost!'
+      : vsCpu
+        ? playerWon
+          ? 'You win!'
+          : 'The computer wins!'
+        : `${winnerTeam!.name} wins!`;
+    const subtitle = draw
+      ? 'Mutual destruction. Nobody sails home.'
+      : vsCpu
+        ? playerWon
+          ? `You beat the computer on ${AI.levels[this.setup.difficulty].label}.`
+          : `The computer took it on ${AI.levels[this.setup.difficulty].label}. Again?`
+        : 'The sea is theirs.';
+
     container.add(
       this.add
-        .text(
-          VIEW.width / 2,
-          y + 108,
-          draw ? 'Both crews lost!' : `${winnerTeam!.name} wins!`,
-          {
-            ...textStyle(30),
-            color: draw ? PALETTE.inkDim : hex(winnerTeam!.color),
-          }
-        )
+        .text(VIEW.width / 2, y + 108, headline, {
+          ...textStyle(30),
+          color: draw ? PALETTE.inkDim : hex(winnerTeam!.color),
+        })
         .setOrigin(0.5)
     );
     container.add(
       this.add
-        .text(
-          VIEW.width / 2,
-          y + 142,
-          draw ? 'Mutual destruction. Nobody sails home.' : 'The sea is theirs.',
-          textStyle(14, PALETTE.inkDim)
-        )
+        .text(VIEW.width / 2, y + 142, subtitle, textStyle(14, PALETTE.inkDim))
         .setOrigin(0.5)
     );
 
@@ -1338,7 +1465,9 @@ export class ArenaScene extends Phaser.Scene {
       'Rematch',
       () => {
         sfx.play('click');
-        this.scene.restart();
+        // Same opponent, same difficulty. A rematch that silently dropped back to hot seat
+        // would be the last thing anybody expects from a button called "Rematch".
+        this.scene.restart(this.setup);
       },
       { width: 176, height: 48, badge: 'R' }
     );
@@ -1386,7 +1515,21 @@ export class ArenaScene extends Phaser.Scene {
 
     const t = this.sim.turn;
     const team = TEAMS[t.team]!;
+    const cpu = this.cpuTurn();
     const phaseLabel = (() => {
+      // While the computer holds the turn, the phase label reports what IT is doing.
+      // "MOVE or FIRE" is an instruction, and instructing the player during a turn they
+      // cannot act in is the single most confusing thing this HUD could say.
+      if (cpu && this.ai) {
+        switch (this.ai.phase) {
+          case 'thinking':
+            return 'thinking\u2026';
+          case 'aiming':
+            return 'taking aim\u2026';
+          default:
+            break;
+        }
+      }
       switch (t.phase) {
         case 'awaitMove':
           return t.canMove() ? 'MOVE or FIRE' : 'FIRE';
@@ -1404,7 +1547,7 @@ export class ArenaScene extends Phaser.Scene {
     })();
 
     this.bannerText.setText(
-      `Turn ${t.turnNumber}  \u00b7  P${t.team + 1} ${team.name}  \u00b7  ${phaseLabel}`
+      `Turn ${t.turnNumber}  \u00b7  ${this.crewLabel(t.team)}  \u00b7  ${phaseLabel}`
     );
     this.bannerText.setColor(hex(team.color));
 
@@ -1420,6 +1563,14 @@ export class ArenaScene extends Phaser.Scene {
       this.hintText.setText('');
       return;
     }
+
+    if (cpu) {
+      this.hudText.setText(this.ai?.reason ? `the computer is ${this.ai.reason}` : 'the computer is taking its turn');
+      this.hudText.setColor(hex(TEAMS[CPU_TEAM]!.color));
+      this.hintText.setText('sit tight \u00b7  [m] mute  \u00b7  [esc] main menu');
+      return;
+    }
+
     const action =
       mode === 'place'
         ? `click a valid spot to drop a crate  (${t.actionsRemaining} left this turn)`
@@ -1435,6 +1586,21 @@ export class ArenaScene extends Phaser.Scene {
       '[1-5] weapon  \u00b7  [space] sling instead  \u00b7  [tab] other pirate  \u00b7  ' +
         '[enter] end turn  \u00b7  [m] mute  \u00b7  right-click / [esc] cancels'
     );
+  }
+
+  /**
+   * How a crew is named in the HUD.
+   *
+   * In hot seat both crews are players, so "P1"/"P2" is exactly right. Against the
+   * computer it is not: the blue crew is not a second player, and labelling it "P2 Blue
+   * Crew" is what made it unclear whose turn it was.
+   */
+  private crewLabel(team: number): string {
+    const name = TEAMS[team]!.name;
+    if (this.setup.mode !== 'cpu') return `P${team + 1} ${name}`;
+    return team === CPU_TEAM
+      ? `Computer \u00b7 ${name} (${AI.levels[this.setup.difficulty].label})`
+      : `You \u00b7 ${name}`;
   }
 
   /**
@@ -1484,7 +1650,9 @@ export class ArenaScene extends Phaser.Scene {
       });
 
       const alive = this.sim.units(team.id).length;
-      this.teamNameLabels[team.id]!.setText(`${team.name}  \u00b7  ${alive} left`);
+      const who =
+        this.setup.mode === 'cpu' && team.id === CPU_TEAM ? 'Computer' : team.name;
+      this.teamNameLabels[team.id]!.setText(`${who}  \u00b7  ${alive} left`);
       this.teamNameLabels[team.id]!.setAlpha(active ? 1 : 0.55);
     }
   }
@@ -1561,14 +1729,15 @@ export class ArenaScene extends Phaser.Scene {
   }
 
   private updateWeaponBar(): void {
+    const cpu = this.cpuTurn();
     for (const id of WEAPON_ORDER) {
       const button = this.weaponButtons.get(id);
       if (!button) continue;
       const ammo = this.sim.ammoFor(this.sim.turn.team, id);
-      button.setEnabled(this.sim.canUseWeapon(id));
-      button.setSelected(this.armed && this.weapon === id);
+      button.setEnabled(!cpu && this.sim.canUseWeapon(id));
+      button.setSelected(!cpu && this.armed && this.weapon === id);
       button.setSubtitle(ammo === Infinity ? '\u221e' : `${ammo} left`);
     }
-    this.endTurnButton.setEnabled(this.sim.turn.canEndTurn());
+    this.endTurnButton.setEnabled(!cpu && this.sim.turn.canEndTurn());
   }
 }
