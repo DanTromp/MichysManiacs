@@ -510,7 +510,20 @@ async function runViewport(viewport) {
 
   // ------------------------------------------------------------- sling him, by touch
 
-  const before = await readState();
+  /**
+   * Back to a fresh turn first, so the sling is thrown by the crew's DEFAULT pirate.
+   *
+   * The mate the check above selects stands on the left high platform, which is 190px
+   * wide with a drop on both sides — and the drag the game ends up holding is not
+   * identical between browsers, because the camera keeps lerping towards the unit while
+   * the finger is down and that moves the world point under it. Measured: 57.0px on Edge,
+   * 67.6px on the CI Chromium, from the same dispatched gesture. From that platform the
+   * two land very differently (107px against 8.7px), so asserting a travel distance there
+   * was measuring the arena's geometry, not whether touch works. The default pirate is on
+   * the 292px rock ledge, which is the same ground `verify-release.mjs` slings from.
+   */
+  await restart();
+  const before = await waitSettled();
   const from = (await unitsInView(before.team)).find((u) => u.id === before.activeUnitId);
   // Drag back and down: a real slingshot pull. 66x24 in VIEW units is the same gesture
   // the mouse suite uses, and is comfortably beyond `INPUT.tapSlopPx`.
@@ -538,7 +551,8 @@ async function runViewport(viewport) {
       afterMove.canMove === false &&
       afterMove.turnNumber === before.turnNumber,
     `displaced ${moved.toFixed(1)}px (floor ${MARGINS.minMovePx}), hasMoved ${afterMove.hasMoved}, ` +
-      `canMove ${afterMove.canMove}, phase ${afterMove.phase}, turn ${afterMove.turnNumber}`
+      `canMove ${afterMove.canMove}, phase ${afterMove.phase}, turn ${afterMove.turnNumber}, ` +
+      `from a ${held.dragLen.toFixed(1)}px drag`
   );
   note(
     'the rail shows MOVE spent',
