@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  createMatchStreams,
   generatedSeed,
   resolveMatchSeed,
   setupForNewMatch,
@@ -9,6 +10,8 @@ import {
 import { createRng } from '../src/core/rng';
 
 const choice = { mode: 'hotseat' as const, difficulty: 'normal' as const, hotseatStartingTeam: 0 as const };
+
+const draws = (rng: { next(): number }, n = 8): number[] => Array.from({ length: n }, () => rng.next());
 
 describe('match seed policy', () => {
   it('generates ordinary match seeds from the current time instead of a fixed seed', () => {
@@ -70,5 +73,66 @@ describe('match seed policy', () => {
     const cpu = setupForNewMatch({ ...choice, mode: 'cpu', hotseatStartingTeam: 1 }, '', 10);
     expect(startingTeam(cpu)).toBe(0);
     expect(startingTeam(setupForRematch(cpu, 11))).toBe(0);
+  });
+});
+
+/**
+ * The seam these guard is `createMatchStreams`, which is the wiring `ArenaScene.create()`
+ * uses. The tests above prove `MatchSetup.seed` carries the URL value and that `createRng`
+ * is deterministic; on their own they would still pass if the streams were built from a
+ * hardcoded seed, because neither one ever asks what the streams were derived FROM.
+ */
+describe('match PRNG streams', () => {
+  it('derives every stream from the setup seed, so a different seed gives different dice', () => {
+    const alpha = createMatchStreams(setupForNewMatch(choice, '?seed=alpha', 1));
+    const beta = createMatchStreams(setupForNewMatch(choice, '?seed=beta', 1));
+
+    expect(draws(alpha.sim)).not.toEqual(draws(beta.sim));
+    expect(draws(alpha.ai)).not.toEqual(draws(beta.ai));
+    expect(alpha.root.state).not.toBe(beta.root.state);
+  });
+
+  it('reproduces every stream exactly for the same explicit seed', () => {
+    const first = createMatchStreams(setupForNewMatch(choice, '?seed=repeat-me', 111));
+    const second = createMatchStreams(setupForNewMatch(choice, '?seed=repeat-me', 222));
+
+    expect(draws(first.sim)).toEqual(draws(second.sim));
+    expect(draws(first.ai)).toEqual(draws(second.ai));
+    expect(draws(first.root)).toEqual(draws(second.root));
+  });
+
+  it('keeps the AI stream separate from the simulation stream', () => {
+    const streams = createMatchStreams(setupForNewMatch(choice, '?seed=separate', 1));
+    expect(draws(streams.sim)).not.toEqual(draws(streams.ai));
+
+    // Drawing from the AI must not shift the simulation's sequence: that is the whole
+    // reason they are forks rather than one shared stream.
+    const undisturbed = createMatchStreams(setupForNewMatch(choice, '?seed=separate', 1));
+    draws(undisturbed.ai, 32);
+    expect(draws(undisturbed.sim)).toEqual(
+      draws(createMatchStreams(setupForNewMatch(choice, '?seed=separate', 1)).sim)
+    );
+  });
+
+  it('labels the AI stream by difficulty, so the tiers do not share one sequence', () => {
+    const seed = '?seed=difficulty';
+    const easy = createMatchStreams(setupForNewMatch({ ...choice, difficulty: 'easy' }, seed, 1));
+    const hard = createMatchStreams(setupForNewMatch({ ...choice, difficulty: 'hard' }, seed, 1));
+
+    expect(draws(easy.ai)).not.toEqual(draws(hard.ai));
+    // Same seed, so the simulation is unaffected by which opponent is playing.
+    expect(draws(easy.sim)).toEqual(draws(hard.sim));
+  });
+
+  it('carries an ordinary rematch to fresh dice and an explicit-seed rematch to the same dice', () => {
+    const ordinary = setupForNewMatch(choice, '', 10);
+    expect(draws(createMatchStreams(ordinary).sim)).not.toEqual(
+      draws(createMatchStreams(setupForRematch(ordinary, 11)).sim)
+    );
+
+    const pinned = setupForNewMatch(choice, '?seed=ABC', 10);
+    expect(draws(createMatchStreams(pinned).sim)).toEqual(
+      draws(createMatchStreams(setupForRematch(pinned, 11)).sim)
+    );
   });
 });

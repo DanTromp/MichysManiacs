@@ -47,6 +47,48 @@ page.on('console', (m) => {
 
 const url = pathToFileURL(file).href;
 console.log(`opening ${url}`);
+
+// The artifact must be newer than the sources it was built from.
+//
+// Without this, a build that fails typecheck leaves the PREVIOUS PirateGame.html on disk
+// and this suite happily verifies it — reporting PASS for code that does not compile.
+// That was found while falsifying the summary guard: `npm run build:release` exited
+// non-zero on a TS6133, and the whole 21-check suite went green against a stale file.
+const artifactAge = await (async () => {
+  const built = (await fs.stat(file)).mtimeMs;
+  const roots = [path.join(repoRoot, 'src'), path.join(repoRoot, 'index.html')];
+  let newestSource = 0;
+  let newestPath = '';
+  const walk = async (p) => {
+    const stat = await fs.stat(p).catch(() => null);
+    if (!stat) return;
+    if (stat.isDirectory()) {
+      for (const entry of await fs.readdir(p)) await walk(path.join(p, entry));
+      return;
+    }
+    if (stat.mtimeMs > newestSource) {
+      newestSource = stat.mtimeMs;
+      newestPath = path.relative(repoRoot, p);
+    }
+  };
+  for (const r of roots) await walk(r);
+  return { built, newestSource, newestPath, stale: newestSource > built };
+})();
+if (artifactAge.stale) {
+  throw new Error(
+    `release/PirateGame.html is OLDER than ${artifactAge.newestPath} ` +
+      `(artifact ${new Date(artifactAge.built).toISOString()}, source ${new Date(
+        artifactAge.newestSource
+      ).toISOString()}). Run \`npm run build:release\` and check it succeeded — a failed ` +
+      `build leaves the previous artifact in place, and verifying that proves nothing.`
+  );
+}
+console.log(
+  `  artifact freshness: built ${new Date(artifactAge.built).toISOString()}, newest source ${
+    artifactAge.newestPath
+  } ${new Date(artifactAge.newestSource).toISOString()}`
+);
+
 await page.goto(url);
 await page.waitForTimeout(2200);
 
@@ -76,6 +118,56 @@ const sceneKey = () =>
   page.evaluate(() =>
     window.__game.scene.getScenes(true).map((s) => s.scene.key).join(',')
   );
+
+/**
+ * Wait for a CONDITION, never for the clock.
+ *
+ * Polls inside the page on requestAnimationFrame with a generous ceiling and throws
+ * loudly on timeout, rather than sleeping and then reading whatever happens to be there.
+ * Session 1 lost three checks to fixed sleeps that turned out to be measuring CI's frame
+ * rate; the contract now forbids a browser check asserting a wall-clock duration.
+ */
+async function waitFor(label, fn, arg = undefined, timeoutMs = 8000) {
+  try {
+    await page.waitForFunction(fn, arg, { polling: 'raf', timeout: timeoutMs });
+  } catch {
+    const seen = await page.evaluate(fn, arg).catch((e) => `<evaluate failed: ${e.message}>`);
+    throw new Error(
+      `timed out after ${timeoutMs}ms waiting for ${label} (condition still ${JSON.stringify(seen)})`
+    );
+  }
+}
+
+/**
+ * Let the engine process what it has just been handed, counted in FRAMES rather than
+ * milliseconds. Phaser's InputPlugin queues newly interactive objects and splices them
+ * into its hit-test list on its next update, so a button clicked in the same frame its
+ * overlay was built is not hittable yet. This is not an assertion and nothing is measured
+ * from it — it is the frame-based equivalent of letting the engine catch up.
+ */
+const settleFrames = (count = 3) =>
+  page.evaluate(
+    (n) =>
+      new Promise((resolve) => {
+        let left = n;
+        const tick = () => (left-- <= 0 ? resolve() : requestAnimationFrame(tick));
+        requestAnimationFrame(tick);
+      }),
+    count
+  );
+
+/** Wait for an overlay to be both open and hittable, then it is safe to click. */
+async function overlayReady(kind) {
+  await waitFor(
+    `the ${kind} overlay to open`,
+    (want) => {
+      const scene = window.__game.scene.getScene('arena');
+      return scene.overlayKind === want && Boolean(scene.overlay);
+    },
+    kind
+  );
+  await settleFrames();
+}
 
 console.log(`  scene after boot: ${await sceneKey()}`);
 await shot('01-menu');
@@ -144,32 +236,58 @@ console.log('  state after boot:', JSON.stringify(before));
 if (!before) throw new Error('the scene did not expose its simulation (window.__game missing?)');
 
 // --- pause is modal and freezes gameplay -------------------------------------------
+// Control, then treatment, both counted in rAF ticks INSIDE the page. The first version
+// slept 350ms and asserted the frame counter had not moved — but on a loaded CI box "no
+// frames advanced" is also what a perfectly healthy running game looks like, so it could
+// pass while proving nothing. Measuring the running rate first gives the check a margin.
+const advanceWhileRunning = await page.evaluate(async () => {
+  const scene = window.__game.scene.getScene('arena');
+  const start = scene.sim.frameCount;
+  for (let i = 0; i < 30; i++) await new Promise((r) => requestAnimationFrame(r));
+  return scene.sim.frameCount - start;
+});
 await page.keyboard.press('Escape');
-await page.waitForTimeout(150);
-const pausedBefore = await page.evaluate(() => {
+await overlayReady('pause');
+const paused = await page.evaluate(async () => {
   const scene = window.__game.scene.getScene('arena');
-  return { kind: scene.overlayKind, frame: scene.sim.frameCount, turn: scene.sim.turn.turnNumber };
+  const startFrame = scene.sim.frameCount;
+  const startTurn = scene.sim.turn.turnNumber;
+  for (let i = 0; i < 30; i++) await new Promise((r) => requestAnimationFrame(r));
+  return {
+    frames: scene.sim.frameCount - startFrame,
+    turnMoved: scene.sim.turn.turnNumber !== startTurn,
+    kind: scene.overlayKind,
+  };
 });
-await page.waitForTimeout(350);
-const pausedAfter = await page.evaluate(() => {
-  const scene = window.__game.scene.getScene('arena');
-  return { kind: scene.overlayKind, frame: scene.sim.frameCount, turn: scene.sim.turn.turnNumber };
-});
-const pauseFreezesGameplay =
-  pausedBefore.kind === 'pause' &&
-  pausedAfter.kind === 'pause' &&
-  pausedAfter.frame === pausedBefore.frame &&
-  pausedAfter.turn === pausedBefore.turn;
-console.log('  pause freeze:', JSON.stringify({ pausedBefore, pausedAfter }));
-await clickView(480, 243); // Restart match
-await page.waitForTimeout(150);
-const restartGuarded = await page.evaluate(
-  () => window.__game.scene.getScene('arena').overlayKind === 'confirmRestart'
+console.log(
+  `  pause freeze: over 30 rAF ticks the sim advanced ${advanceWhileRunning} frames while running and ${paused.frames} while paused`
 );
+const pauseFreezesGameplay =
+  advanceWhileRunning >= 10 && paused.frames === 0 && !paused.turnMoved && paused.kind === 'pause';
+
+// "Restart match" from a live match must ASK, not act. The discriminator is that the
+// match is still the same match afterwards, not merely that a dialog appeared.
+const beforeRestartClick = await page.evaluate(() => {
+  const scene = window.__game.scene.getScene('arena');
+  return { turnNumber: scene.sim.turn.turnNumber, frame: scene.sim.frameCount };
+});
+await clickView(480, 243); // Restart match
+await overlayReady('confirmRestart');
+const restartGuarded = await page.evaluate((before) => {
+  const scene = window.__game.scene.getScene('arena');
+  return (
+    scene.overlayKind === 'confirmRestart' &&
+    scene.sim.turn.turnNumber === before.turnNumber &&
+    scene.sim.frameCount === before.frame
+  );
+}, beforeRestartClick);
 await clickView(480, 350); // No, go back
-await page.waitForTimeout(150);
+await overlayReady('pause');
 await page.keyboard.press('Escape');
-await page.waitForTimeout(150);
+await waitFor(
+  'the pause overlay to close',
+  () => window.__game.scene.getScene('arena').overlayKind === null
+);
 const resumed = await page.evaluate(
   () => window.__game.scene.getScene('arena').overlayKind === null
 );
@@ -602,13 +720,55 @@ if (state.phase !== 'gameOver') {
   state = await readState();
 }
 
-await page.waitForTimeout(900);
+await waitFor(
+  'the game-over overlay to appear',
+  () => {
+    const scene = window.__game.scene.getScene('arena');
+    return scene.sim.turn.phase === 'gameOver' && scene.overlayKind === 'gameOver';
+  },
+  undefined,
+  12000
+);
 await shot('10-victory');
 const reachedWinScreen = await page.evaluate(() => {
   const scene = window.__game.scene.getScene('arena');
   return Boolean(scene.overlay) && scene.sim.turn.phase === 'gameOver';
 });
 console.log(`  win screen shown: ${reachedWinScreen} (winner ${state.winner}, draw ${state.draw})`);
+
+// The post-match summary, read off the overlay the player is actually looking at.
+// The previous form asked only whether SOME overlay existed, so deleting the entire
+// summary — or rendering figures that disagreed with the tracker — left it green.
+const summaryOnScreen = await page.evaluate(() => {
+  const scene = window.__game.scene.getScene('arena');
+  const texts = (scene.overlay?.list ?? [])
+    .filter((o) => typeof o.text === 'string' && o.text.length > 0)
+    .map((o) => o.text);
+  return { snap: scene.summary.snapshot(), texts };
+});
+const snap = summaryOnScreen.snap;
+const factsLine = summaryOnScreen.texts.find((t) => t.includes('Turns '));
+const momentLine = summaryOnScreen.texts.find((t) => t.startsWith('Moment of the match:'));
+const expectedFacts = [
+  `Turns ${snap.turnsPlayed}`,
+  `Biggest hit ${snap.biggestHit ? `${snap.biggestHit.amount.toFixed(1)} damage` : 'no damage'}`,
+  `Drowned ${snap.piratesDrowned}`,
+  `Barrel chain ${snap.longestBarrelChain}`,
+  `Friendly fire ${snap.friendlyFireIncidents}`,
+];
+const missingFacts = factsLine ? expectedFacts.filter((f) => !factsLine.includes(f)) : expectedFacts;
+console.log(
+  `  summary on screen: turnsPlayed=${snap.turnsPlayed} facts=${JSON.stringify(factsLine ?? null)} moment=${JSON.stringify(momentLine ?? null)}${
+    missingFacts.length ? ` MISSING ${JSON.stringify(missingFacts)}` : ''
+  }`
+);
+// turnsPlayed > 0 is the population floor: a summary of a match that never happened
+// would otherwise satisfy every equality above with zeroes on both sides.
+const summaryAgreesWithHistory =
+  snap.turnsPlayed > 0 &&
+  Boolean(factsLine) &&
+  missingFacts.length === 0 &&
+  momentLine === `Moment of the match: ${snap.moment.label}`;
 
 // --- rematch, straight off the victory screen -------------------------------------
 const beforeRematchSetup = await page.evaluate(() => {
@@ -651,34 +811,66 @@ console.log('  rematch:', JSON.stringify(restart));
 await shot('11-rematch');
 
 // --- regression: an armed weapon must not leak across the turn boundary -----------
+// Pre-compute the drag coordinates BEFORE the turn ends: `toPage` costs two round-trips
+// to the page, and the handover window is under a second. Everything after the handover
+// begins is pure CDP input with no evaluate in between.
+const dragFrom = await toPage(430, 300);
+const dragTo = await toPage(530, 300);
+
 const handoverStarted = await page.evaluate(async () => {
   const scene = window.__game.scene.getScene('arena');
   const sim = scene.sim;
   scene.weapon = 'dynamite';
   scene.armed = true;
   const teamBefore = sim.turn.team;
+  const unit = sim.activeUnit;
   sim.endTurnEarly();
   const deadline = Date.now() + 9000;
   while (sim.turn.team === teamBefore && Date.now() < deadline) {
     await new Promise((r) => requestAnimationFrame(r));
   }
+  const next = sim.activeUnit;
   return {
     teamChanged: sim.turn.team !== teamBefore,
     framing: scene.handoverFraming,
     turnNumber: sim.turn.turnNumber,
     ammo: sim.inventory(sim.turn.team).dynamite,
     armed: scene.armed,
+    canMove: sim.turn.canMove(),
+    unitX: next ? next.body.position.x : null,
+    unitY: next ? next.body.position.y : null,
+    previousUnitId: unit ? unit.id : null,
   };
 });
+
+// A real mouse drag during the handover, not a keypress. Session 3 locks input until the
+// next crew is framed; the only thing the keyboard path proved was that the keyboard was
+// locked. A drag is the gesture that actually costs the player something — if the lock
+// misses it, the move is spent before the player has seen whose turn it is.
+await page.mouse.move(dragFrom.x, dragFrom.y);
+await page.mouse.down();
+await page.mouse.move(dragTo.x, dragTo.y, { steps: 8 });
+await page.mouse.up();
 await page.keyboard.press('2');
 const blockedDuringHandover = await page.evaluate((before) => {
   const scene = window.__game.scene.getScene('arena');
-  return (
-    scene.sim.turn.turnNumber === before.turnNumber &&
-    scene.sim.inventory(scene.sim.turn.team).dynamite === before.ammo &&
-    scene.armed === before.armed
-  );
+  const unit = scene.sim.activeUnit;
+  const movedPx =
+    unit && before.unitX !== null
+      ? Math.hypot(unit.body.position.x - before.unitX, unit.body.position.y - before.unitY)
+      : 0;
+  return {
+    // The drag: an accepted sling spends the move, so `canMove` going false is the tell.
+    stillCanMove: scene.sim.turn.canMove() === true && before.canMove === true,
+    movedPx,
+    // The keypress: arming a weapon mid-handover.
+    turnHeld: scene.sim.turn.turnNumber === before.turnNumber,
+    ammoHeld: scene.sim.inventory(scene.sim.turn.team).dynamite === before.ammo,
+    armedHeld: scene.armed === before.armed,
+    framingStillOpen: scene.handoverFraming,
+  };
 }, handoverStarted);
+console.log('  input during handover:', JSON.stringify(blockedDuringHandover));
 const armLeak = await page.evaluate(async () => {
   const scene = window.__game.scene.getScene('arena');
   const sim = scene.sim;
@@ -687,7 +879,6 @@ const armLeak = await page.evaluate(async () => {
     await new Promise((r) => requestAnimationFrame(r));
   }
   return {
-    teamChanged: true,
     armedAfterHandover: scene.armed,
     weaponAfterHandover: scene.weapon,
     canMove: sim.turn.canMove(),
@@ -698,19 +889,105 @@ const armLeak = await page.evaluate(async () => {
 console.log('  arm-leak check:', JSON.stringify(armLeak));
 
 // --- back to the menu -------------------------------------------------------------
+const beforeMenuClick = await page.evaluate(() => ({
+  turnNumber: window.__game.scene.getScene('arena').sim.turn.turnNumber,
+}));
 await page.keyboard.press('Escape');
-await page.waitForTimeout(150);
+await overlayReady('pause');
 await clickView(480, 355); // Main menu in pause overlay
-await page.waitForTimeout(150);
-const menuExitGuarded = await page.evaluate(() => {
+await overlayReady('confirmMenu');
+const menuExitGuarded = await page.evaluate((before) => {
   const scene = window.__game.scene.getScene('arena');
-  return scene.overlayKind === 'confirmMenu' && scene.sim.turn.phase !== 'gameOver';
-});
+  return (
+    scene.overlayKind === 'confirmMenu' &&
+    scene.sim.turn.phase !== 'gameOver' &&
+    // The match is still here: asking did not abandon it.
+    scene.sim.turn.turnNumber === before.turnNumber
+  );
+}, beforeMenuClick);
 await clickView(480, 290); // Yes, abandon
-await page.waitForTimeout(600);
+await waitFor('the menu scene to take over', () =>
+  window.__game.scene
+    .getScenes(true)
+    .map((s) => s.scene.key)
+    .includes('menu')
+);
 const backAtMenu = (await sceneKey()).includes('menu');
 console.log(`  guarded menu exit: ${menuExitGuarded}; returns to the menu: ${backAtMenu}`);
 await shot('12-back-to-menu');
+
+// --- ?seed= actually reaches the streams the match runs on ------------------------
+// `tests/seeding.test.ts` proves MatchSetup carries the URL seed and that createRng is
+// deterministic, but nothing headless can see the scene in between. This drives the real
+// artifact from file:// and compares the fork states the scene actually built. It needs
+// no oracle: same seed must converge, different seed must diverge, no seed must vary.
+//
+// Worth stating plainly, because it bounds what this check can mean: `Simulation` stores
+// its stream and never draws from it (src/game/simulation.ts:227), so today the only
+// consumer of seeded randomness is the AI. Comparing fork STATE rather than match outcome
+// is what makes this check falsifiable at all — an outcome comparison in hot seat would
+// pass with the seed deleted entirely. Recorded as DF-17.
+async function bootIntoArena(query) {
+  await page.goto(`${url}${query}`);
+  await waitFor(
+    `the menu after booting ${query || '(no query)'}`,
+    () =>
+      Boolean(window.__game) &&
+      window.__game.scene.getScenes(true).some((s) => s.scene.key === 'menu'),
+    undefined,
+    20000
+  );
+  await settleFrames();
+  await clickView(480 + 236 / 2 + 6, 194); // Hot seat
+  await settleFrames();
+  await clickView(480, 318); // Play
+  await waitFor(
+    `the arena after booting ${query || '(no query)'}`,
+    () => {
+      const scene = window.__game.scene.getScene('arena');
+      return Boolean(scene && scene.sim && scene.diagnostics);
+    },
+    undefined,
+    20000
+  );
+  return page.evaluate(() => {
+    const scene = window.__game.scene.getScene('arena');
+    return {
+      seed: scene.diagnostics.seed,
+      explicitSeed: scene.diagnostics.explicitSeed,
+      streams: { ...scene.diagnostics.streams },
+    };
+  });
+}
+
+const alphaFirst = await bootIntoArena('?seed=parity-alpha');
+const alphaSecond = await bootIntoArena('?seed=parity-alpha');
+const beta = await bootIntoArena('?seed=parity-beta');
+const freshFirst = await bootIntoArena('');
+const freshSecond = await bootIntoArena('');
+console.log(
+  `  seed streams: alpha=${JSON.stringify(alphaFirst)} / repeat=${JSON.stringify(
+    alphaSecond
+  )} / beta=${JSON.stringify(beta)}`
+);
+console.log(
+  `  fresh seeds vary: ${freshFirst.streams.sim} vs ${freshSecond.streams.sim} (explicit ${freshFirst.explicitSeed}/${freshSecond.explicitSeed})`
+);
+const sameSeedReproduces =
+  alphaFirst.seed === 'parity-alpha' &&
+  alphaFirst.explicitSeed === true &&
+  alphaSecond.seed === 'parity-alpha' &&
+  alphaFirst.streams.sim === alphaSecond.streams.sim &&
+  alphaFirst.streams.ai === alphaSecond.streams.ai;
+const differentSeedDiverges =
+  beta.seed === 'parity-beta' &&
+  beta.streams.sim !== alphaFirst.streams.sim &&
+  beta.streams.ai !== alphaFirst.streams.ai;
+const freshSeedVaries =
+  freshFirst.explicitSeed === false &&
+  freshSecond.explicitSeed === false &&
+  freshFirst.streams.sim !== freshSecond.streams.sim;
+const seedReachesTheStreams = sameSeedReproduces && differentSeedDiverges && freshSeedVaries;
 
 await browser.close();
 
@@ -721,11 +998,20 @@ if (errors.length) {
 }
 
 const missing = allWeapons.filter((w) => !usedWeapons.includes(w));
-const armCleared = armLeak.teamChanged && armLeak.armedAfterHandover === false;
+// `handoverStarted.teamChanged` is the measured one. The later read used to carry a
+// literal `teamChanged: true`, which meant both of these checks were AND-ing against a
+// constant and the turn boundary was no longer part of either discriminator.
+const armCleared = handoverStarted.teamChanged && armLeak.armedAfterHandover === false;
+const inputHeldDuringHandover =
+  blockedDuringHandover.stillCanMove &&
+  blockedDuringHandover.movedPx < 2 &&
+  blockedDuringHandover.turnHeld &&
+  blockedDuringHandover.ammoHeld &&
+  blockedDuringHandover.armedHeld;
 const handoverFramed =
-  armLeak.teamChanged &&
+  handoverStarted.teamChanged &&
   handoverStarted.framing &&
-  blockedDuringHandover &&
+  inputHeldDuringHandover &&
   armLeak.handoverFraming === false &&
   armLeak.deadTimeMs !== null &&
   armLeak.deadTimeMs < 1000 &&
@@ -759,6 +1045,8 @@ const checks = {
   'reached the win screen': reachedWinScreen,
   'rematch rebuilds the arena': restartClean,
   'ordinary hot-seat rematch changes seed and starter': rematchVaries,
+  'an explicit ?seed= reaches the match streams and reproduces': seedReachesTheStreams,
+  'post-match summary agrees with the tracked history': summaryAgreesWithHistory,
   'armed weapon cleared on handover': armCleared,
   'handover frames next crew in under one second': handoverFramed,
   'live menu exit requires confirmation': menuExitGuarded && backAtMenu,

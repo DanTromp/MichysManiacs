@@ -465,26 +465,40 @@ async function runViewport(viewport) {
   }
 
   // The new pause surface must be reachable and resumable by a real finger, not only by
-  // Escape in the mouse suite. Its modal promise is checked by watching the simulation's
-  // own frame counter remain unchanged.
-  await tapView(929, 30); // top-right menu icon
-  const pausedBefore = await page.evaluate(() => {
+  // Escape in the mouse suite. Its modal promise is checked by counting the simulation's
+  // own frames over rAF ticks — a fixed sleep proves nothing here, because "no frames
+  // advanced" is also what a running game looks like on a loaded machine.
+  const runningAdvance = await page.evaluate(async () => {
     const scene = window.__game.scene.getScene('arena');
-    return { kind: scene.overlayKind, frame: scene.sim.frameCount };
+    const start = scene.sim.frameCount;
+    for (let i = 0; i < 30; i++) await new Promise((r) => requestAnimationFrame(r));
+    return scene.sim.frameCount - start;
   });
-  await page.waitForTimeout(320);
-  const pausedAfter = await page.evaluate(() => {
+  await tapView(929, 30); // top-right menu icon
+  await page.waitForFunction(
+    () => window.__game.scene.getScene('arena').overlayKind === 'pause',
+    undefined,
+    { polling: 'raf', timeout: 8000 }
+  );
+  const pausedAdvance = await page.evaluate(async () => {
     const scene = window.__game.scene.getScene('arena');
-    return { kind: scene.overlayKind, frame: scene.sim.frameCount };
+    const start = scene.sim.frameCount;
+    for (let i = 0; i < 30; i++) await new Promise((r) => requestAnimationFrame(r));
+    return { frames: scene.sim.frameCount - start, kind: scene.overlayKind };
   });
   note(
     'pause is modal under touch',
-    pausedBefore.kind === 'pause' &&
-      pausedAfter.kind === 'pause' &&
-      pausedAfter.frame === pausedBefore.frame,
-    `frame ${pausedBefore.frame} -> ${pausedAfter.frame}`
+    runningAdvance >= 10 && pausedAdvance.frames === 0 && pausedAdvance.kind === 'pause',
+    `${runningAdvance} frames in 30 rAF ticks running, ${pausedAdvance.frames} paused`
   );
   await tapView(480, 187); // Resume
+  await page
+    .waitForFunction(
+      () => window.__game.scene.getScene('arena').overlayKind === null,
+      undefined,
+      { polling: 'raf', timeout: 8000 }
+    )
+    .catch(() => {});
   note(
     'Resume works under touch',
     await page.evaluate(() => window.__game.scene.getScene('arena').overlayKind === null)

@@ -45,7 +45,7 @@ import {
 } from '../config/tuning';
 import { Simulation, type Entity, type SimEvent } from '../game/simulation';
 import { AiBrain, AiDriver } from '../game/ai';
-import { createRng, type Rng } from '../core/rng';
+import { type Rng } from '../core/rng';
 import type { MatterNamespace, Vec2 } from '../core/matter';
 import { ensurePlaceholderArt, preloadArt, spriteSize, TEX } from '../render/art';
 import { sfx, type SfxName } from '../audio/sfx';
@@ -65,7 +65,7 @@ import { makeActionRail, type ActionRail, type StepState } from '../ui/actionRai
 import { Onboarding, type CoachSnapshot } from '../ui/onboarding';
 import { PlayerIntents, type AimMode, type PointerAt } from '../input/intents';
 import { currentSetup, type MatchSetup } from './MenuScene';
-import { setupForRematch, startingTeam } from '../game/matchSetup';
+import { createMatchStreams, setupForRematch, startingTeam } from '../game/matchSetup';
 import { MatchSummaryTracker } from '../game/summary';
 import { makePauseOverlay, type PauseOverlayMode } from '../ui/pauseOverlay';
 import { addSummaryOverlay } from '../ui/summaryOverlay';
@@ -166,10 +166,13 @@ export class ArenaScene extends Phaser.Scene {
     seed: string | number;
     explicitSeed: boolean;
     turnDeadTimeMs: number[];
+    /** Fork states of the live streams, so a browser check can compare them across loads. */
+    streams: { sim: number; ai: number };
   } = {
     seed: 0,
     explicitSeed: false,
     turnDeadTimeMs: [],
+    streams: { sim: 0, ai: 0 },
   };
 
   /**
@@ -261,7 +264,12 @@ export class ArenaScene extends Phaser.Scene {
     this.diagnostics.turnDeadTimeMs = [];
 
     const params = new URLSearchParams(location.search);
-    this.rng = createRng(this.setup.seed);
+    // One seed, three streams, derived in a Phaser-free function so a headless test can
+    // reach the wiring. `diagnostics.streams` records what the scene actually built, which
+    // is what `verify:release` compares across reloads to prove `?seed=` arrives here.
+    const streams = createMatchStreams(this.setup);
+    this.rng = streams.root;
+    this.diagnostics.streams = { sim: streams.sim.state, ai: streams.ai.state };
     const pace = Number(params.get('aiPace'));
     this.aiPace = Number.isFinite(pace) && pace > 0 ? pace : 1;
 
@@ -269,7 +277,7 @@ export class ArenaScene extends Phaser.Scene {
     const matter = (Phaser.Physics.Matter as unknown as { Matter: MatterNamespace }).Matter;
     this.sim = new Simulation({
       matter,
-      rng: this.rng.fork('sim'),
+      rng: streams.sim,
       startingTeam: startingTeam(this.setup),
     });
 
@@ -290,7 +298,7 @@ export class ArenaScene extends Phaser.Scene {
     this.ai =
       this.setup.mode === 'cpu'
         ? new AiDriver(
-            new AiBrain(this.setup.difficulty, this.rng.fork(`ai-${this.setup.difficulty}`)),
+            new AiBrain(this.setup.difficulty, streams.ai),
             this.sim,
             CPU_TEAM
           )
@@ -1001,9 +1009,9 @@ export class ArenaScene extends Phaser.Scene {
       return;
     }
     const centred =
-      Math.abs(this.cameraTargetX - unit.body.position.x) < 10 &&
-      Math.abs(this.cameraTargetY - unit.body.position.y) < 10 &&
-      Math.abs(this.cameras.main.zoom - CAMERA.idleZoom) < 0.005;
+      Math.abs(this.cameraTargetX - unit.body.position.x) < CAMERA.handoverCentrePx &&
+      Math.abs(this.cameraTargetY - unit.body.position.y) < CAMERA.handoverCentrePx &&
+      Math.abs(this.cameras.main.zoom - CAMERA.idleZoom) < CAMERA.handoverZoomEpsilon;
     if (!centred) return;
     this.handoverFraming = false;
     this.handoverText.setVisible(false);
@@ -1463,7 +1471,9 @@ export class ArenaScene extends Phaser.Scene {
     else if (this.sim.activeUnit) target = this.sim.activeUnit.body.position;
 
     if (target) {
-      const lerp = this.handoverFraming ? Math.max(CAMERA.lerp, 0.3) : CAMERA.lerp;
+      const lerp = this.handoverFraming
+        ? Math.max(CAMERA.lerp, CAMERA.handoverLerp)
+        : CAMERA.lerp;
       this.cameraTargetX = Phaser.Math.Linear(this.cameraTargetX, target.x, lerp);
       this.cameraTargetY = Phaser.Math.Linear(this.cameraTargetY, target.y, lerp);
       this.cameras.main.centerOn(this.cameraTargetX, this.cameraTargetY);
@@ -1481,7 +1491,9 @@ export class ArenaScene extends Phaser.Scene {
       : aiming || this.intents.inputMode() === 'global'
         ? CAMERA.aimZoom
         : CAMERA.idleZoom;
-    const zoomLerp = this.handoverFraming ? Math.max(CAMERA.zoomLerp, 0.3) : CAMERA.zoomLerp;
+    const zoomLerp = this.handoverFraming
+      ? Math.max(CAMERA.zoomLerp, CAMERA.handoverLerp)
+      : CAMERA.zoomLerp;
     const zoom = Phaser.Math.Linear(this.cameras.main.zoom, wantZoom, zoomLerp);
     this.cameras.main.setZoom(zoom);
   }
