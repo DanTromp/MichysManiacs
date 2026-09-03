@@ -45,7 +45,7 @@ import {
 } from '../config/tuning';
 import { Simulation, type Entity, type SimEvent } from '../game/simulation';
 import { AiBrain, AiDriver } from '../game/ai';
-import { createRng, type Rng } from '../core/rng';
+import { type Rng } from '../core/rng';
 import type { MatterNamespace, Vec2 } from '../core/matter';
 import { ensurePlaceholderArt, preloadArt, spriteSize, TEX } from '../render/art';
 import { sfx, type SfxName } from '../audio/sfx';
@@ -65,6 +65,10 @@ import { makeActionRail, type ActionRail, type StepState } from '../ui/actionRai
 import { Onboarding, type CoachSnapshot } from '../ui/onboarding';
 import { PlayerIntents, type AimMode, type PointerAt } from '../input/intents';
 import { currentSetup, type MatchSetup } from './MenuScene';
+import { createMatchStreams, setupForRematch, startingTeam } from '../game/matchSetup';
+import { MatchSummaryTracker } from '../game/summary';
+import { makePauseOverlay, type PauseOverlayMode } from '../ui/pauseOverlay';
+import { addSummaryOverlay } from '../ui/summaryOverlay';
 
 export class ArenaScene extends Phaser.Scene {
   private sim!: Simulation;
@@ -153,6 +157,23 @@ export class ArenaScene extends Phaser.Scene {
   private minimapRect!: Phaser.Geom.Rectangle;
 
   private overlay: Phaser.GameObjects.Container | null = null;
+  private overlayKind: PauseOverlayMode | 'gameOver' | null = null;
+  private summary = new MatchSummaryTracker();
+  private handoverFraming = false;
+  private handoverElapsedMs = 0;
+  private handoverText!: Phaser.GameObjects.Text;
+  readonly diagnostics: {
+    seed: string | number;
+    explicitSeed: boolean;
+    turnDeadTimeMs: number[];
+    /** Fork states of the live streams, so a browser check can compare them across loads. */
+    streams: { sim: number; ai: number };
+  } = {
+    seed: 0,
+    explicitSeed: false,
+    turnDeadTimeMs: [],
+    streams: { sim: 0, ai: 0 },
+  };
 
   /**
    * Native lifecycle listeners, kept so `shutdown` can remove them.
@@ -174,7 +195,13 @@ export class ArenaScene extends Phaser.Scene {
   private lastTurnNumber = 0;
 
   /** Hot seat, or one human against the computer. Chosen in the menu. */
-  private setup: MatchSetup = { mode: 'hotseat', difficulty: 'normal' };
+  private setup: MatchSetup = {
+    mode: 'hotseat',
+    difficulty: 'normal',
+    seed: 0,
+    explicitSeed: false,
+    hotseatStartingTeam: 0,
+  };
   /** Non-null only in `cpu` mode. Drives team `CPU_TEAM` through the public API. */
   private ai: AiDriver | null = null;
   /**
@@ -203,6 +230,9 @@ export class ArenaScene extends Phaser.Scene {
     this.setup = {
       mode: data?.mode ?? fallback.mode,
       difficulty: data?.difficulty ?? fallback.difficulty,
+      seed: data?.seed ?? fallback.seed,
+      explicitSeed: data?.explicitSeed ?? fallback.explicitSeed,
+      hotseatStartingTeam: data?.hotseatStartingTeam ?? fallback.hotseatStartingTeam,
     };
   }
 
@@ -225,35 +255,52 @@ export class ArenaScene extends Phaser.Scene {
     this.lastTurnNumber = 0;
     this.teamNameLabels = [];
     this.overlay = null;
+    this.overlayKind = null;
+    this.summary = new MatchSummaryTracker();
+    this.handoverFraming = false;
+    this.handoverElapsedMs = 0;
+    this.diagnostics.seed = this.setup.seed;
+    this.diagnostics.explicitSeed = this.setup.explicitSeed;
+    this.diagnostics.turnDeadTimeMs = [];
 
     const params = new URLSearchParams(location.search);
-    const seed = params.get('seed') ?? 'michy';
-    this.rng = createRng(seed);
+    // One seed, three streams, derived in a Phaser-free function so a headless test can
+    // reach the wiring. `diagnostics.streams` records what the scene actually built, which
+    // is what `verify:release` compares across reloads to prove `?seed=` arrives here.
+    const streams = createMatchStreams(this.setup);
+    this.rng = streams.root;
+    this.diagnostics.streams = { sim: streams.sim.state, ai: streams.ai.state };
     const pace = Number(params.get('aiPace'));
     this.aiPace = Number.isFinite(pace) && pace > 0 ? pace : 1;
 
     // Phaser's vendored Matter namespace — the exact copy the Stage 0 gate measured.
     const matter = (Phaser.Physics.Matter as unknown as { Matter: MatterNamespace }).Matter;
-    this.sim = new Simulation({ matter, rng: this.rng.fork('sim') });
+    this.sim = new Simulation({
+      matter,
+      rng: streams.sim,
+      startingTeam: startingTeam(this.setup),
+    });
 
     // Everything the player can ask for, behind one surface. Built here rather than in a
     // field initialiser because it holds a reference to `sim`, which a rematch replaces.
     this.intents = new PlayerIntents(this.sim, {
-      isLocked: () => this.cpuTurn(),
+      isLocked: () => this.cpuTurn() || this.handoverFraming,
       isBlocked: () => this.overlay !== null,
       sound: (name: SfxName) => sfx.play(name),
       // Session 1 adds the intent; Session 3 owns the pause overlay and the confirmation
       // that stops a stray tap abandoning a live match (DF-03). Until then this is exactly
       // what Escape and the Menu icon have always done.
-      pause: () => this.scene.start('menu'),
+      pause: () => this.togglePause(),
     });
 
     // The computer crew, if there is one. It gets its own PRNG stream so its dice never
-    // shift the simulation's, and a match is reproducible from the seed either way.
+    // shift the simulation's. Note that the simulation draws from its stream nowhere today
+    // (ADR 0008 / DF-17): the seed reproduces the AI and the presentation, and the core
+    // rules are deterministic from the player's inputs alone.
     this.ai =
       this.setup.mode === 'cpu'
         ? new AiDriver(
-            new AiBrain(this.setup.difficulty, this.rng.fork(`ai-${this.setup.difficulty}`)),
+            new AiBrain(this.setup.difficulty, streams.ai),
             this.sim,
             CPU_TEAM
           )
@@ -295,6 +342,16 @@ export class ArenaScene extends Phaser.Scene {
     this.drawTerrain();
 
     this.buildHud();
+    this.handoverText = this.add
+      .text(VIEW.width / 2, VIEW.height / 2 - 88, '', {
+        ...textStyle(26),
+        backgroundColor: '#150e09',
+        padding: { x: 18, y: 10 },
+      })
+      .setOrigin(0.5)
+      .setDepth(900)
+      .setVisible(false);
+    this.uiRoot.add(this.handoverText);
     this.bindInput();
     this.bindLifecycle();
 
@@ -851,7 +908,7 @@ export class ArenaScene extends Phaser.Scene {
       this.intents.openPause();
     });
     this.input.keyboard?.on('keydown-R', () => {
-      if (this.sim.turn.phase === 'gameOver') this.scene.restart(this.setup);
+      if (this.sim.turn.phase === 'gameOver') this.scene.restart(setupForRematch(this.setup));
     });
     this.input.keyboard?.on('keydown-M', () => {
       const muted = sfx.toggleMute();
@@ -879,6 +936,15 @@ export class ArenaScene extends Phaser.Scene {
   // ------------------------------------------------------------------ main loop
 
   override update(_time: number, deltaMs: number): void {
+    if (
+      this.overlayKind === 'pause' ||
+      this.overlayKind === 'settings' ||
+      this.overlayKind === 'confirmRestart' ||
+      this.overlayKind === 'confirmMenu'
+    ) {
+      return;
+    }
+    if (this.handoverFraming) this.handoverElapsedMs += Math.min(deltaMs, 200);
     // Fixed timestep. rAF deltas never reach the solver; a long frame (tab switch,
     // breakpoint) is clamped rather than replayed as one enormous step.
     this.accumulator += Math.min(deltaMs, 200);
@@ -903,6 +969,7 @@ export class ArenaScene extends Phaser.Scene {
     this.drawWave();
     this.drawAim();
     this.updateCamera();
+    this.updateHandoverFraming();
     this.updateHud();
     this.onboarding.render(this.coachSnapshot(), deltaMs);
     this.drawCoachHighlight();
@@ -915,11 +982,43 @@ export class ArenaScene extends Phaser.Scene {
    * correctly irreversible.
    */
   private resetPerTurnState(): void {
+    if (this.overlay !== null) return;
     const turnNumber = this.sim.turn.turnNumber;
     if (turnNumber === this.lastTurnNumber) return;
     if (this.lastTurnNumber !== 0) sfx.play('turn');
+    if (this.lastTurnNumber !== 0) {
+      this.handoverFraming = true;
+      this.handoverElapsedMs = 0;
+      const team = this.sim.turn.team;
+      const ownership =
+        this.setup.mode === 'hotseat'
+          ? `Player ${team + 1} — ${TEAMS[team]!.name}`
+          : team === CPU_TEAM
+            ? `Computer — ${TEAMS[team]!.name}`
+            : `Your turn — ${TEAMS[team]!.name}`;
+      this.handoverText.setText(ownership).setColor(hex(TEAMS[team]!.color)).setVisible(true);
+    }
     this.lastTurnNumber = turnNumber;
     this.intents.resetForNewTurn();
+  }
+
+  private updateHandoverFraming(): void {
+    if (!this.handoverFraming) return;
+    const unit = this.sim.activeUnit;
+    if (!unit) {
+      this.handoverFraming = false;
+      this.handoverText.setVisible(false);
+      return;
+    }
+    const centred =
+      Math.abs(this.cameraTargetX - unit.body.position.x) < CAMERA.handoverCentrePx &&
+      Math.abs(this.cameraTargetY - unit.body.position.y) < CAMERA.handoverCentrePx &&
+      Math.abs(this.cameras.main.zoom - CAMERA.idleZoom) < CAMERA.handoverZoomEpsilon;
+    if (!centred) return;
+    this.handoverFraming = false;
+    this.handoverText.setVisible(false);
+    this.diagnostics.turnDeadTimeMs.push(this.handoverElapsedMs);
+    this.handoverElapsedMs = 0;
   }
 
   // ------------------------------------------------------------------ onboarding
@@ -1374,8 +1473,11 @@ export class ArenaScene extends Phaser.Scene {
     else if (this.sim.activeUnit) target = this.sim.activeUnit.body.position;
 
     if (target) {
-      this.cameraTargetX = Phaser.Math.Linear(this.cameraTargetX, target.x, CAMERA.lerp);
-      this.cameraTargetY = Phaser.Math.Linear(this.cameraTargetY, target.y, CAMERA.lerp);
+      const lerp = this.handoverFraming
+        ? Math.max(CAMERA.lerp, CAMERA.handoverLerp)
+        : CAMERA.lerp;
+      this.cameraTargetX = Phaser.Math.Linear(this.cameraTargetX, target.x, lerp);
+      this.cameraTargetY = Phaser.Math.Linear(this.cameraTargetY, target.y, lerp);
       this.cameras.main.centerOn(this.cameraTargetX, this.cameraTargetY);
     }
 
@@ -1391,13 +1493,17 @@ export class ArenaScene extends Phaser.Scene {
       : aiming || this.intents.inputMode() === 'global'
         ? CAMERA.aimZoom
         : CAMERA.idleZoom;
-    const zoom = Phaser.Math.Linear(this.cameras.main.zoom, wantZoom, CAMERA.zoomLerp);
+    const zoomLerp = this.handoverFraming
+      ? Math.max(CAMERA.zoomLerp, CAMERA.handoverLerp)
+      : CAMERA.zoomLerp;
+    const zoom = Phaser.Math.Linear(this.cameras.main.zoom, wantZoom, zoomLerp);
     this.cameras.main.setZoom(zoom);
   }
 
   // ------------------------------------------------------------------ events + vfx
 
   private consumeEvents(events: SimEvent[]): void {
+    this.summary.consume(events);
     for (const ev of events) {
       switch (ev.type) {
         case 'explosion':
@@ -1574,10 +1680,56 @@ export class ArenaScene extends Phaser.Scene {
 
   // ------------------------------------------------------------------ game over
 
+  private togglePause(): void {
+    if (this.overlayKind === 'gameOver') {
+      this.scene.start('menu');
+      return;
+    }
+    if (this.overlayKind === 'pause') {
+      this.closePause();
+      return;
+    }
+    if (this.overlayKind === 'settings' || this.overlayKind === 'confirmRestart' || this.overlayKind === 'confirmMenu') {
+      this.showPause('pause');
+      return;
+    }
+    this.intents.cancel('locked');
+    this.showPause('pause');
+  }
+
+  private showPause(mode: PauseOverlayMode): void {
+    this.overlay?.destroy(true);
+    this.overlayKind = mode;
+    this.overlay = makePauseOverlay(this, mode, {
+      resume: () => this.closePause(),
+      restart: () => {
+        sfx.play('click');
+        this.scene.restart(this.setup);
+      },
+      mainMenu: () => {
+        sfx.play('click');
+        this.scene.start('menu');
+      },
+      show: (next) => {
+        sfx.play('click');
+        this.showPause(next);
+      },
+    });
+    this.uiRoot.add(this.overlay);
+  }
+
+  private closePause(): void {
+    this.overlay?.destroy(true);
+    this.overlay = null;
+    this.overlayKind = null;
+    this.soundButton.setTexture(sfx.muted ? TEX.uiSoundOff : TEX.uiSoundOn);
+    sfx.play('click');
+  }
+
   private showGameOver(winner: number | null, draw: boolean): void {
     if (this.overlay) return;
     const w = 460;
-    const h = 268;
+    const h = 350;
     const x = (VIEW.width - w) / 2;
     const y = (VIEW.height - h) / 2;
     const winnerTeam = draw ? null : TEAMS[winner ?? 0]!;
@@ -1626,23 +1778,25 @@ export class ArenaScene extends Phaser.Scene {
         .setOrigin(0.5)
     );
 
+    addSummaryOverlay(this, container, this.summary.snapshot(), y + 174);
+
     const rematch = makeButton(
       this,
       VIEW.width / 2 - 96,
-      y + 206,
+      y + 288,
       'Rematch',
       () => {
         sfx.play('click');
         // Same opponent, same difficulty. A rematch that silently dropped back to hot seat
         // would be the last thing anybody expects from a button called "Rematch".
-        this.scene.restart(this.setup);
+        this.scene.restart(setupForRematch(this.setup));
       },
       { width: 176, height: 48, badge: 'R' }
     );
     const menu = makeButton(
       this,
       VIEW.width / 2 + 96,
-      y + 206,
+      y + 288,
       'Main menu',
       () => {
         sfx.play('click');
@@ -1654,6 +1808,7 @@ export class ArenaScene extends Phaser.Scene {
 
     this.uiRoot.add(container);
     this.overlay = container;
+    this.overlayKind = 'gameOver';
   }
 
   // ------------------------------------------------------------------ hud paint

@@ -35,12 +35,13 @@ import {
   type IconButton,
 } from '../ui/kit';
 import { ensurePlaceholderArt, TEX } from '../render/art';
+import {
+  setupForNewMatch,
+  type MatchSetup,
+  type TeamId,
+} from '../game/matchSetup';
 
-/** What the arena scene is started with. */
-export interface MatchSetup {
-  mode: GameMode;
-  difficulty: Difficulty;
-}
+export type { MatchSetup } from '../game/matchSetup';
 
 /**
  * The last choice, kept in module scope so it survives leaving and re-entering the menu,
@@ -49,10 +50,16 @@ export interface MatchSetup {
  * In memory only: `localStorage` is unreliable under `file://` (DESIGN.md), and losing a
  * menu choice on reload is not worth a storage exception on the player's desktop.
  */
-let lastSetup: MatchSetup = { mode: 'cpu', difficulty: 'normal' };
+type MenuChoice = Pick<MatchSetup, 'mode' | 'difficulty'>;
+
+let lastSetup: MenuChoice = { mode: 'cpu', difficulty: 'normal' };
+let hotseatStartingTeam: TeamId = 0;
 
 export function currentSetup(): MatchSetup {
-  return { ...lastSetup };
+  return setupForNewMatch(
+    { ...lastSetup, hotseatStartingTeam },
+    typeof location === 'undefined' ? '' : location.search
+  );
 }
 
 /** Layout, in one place. The menu is a fixed 960x540 composition. */
@@ -280,7 +287,9 @@ export class MenuScene extends Phaser.Scene {
     // The gesture that lets the AudioContext start.
     sfx.unlock();
     sfx.play('click');
-    this.scene.start('arena', currentSetup());
+    const setup = currentSetup();
+    hotseatStartingTeam = setup.hotseatStartingTeam;
+    this.scene.start('arena', setup);
   }
 
   // ------------------------------------------------------------------ decoration

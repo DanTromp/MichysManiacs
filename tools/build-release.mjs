@@ -13,6 +13,7 @@ import { build } from 'vite';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { computeFingerprint, embedProvenance } from './release-provenance.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const outDir = path.join(repoRoot, 'release');
@@ -78,6 +79,15 @@ if (problems.length > 0) {
   throw new Error(`release/${finalName} would not run from file://\n  - ${problems.join('\n  - ')}`);
 }
 
+// Stamp the sources this artifact was built from, so the browser verifiers can refuse to
+// run against a stale one (DF-18). Content hashes, not timestamps — see the helper.
+const provenance = await computeFingerprint(repoRoot);
+html = embedProvenance(html, provenance);
+await fs.writeFile(path.join(outDir, finalName), html, 'utf8');
+
 const bytes = Buffer.byteLength(html, 'utf8');
 console.log(`\nrelease/${finalName}  ${(bytes / 1024 / 1024).toFixed(2)} MB`);
 console.log('  single file, classic script, all assets inlined — double-click to play.');
+console.log(
+  `  provenance ${provenance.hash.slice(0, 16)}… over ${provenance.fileCount} production inputs.`
+);

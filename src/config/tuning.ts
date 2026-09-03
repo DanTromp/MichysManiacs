@@ -669,6 +669,17 @@ export const CAMERA = {
   /** Pulled well back for the tidal wave — the whole point is watching it come. */
   waveZoom: 0.66,
   zoomLerp: 0.06,
+  /**
+   * Turn handover. The camera is "settled on the next crew" once it is within
+   * `handoverCentrePx` of the unit on both axes and within `handoverZoomEpsilon` of
+   * `idleZoom`; that is the moment input unlocks and the dead time is recorded.
+   * `handoverLerp` is the floor applied to `lerp` and `zoomLerp` while framing, so the
+   * handover converges faster than ordinary following. These govern how long the player
+   * waits between turns, which is a gameplay-pacing figure, not a rendering detail.
+   */
+  handoverCentrePx: 10,
+  handoverZoomEpsilon: 0.005,
+  handoverLerp: 0.3,
 } as const;
 
 export const AUDIO = {

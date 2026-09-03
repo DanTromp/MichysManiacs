@@ -32,12 +32,16 @@ import { chromium } from 'playwright';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import fs from 'node:fs/promises';
+import { requireCurrentArtifact } from './release-provenance.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const file = path.join(repoRoot, 'release', 'PirateGame.html');
 const shotDir = path.join(repoRoot, 'release', 'shots');
 await fs.access(file);
 await fs.mkdir(shotDir, { recursive: true });
+
+// Fail closed on a stale artifact before launching a browser (DF-18).
+await requireCurrentArtifact(repoRoot, file);
 
 const touchEnabled = process.env.TOUCH_OFF !== '1';
 if (!touchEnabled) {
@@ -459,9 +463,50 @@ async function runViewport(viewport) {
     ]) {
       note(label, false, 'skipped: never reached the arena');
     }
+
     await context.close();
     return { viewport: viewport.name, checks, errors };
   }
+
+  // The new pause surface must be reachable and resumable by a real finger, not only by
+  // Escape in the mouse suite. Its modal promise is checked by counting the simulation's
+  // own frames over rAF ticks — a fixed sleep proves nothing here, because "no frames
+  // advanced" is also what a running game looks like on a loaded machine.
+  const runningAdvance = await page.evaluate(async () => {
+    const scene = window.__game.scene.getScene('arena');
+    const start = scene.sim.frameCount;
+    for (let i = 0; i < 30; i++) await new Promise((r) => requestAnimationFrame(r));
+    return scene.sim.frameCount - start;
+  });
+  await tapView(929, 30); // top-right menu icon
+  await page.waitForFunction(
+    () => window.__game.scene.getScene('arena').overlayKind === 'pause',
+    undefined,
+    { polling: 'raf', timeout: 8000 }
+  );
+  const pausedAdvance = await page.evaluate(async () => {
+    const scene = window.__game.scene.getScene('arena');
+    const start = scene.sim.frameCount;
+    for (let i = 0; i < 30; i++) await new Promise((r) => requestAnimationFrame(r));
+    return { frames: scene.sim.frameCount - start, kind: scene.overlayKind };
+  });
+  note(
+    'pause is modal under touch',
+    runningAdvance >= 10 && pausedAdvance.frames === 0 && pausedAdvance.kind === 'pause',
+    `${runningAdvance} frames in 30 rAF ticks running, ${pausedAdvance.frames} paused`
+  );
+  await tapView(480, 187); // Resume
+  await page
+    .waitForFunction(
+      () => window.__game.scene.getScene('arena').overlayKind === null,
+      undefined,
+      { polling: 'raf', timeout: 8000 }
+    )
+    .catch(() => {});
+  note(
+    'Resume works under touch',
+    await page.evaluate(() => window.__game.scene.getScene('arena').overlayKind === null)
+  );
   await shot('01-arena');
 
   const touchSeen = await page.evaluate(() => {

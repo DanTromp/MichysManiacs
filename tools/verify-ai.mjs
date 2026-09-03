@@ -22,12 +22,16 @@ import { chromium } from 'playwright';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import fs from 'node:fs/promises';
+import { requireCurrentArtifact } from './release-provenance.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const file = path.join(repoRoot, 'release', 'PirateGame.html');
 const shotDir = path.join(repoRoot, 'release', 'shots');
 await fs.access(file);
 await fs.mkdir(shotDir, { recursive: true });
+
+// Fail closed on a stale artifact before launching a browser (DF-18).
+await requireCurrentArtifact(repoRoot, file);
 
 const PACE = Number(process.env.AI_PACE ?? 10);
 const MAX_TURNS = Number(process.env.AI_MAX_TURNS ?? 44);
