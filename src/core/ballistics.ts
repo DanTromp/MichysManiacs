@@ -98,12 +98,23 @@ export interface Trajectory {
 export const REST_TOLERANCE_PX = 0.75;
 
 /**
- * How far short of a wall a clamped muzzle is placed.
+ * How far short of contact a clamped muzzle is placed.
  *
- * Must exceed `REST_TOLERANCE_PX`, or a muzzle the clamp considers clear would still be
- * inside the predictor's contact tolerance and the aim line would report an impact at
- * frame 0 — a zero-length "it goes off in your hand" line for a shot the game happily
- * fires. `tests/muzzle.test.ts` pins the relationship.
+ * This is what keeps a clamped muzzle strictly OUTSIDE the inflated surface rather than on
+ * its boundary — and the boundary is the dangerous place, because `sweepRounded` returns
+ * t = 0 there and `segmentRectHit` treats depth >= 0 as a start-point overlap. Either way
+ * the aim line would be zero pixels long: an "it goes off in your hand" line for a shot the
+ * game fires perfectly happily.
+ *
+ * It is NOT a function of `REST_TOLERANCE_PX`. An earlier comment here claimed it had to
+ * exceed it; that was wrong. The predictor is handed `SLING.muzzleOverlapAllowancePx` (2.5)
+ * for throws, which this is *smaller* than — and that is fine, because a clamped muzzle
+ * does not overlap at all, so no tolerance applies to it.
+ *
+ * Its real observable consequence is the minimum length of a clamped aim line. The clamp
+ * stops `skin` short of contact, so the first frame of flight travels about that far before
+ * it hits: measured minimum 1.2128px on the shipped arena, the shortfall from 1.25 being
+ * the deflection gravity adds to the first step.
  */
 export const MUZZLE_SKIN_PX = 1.25;
 
@@ -331,6 +342,33 @@ function segmentRectHit(
     ? sweepRounded(a, b, r, pad.x)
     : sweepBox(a, b, r.x - pad.x, r.x + r.width + pad.x, r.y - pad.y, r.y + r.height + pad.y);
   if (t === null) return null;
+
+  // The sweep above is CONTINUOUS; Matter is not. `Engine.update` integrates positions and
+  // only then tests for overlap, so it sees the world exclusively at frame BOUNDARIES. A
+  // path that clips a slab's rounded corner between two frames and is clear again at both
+  // ends is an impact to the sweep and a complete non-event to the solver.
+  //
+  // So a swept contact only counts if the body is still overlapping at the END of the
+  // frame — which is exactly the state Matter would have to observe to react at all.
+  // Measured on the shipped arena, cherryBomb thrown from (50.1, 454.9) at 132deg: the
+  // predictor reported a frame-0 terrain impact 1.218px from the muzzle — a two-point,
+  // blocked-looking aim line — while the real bomb flew on and detonated 43.3px away. That
+  // was the worst predictor/solver divergence on the map, and the Stage 4 AI reads this
+  // same preview, so it would have refused a shot that in fact works.
+  //
+  // Across the 4-spot/1deg parity sweep this takes the worst frame-0 divergence from
+  // 45.06px to 18.21px and the number of cases beyond one frame of travel from 6 to 2.
+  //
+  // It cannot reintroduce tunnelling. `PHYSICS.maxSpeed` (18) caps one frame's displacement
+  // below `PHYSICS.minTerrainThickness` (24), and every slab is inflated by the collider's
+  // half-extent on BOTH sides before this test, so anything that genuinely enters a slab
+  // still has its endpoint inside it. Only paths that enter and leave within a single frame
+  // are dropped, and those are precisely the ones the solver ignores.
+  //
+  // `segmentRectHit` is only ever reached from `predictTrajectory` with one frame's motion
+  // (`prev` -> `now`), which is what makes the endpoint the right thing to test.
+  const atEnd = rounded ? roundedOverlap(b, r, pad.x) : boxOverlap(b, r, pad);
+  if (atEnd.depth < 0) return null;
 
   return { t, point: { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t } };
 }

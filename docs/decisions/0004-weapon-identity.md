@@ -246,11 +246,21 @@ On the shipped arena that was **200 of 7,393 allowed throws (2.7%)**. Consequenc
   self-detonation, and never takes it — for a shot the game allows and that flies away.
 
 The fix is to make the two agree: the sweep now inflates by `radius`, exactly as the
-predictor does; `MUZZLE_SKIN_PX` must exceed `REST_TOLERANCE_PX` (1.25 > 0.75) so a
-clamped muzzle is genuinely outside the predictor's contact tolerance; and the one overlap
-the clamp still permits — a forgiven start-point graze — is covered by handing
-`contactTolerance: SLING.muzzleOverlapAllowancePx` to `predictTrajectory` for thrown
-weapons. After it: **0 allowed throws report an impact at the muzzle.**
+predictor does; and the one overlap the clamp still permits — a forgiven start-point graze
+— is covered by handing `contactTolerance: SLING.muzzleOverlapAllowancePx` to
+`predictTrajectory` for thrown weapons.
+
+> **Correction (this stage).** The original text here also claimed `MUZZLE_SKIN_PX` "must
+> exceed `REST_TOLERANCE_PX` (1.25 > 0.75) so a clamped muzzle is genuinely outside the
+> predictor's contact tolerance", and closed with *"After it: 0 allowed throws report an
+> impact at the muzzle."* **Both statements were wrong**, and are corrected below under
+> *The "zero at the muzzle" figure was measured with a metric that cannot fire*.
+>
+> The skin is not a function of `REST_TOLERANCE_PX` at all. For a throw the predictor is
+> handed `SLING.muzzleOverlapAllowancePx` (2.5), which 1.25 does **not** exceed — and that
+> is fine, because a clamped muzzle sits *outside* the surface and no tolerance applies to
+> it. What the skin actually buys is that the muzzle is never *on* the boundary, where
+> `sweepRounded` returns `t = 0`.
 
 A floating-point trap sat underneath. The graze test asks whether the launch moves
 *further into* the slab via `dir · n < 0` — but a launch straight up is
@@ -258,15 +268,135 @@ A floating-point trap sat underneath. The graze test asks whether the launch mov
 merely stood beside, and silently blocked every vertical throw made from against one. The
 comparison is against `-1e-9`.
 
+### The "zero at the muzzle" figure was measured with a metric that cannot fire
+
+The claim above — *0 allowed throws report an impact at the muzzle* — was produced by
+counting impacts satisfying `hypot(impact − origin) < 1e-6`. **That count is structurally
+incapable of being non-zero**, for the fixed code and for the bug alike.
+
+The pre-fix predictor reported these impacts at `origin + normal · depth`, where `depth` is
+the start-point overlap and is bounded below by the contact tolerance it had just exceeded.
+The distance is therefore never zero — it was in `(0.75, 2.5]` for all 200 cases. Run
+against the buggy parent `521c9dd`, the metric reads **0 there too**: the assertion passed
+on precisely the code it was written to catch. It was decoration, not a guard.
+
+The magnitude is not the discriminating quantity either, and this is the part that is easy
+to get wrong twice. The clamp parks a clamped muzzle exactly `MUZZLE_SKIN_PX` short of
+contact, so **a clamped aim line is ~1.25px long by construction** and is perfectly honest —
+the shot really does hit immediately. Measured minimum distance from muzzle to reported
+impact:
+
+| commit | min distance |
+| --- | --- |
+| `521c9dd` (buggy parent) | 1.1364px |
+| `f735810` (shipped) | 1.2128px |
+
+Indistinguishable. Asserting "at least `MUZZLE_SKIN_PX`" — the obvious repair — fails on
+*both*, because it is measuring a distance that the clamp sets deliberately.
+
+What separates them is **direction**, not magnitude. A genuine frame-0 impact is the point
+where the flight enters terrain, so it lies *on the first frame's segment, ahead of the
+muzzle*. A muzzle that starts buried instead reports the nearest point on the *surface*,
+which is sideways — or behind the thrower, drawing the aim line and the blast circle
+backwards down a shot that flies forwards.
+
+`tests/muzzle.test.ts` now measures exactly that, and the separation is total:
+
+| metric | `521c9dd` | shipped + endpoint gate |
+| --- | --- | --- |
+| worst distance off the flight path | **2.3557px** | **0.0000px** |
+| smallest distance along the flight path | **−1.2573px** (behind) | **+1.2128px** (ahead) |
+| frame-0 impacts reported off-path | **85 of 200** | **0 of 187** |
+
+Both assertions were run against `521c9dd` and **confirmed to fail there** before being
+shipped. (The only change needed to run them was adding `export` to two constants; no
+behaviour was touched.)
+
+> **And then the guard itself nearly went vacuous again.** The first version counted its
+> "did we measure anything?" total *before* filtering to terrain impacts. Review caught it.
+> Under a degenerate condition — frame-0 impacts that are all water rather than terrain —
+> the counter reads 187 while `worstOffPath` stays at its `0` seed and `minAlongPath` stays
+> at `Infinity`, so `> 50`, `< 1e-4` and `> 0` **all pass having compared nothing**.
+> Measured by inverting the terrain filter:
+>
+> | | before the fix | after |
+> | --- | --- | --- |
+> | vacuity counter | `187` — passes | `0` — fails |
+> | `worstOffPath < 1e-4` | `0` — passes | — |
+> | `minAlongPath > 0` | `Infinity` — passes | `isFinite` — fails |
+>
+> The counter now increments only after the same terrain filter the metrics use, and
+> `minAlongPath` must be finite. A seed value that satisfies the assertion is the same
+> failure mode as the `1e-6` metric, one level up.
+
+### The sweep is continuous; the solver is not
+
+A second defect survived the surface fix, and it is the reason a "blocked-looking" frame-0
+aim line was still reachable.
+
+`sweepRounded` is a *continuous* test: it finds contact anywhere along a frame's motion,
+including a corner clipped *between* two frame boundaries. `Engine.update` integrates
+positions and only then tests for overlap, so it sees the world **exclusively at frame
+boundaries**. A path that clips a slab corner mid-frame and is clear again at both ends is
+an impact to the predictor and a complete non-event to the solver.
+
+Traced on the shipped arena — cherryBomb from (50.1, 454.9) at 132°, beside the sand
+island's inside-left face: predicted a frame-0 terrain impact **1.218px from the muzzle**,
+while the real bomb flew on and detonated **43.3px away**. That was the worst
+predictor/solver divergence on the map, and the Stage 4 AI reads this same preview — it
+would refuse a shot that in fact works.
+
+The fix: a swept contact counts only if the body is **still overlapping at the frame
+endpoint**, which is the state Matter would have to observe to react at all. It cannot
+reintroduce tunnelling — `PHYSICS.maxSpeed` (18) caps one frame's displacement below
+`PHYSICS.minTerrainThickness` (24), and slabs are inflated by the collider half-extent on
+both sides first, so anything that genuinely enters a slab still ends the frame inside it.
+Only enter-and-leave-within-one-frame paths are dropped, which are exactly the ones the
+solver ignores. `segmentRectHit` is reached from one call site only, always with a single
+frame's motion, which is what makes the endpoint the right thing to test.
+
+Measured over the 4-spot / 1° parity sweep (cherryBomb, every frame-0 prediction fired into
+the real solver):
+
+| commit | cases beyond one frame | worst divergence |
+| --- | --- | --- |
+| `521c9dd` (buggy parent) | 18 of 402 | 47.16px |
+| `f735810` (shipped) | 6 of 376 | 45.06px |
+| with the endpoint gate | 2 of 372 | **18.21px** |
+
+### The parity tolerance was one frame; it is honestly two
+
+The old bound was `PHYSICS.maxSpeed`, justified as "detonation resolves the frame after the
+predicted impact". That accounts for only one of the two gaps. Traced frame by frame,
+cherryBomb at (1029.9, 454.9), 92°:
+
+```
+muzzle    (1030.81, 428.92)   v = (0.43, -12.36)
+predicted (1031.00, 423.53)   <- swept circle first touches, MID-step
+frame 1   (1031.24, 416.93)   <- where Matter first SEES the overlap, at the step end
+frame 2   (1031.49, 405.32)   <- queued collision drains; it detonates
+```
+
+The honest ceiling is the remainder of the contact frame **plus** one whole frame — two
+clamped steps, 36px. The one-frame claim held only because the old sampling (2 spots per
+slab, 12° steps, `expect(checked).toBeGreaterThan(5)`) never landed on a case where both
+gaps stacked. Sharing the 4-spot generator and stepping 2° takes it from 28 cases checked
+to 188, and the worst observed divergence from 4.1px to 18.2px — with the code held fixed.
+
+That sweep is **cherryBomb only**, deliberately. Dynamite rests before it detonates
+(`detonate: 'rest'`) and a boulder never detonates (`detonate: 'never'`), so "where did it
+go off" is not comparable to "where did the aim line say it would first touch" for either.
+A 195.8px dynamite "divergence" is the fuse working as designed.
+
 **A note on the assertion review asked for.** The proposal was
 *"for every allowed throw, `impactFrame !== 0`"*. That is too strong, and shipping it would
 have been wrong: a wall genuinely 3px ahead **is** hit on the first frame, and the solver
-agrees exactly — 188 such cases remain on the shipped arena, and firing them for real
+agrees exactly — 187 such cases remain on the shipped arena, and firing them for real
 reproduces the predicted point every time. What is actually pathological is an impact
-reported **at the muzzle itself** (zero distance), because that is the case where the
-predictor claims a detonation the solver does not perform. `tests/muzzle.test.ts` asserts
-that count is **0**, and separately fires every surviving frame-0 prediction into the real
-solver to confirm it.
+reported **off the flight path** — sideways or behind the muzzle — because that is the case
+where the predictor claims a detonation the solver does not perform. `tests/muzzle.test.ts`
+asserts that, and separately fires every surviving frame-0 prediction into the real solver
+to confirm it.
 
 ### A note on the assertion
 
@@ -289,13 +419,16 @@ residual that remains reachable *given* the clamp:
   the half-thickness. Shipped: `10 + 12 - 10 = 12 <= 12`.
 - `minMuzzleClearancePx < muzzleOffsetPx` — or every throw is either blocked or unclamped.
 
-`MUZZLE_SKIN_PX > REST_TOLERANCE_PX` cannot live in the tuning module (it would import
-ballistics, which imports tuning), so it is pinned by a test instead.
+`MUZZLE_SKIN_PX` cannot be pinned in the tuning module (it would import ballistics, which
+imports tuning), so it is pinned by a test instead. That test now asserts what the skin
+actually does — a clamped muzzle sits exactly `MUZZLE_SKIN_PX` short of contact — rather
+than the earlier `MUZZLE_SKIN_PX > REST_TOLERANCE_PX`, which was a true comparison between
+two constants that pinned nothing about the case it named.
 
 `tests/muzzle.test.ts` pins the behaviour itself, which is the part that actually matters:
-the reported case, the arena-wide sweep, zero impacts reported at the muzzle,
-predictor/solver agreement for every surviving frame-0 prediction, and allowed throws fired
-from beside a minimum-thickness wall.
+the reported case, the arena-wide sweep, frame-0 impacts required to lie ahead of the muzzle
+and on the flight path, predictor/solver agreement for every surviving frame-0 prediction,
+and allowed throws fired from beside a minimum-thickness wall.
 
 ## Two bugs the measurement found
 
