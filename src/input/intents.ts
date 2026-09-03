@@ -315,17 +315,29 @@ export class PlayerIntents {
 
     const unit = this.sim.activeUnit;
     if (!unit) return 'ignored';
+    // The gesture ends where the finger LIFTS, which is not always where the last move
+    // reported. A touch stream in particular delivers the final position on `touchend`
+    // without a preceding `touchmove`, so taking the vector from the last move silently
+    // threw away the last few pixels of every touch drag — and, when there had been no
+    // move at all, threw away the whole gesture and produced a dead-zone no-op that still
+    // reported success.
+    aim.pointer = at.world;
     const vector = {
       x: aim.pointer.x - unit.body.position.x,
       y: aim.pointer.y - unit.body.position.y,
     };
 
+    // The simulation silently ignores a drag inside `SLING.deadZonePx` rather than
+    // throwing, so "did it actually happen" has to be read off the turn, not off the
+    // absence of an exception.
+    const before = this.sim.turn.snapshot();
     try {
       if (aim.mode === 'move') {
         this.sim.performMove(vector);
-        return 'moved';
+        return this.sim.turn.snapshot().hasMoved === before.hasMoved ? 'refused' : 'moved';
       }
       this.sim.performThrow(vector, this.weapon);
+      if (this.sim.turn.snapshot().hasFired === before.hasFired) return 'refused';
       this.host.sound('throw');
       this.armed = false;
       return 'threw';

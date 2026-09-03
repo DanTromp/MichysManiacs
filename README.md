@@ -36,21 +36,30 @@ Pick one on the menu:
 
 ### Controls
 
-| | |
-|---|---|
-| **drag & release** | pull away from your pirate — the further you pull, the harder he goes |
-| `1`–`5` | pick a weapon (or click it in the bar) |
-| `space` | forget the weapon, just sling yourself |
-| `tab` | switch to your other pirate (before you act) |
-| `enter` | end your turn |
-| `m` | mute |
-| right-click / `esc` | cancel |
-| `R` | rematch, once the game is over |
+Everything plays with a mouse or a finger. The keys are accelerators, not requirements —
+each one has a control on screen.
+
+| | on screen | keyboard |
+|---|---|---|
+| **move** | drag away from your pirate and let go — the further you pull, the harder he goes | — |
+| **pick a weapon** | tap it in the bar | `1`–`5` |
+| **put the weapon away** | tap it again, or the **Cancel** pill (top right) | `space`, `esc`, right-click |
+| **switch pirate** | tap another of your crew, before you act | `tab` |
+| **end your turn** | the **End turn** pill | `enter` |
+| **mute** | the speaker icon | `m` |
+| **main menu** | the menu icon | `esc` |
+| **rematch** | the button on the win screen | `R` |
+
+A short tap never slings — it either picks up the mate under your finger or does nothing,
+so a stray tap can't cost you a move.
 
 ### The rule
 
-**One free throw to move → one weapon action → your turn ends.**
-You cannot move after you have fired. This is enforced by the simulation, not the UI.
+**Move if you want to, then attack. Attacking ends your turn and gives up any unused
+move.** You cannot move after you have fired, and that is enforced by the simulation, not
+by the interface. Firing first is a legitimate choice, not a mistake — the HUD warns you
+that you are giving the move up, and does not stop you.
+
 (Crates are the one documented exception: one action places three, and the turn extends
 until they are spent — but firing still costs you your move.)
 
@@ -138,9 +147,10 @@ so the whole game logic runs headlessly under vitest.
 | `npm run ai:bench` | play whole matches at every difficulty pairing and report who wins |
 | `npm run build:release` | build and validate `release/PirateGame.html` |
 | `npm run verify:release` | open the built file from `file://` in a real browser and play a whole hot-seat match |
+| `npm run verify:touch` | the same file, driven by a **finger**, at a desktop viewport and a phone-landscape one |
 | `npm run verify:ai` | the same, but against the computer at all three difficulties |
 
-`verify:release` and `verify:ai` are the only things in the project that exercise **input** —
+The three `verify:` scripts are the only things in the project that exercise **input** —
 hit areas, drag release, the turn rules as the player actually drives them, and the lock
 that stops you acting during the computer's turn. `npm test` runs the simulation headlessly
 and never renders anything, so it cannot see those defects: both of the input bugs found in
@@ -151,8 +161,18 @@ devDependency for that reason; `npm ci` is enough to run them locally:
 ```
 npx playwright install chromium   # once
 npm run verify:release
+npm run verify:touch
 npm run verify:ai
 ```
+
+`verify:touch` drives Chromium's `Input.dispatchTouchEvent` over CDP, so the browser
+synthesises genuine `touchstart` / `touchmove` / `touchend` / `touchcancel` events rather
+than mouse events wearing a hat — and it asserts `pointer.wasTouch` afterwards, so a
+silent fallback to the mouse cannot report a green "touch works". It also interrupts drags
+the four ways a browser really does (a cancelled touch, a release off-canvas, losing
+focus, the tab being hidden) and checks that none of them costs a move, a shot or a piece
+of ammunition. `TOUCH_OFF=1` disables touch emulation, which is how the suite is shown to
+depend on touch actually being delivered.
 
 `npm run ai:bench` is the AI's measurement bench. It drives the *same* `AiDriver` the game
 does, with the pauses skipped, so what it reports is what ships. Over 12 matches per pairing,

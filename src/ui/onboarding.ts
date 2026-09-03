@@ -237,17 +237,31 @@ export class Onboarding {
     if (plan.mime && plan.ringAt) this.drawMime(plan.ringAt, s.nowMs, a);
     if (plan.pointAt) this.drawPointer(plan.pointAt, s.nowMs, a);
 
-    // The caption sits just under the pirate's ring in SCREEN space would need a
-    // projection; keeping it in the HUD layer at a fixed spot is both stabler to read and
-    // impossible to lose off the edge of the arena.
+    // The caption sits at a fixed spot in SCREEN space rather than following the pirate: a
+    // caption pinned to a body that is about to be flung across the arena is a caption you
+    // read twice. It gets a scrim because it lands over sand as often as over sky, and
+    // gold text on a sunlit island is not text.
+    this.text.setText(plan.message);
+    this.aside.setText(plan.aside);
+    if (plan.message.length > 0) {
+      const w = Math.max(this.text.width, this.aside.width) + ONBOARDING.captionPadX * 2;
+      const h =
+        (plan.aside.length > 0 ? ONBOARDING.asideOffsetY : 0) + ONBOARDING.captionPlateH;
+      this.uiGfx.fillStyle(0x14100c, 0.72 * a);
+      this.uiGfx.fillRoundedRect(
+        ONBOARDING.captionX - w / 2,
+        ONBOARDING.captionY - ONBOARDING.captionPadY,
+        w,
+        h,
+        6
+      );
+    }
     this.text
       .setVisible(plan.message.length > 0)
-      .setText(plan.message)
       .setAlpha(a)
       .setPosition(ONBOARDING.captionX, ONBOARDING.captionY);
     this.aside
       .setVisible(plan.aside.length > 0)
-      .setText(plan.aside)
       .setAlpha(a * 0.9)
       .setPosition(ONBOARDING.captionX, ONBOARDING.captionY + ONBOARDING.asideOffsetY);
 

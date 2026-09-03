@@ -17,7 +17,7 @@ jobs:
     # The two browser smoke tests play whole matches at the game's real 1/60 timestep, so
     # most of this job is physics settling in real time. Bounded so a hung browser cannot
     # sit here for hours.
-    timeout-minutes: 40
+    timeout-minutes: 55
 
     steps:
       - uses: actions/checkout@v4
@@ -58,6 +58,15 @@ jobs:
 
       - name: Play the release from file:// in a real browser
         run: npm run verify:release
+
+      # The same artifact, driven by a FINGER, at a desktop viewport and at a
+      # phone-landscape one. Nothing in this project dispatched a touch event before
+      # Milestone 2 Session 1, and no suite ran below 1200x760 -- so "it works on a phone"
+      # was an unmeasured claim rather than a weak one. This also covers the four ways a
+      # browser interrupts a drag: touchcancel, a release off-canvas, losing focus, and
+      # the tab being hidden. None of them may cost the player a move, a shot or ammo.
+      - name: Play the release with touch, at desktop and phone-landscape sizes
+        run: npm run verify:touch
 
       # And the same artifact, against the computer, at every difficulty. This is the only
       # thing that covers the AI as the player meets it: the menu that selects it, the

@@ -102,7 +102,7 @@ Both input defects found in Milestone 1 were invisible to the entire unit suite.
 
 > **Any new UI surface needs a browser check, not a unit test.**
 
-Browser coverage means `tools\verify-release.mjs` / `tools\verify-ai.mjs` (Playwright, real `file://`, real input) — or a new equivalent. A passing `npm test` is not evidence that a button can be clicked, that a control is reachable, or that a drag completes.
+Browser coverage means `tools\verify-release.mjs` / `tools\verify-touch.mjs` / `tools\verify-ai.mjs` (Playwright, real `file://`, real input) — or a new equivalent. A passing `npm test` is not evidence that a button can be clicked, that a control is reachable, or that a drag completes.
 
 ### Known instrument caveats
 
@@ -126,6 +126,7 @@ Every session must run all of these and paste the results into its PR. A command
 | `npm run ai:bench` | AI is side-neutral, no stalls or forfeit spikes | exit 0, 12 matches per pairing |
 | `npm run build:release` | The single-file offline release still builds | exit 0, 1.42 MB |
 | `npm run verify:release` | Real browser, real mouse, real `file://` — 16 checks | PASS |
+| `npm run verify:touch` | Real browser, real **touch**, at a desktop **and** a phone-landscape viewport — 31 checks each. Also the four ways a browser interrupts a drag | Added in Session 1; PASS, 62 checks |
 | `npm run verify:ai` | Real browser vs the computer at all 3 difficulties — 5 checks | PASS |
 
 Additional rules:

@@ -69,7 +69,7 @@ const MARGINS = {
   /** A move that displaced the pirate by less than this did not happen. */
   minMovePx: 25,
   /** Minimum checks per viewport. An empty run must never look like a clean one. */
-  minChecksPerViewport: 26,
+  minChecksPerViewport: 29,
 };
 
 const url = pathToFileURL(file).href;
@@ -117,7 +117,10 @@ console.log('');
 console.log(`screenshots in ${path.relative(repoRoot, shotDir)}`);
 console.log(`${totalChecks} checks across ${allResults.length} viewports, ${failures} failing`);
 console.log(`TOUCH SMOKE TEST: ${failures === 0 ? 'PASS' : 'FAIL'}`);
-process.exit(failures === 0 ? 0 : 1);
+// `process.exitCode`, not `process.exit()`. The latter tears the process down before a
+// piped stdout has flushed on Windows, which silently truncated the summary this whole
+// file exists to produce — a report you cannot read is not evidence.
+process.exitCode = failures === 0 ? 0 : 1;
 
 // ------------------------------------------------------------------------- the run
 
@@ -225,6 +228,7 @@ async function runViewport(viewport) {
         weapon: scene.weapon,
         ammo: sim.inventory(snap.team),
         rail: scene.actionRail ? { ...scene.actionRail.state } : null,
+        overlay: scene.overlay !== null,
         cancelVisible: scene.cancelButton ? scene.cancelButton.container.visible : null,
         coach: scene.onboarding ? scene.onboarding.current.step : null,
         activeAt: active ? { x: active.body.position.x, y: active.body.position.y } : null,
@@ -502,6 +506,39 @@ async function runViewport(viewport) {
   await page.evaluate(() => window.__game.scene.getScene('arena').scene.restart());
   await page.waitForTimeout(2600);
   const clean = await waitSettled();
+
+  // ------------------------------- arming before moving warns, and does not block
+
+  /**
+   * "Attack now to skip your move."
+   *
+   * The requirement is a warning, not a gate: an experienced player fires first on
+   * purpose and must not be asked to approve it every turn. So this checks BOTH halves —
+   * that the caption changes, and that nothing has been taken away or put in the way.
+   */
+  await tapView(cherryX, barY);
+  await page.waitForTimeout(250);
+  const warned = await readState();
+  note(
+    'arming before moving warns that the move will be lost',
+    warned.rail && warned.rail.caption === 'Attack now to skip your move.',
+    `caption "${warned.rail ? warned.rail.caption : 'none'}"`
+  );
+  note(
+    'that warning is non-modal and blocks nothing',
+    warned.overlay === false && warned.canMove === true && warned.canFire === true,
+    `overlay=${warned.overlay} canMove=${warned.canMove} canFire=${warned.canFire}`
+  );
+  await shot('06-skip-warning');
+  await tapView(cherryX, barY); // put it away again
+  await page.waitForTimeout(250);
+  const unwarned = await readState();
+  note(
+    'the warning clears when the weapon is put away',
+    unwarned.rail && unwarned.rail.caption.startsWith('Move if you want to'),
+    `caption "${unwarned.rail ? unwarned.rail.caption : 'none'}"`
+  );
+
   const cancelFrom = (await unitsInView(clean.team)).find((u) => u.id === clean.activeUnitId);
 
   const duringCancel = await dragView(

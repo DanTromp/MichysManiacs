@@ -871,6 +871,10 @@ export const ONBOARDING = {
   captionX: 480,
   captionY: 344,
   asideOffsetY: 20,
+  /** The scrim behind the caption, so gold text stays readable over sunlit sand. */
+  captionPadX: 12,
+  captionPadY: 5,
+  captionPlateH: 28,
 
   /** The arrow that points down at the Cherry Bomb button, and the ring around it. */
   pointerRiseAbovePx: 40,
