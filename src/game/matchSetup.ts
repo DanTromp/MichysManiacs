@@ -15,12 +15,17 @@ export function generatedSeed(now = Date.now()): number {
   return Math.floor(now % 0xffffffff);
 }
 
+/** URL input -> MatchSetup.seed -> ArenaScene.createRng(seed), unchanged at each boundary. */
+export function resolveMatchSeed(query: string): string | null {
+  return new URLSearchParams(query).get('seed');
+}
+
 export function setupForNewMatch(
   choice: Pick<MatchSetup, 'mode' | 'difficulty' | 'hotseatStartingTeam'>,
   query: string,
   now = Date.now()
 ): MatchSetup {
-  const explicit = new URLSearchParams(query).get('seed');
+  const explicit = resolveMatchSeed(query);
   return {
     ...choice,
     seed: explicit ?? generatedSeed(now),

@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import {
   generatedSeed,
+  resolveMatchSeed,
   setupForNewMatch,
   setupForRematch,
   startingTeam,
 } from '../src/game/matchSetup';
+import { createRng } from '../src/core/rng';
 
 const choice = { mode: 'hotseat' as const, difficulty: 'normal' as const, hotseatStartingTeam: 0 as const };
 
@@ -22,6 +24,31 @@ describe('match seed policy', () => {
     expect(first).toEqual(second);
     expect(first.seed).toBe('ABC');
     expect(first.explicitSeed).toBe(true);
+  });
+
+  it('explicit seed from URL reaches resolution unchanged', () => {
+    const urlSeed = 'test-seed-12345';
+    expect(resolveMatchSeed(`?seed=${urlSeed}`)).toBe(urlSeed);
+  });
+
+  it('two matches with the same explicit seed produce identical deterministic state', () => {
+    const first = setupForNewMatch(choice, '?seed=fixed-seed', 111);
+    const second = setupForNewMatch(choice, '?seed=fixed-seed', 222);
+    expect(first.seed).toBe('fixed-seed');
+    expect(second.seed).toBe(first.seed);
+    const firstRng = createRng(first.seed);
+    const secondRng = createRng(second.seed);
+    expect(Array.from({ length: 8 }, () => firstRng.next())).toEqual(
+      Array.from({ length: 8 }, () => secondRng.next())
+    );
+  });
+
+  it('ordinary new matches without a URL seed follow the fresh-seed policy', () => {
+    const first = setupForNewMatch(choice, '', 111);
+    const second = setupForNewMatch(choice, '', 222);
+    expect(first.seed).not.toBe(second.seed);
+    expect(first.explicitSeed).toBe(false);
+    expect(second.explicitSeed).toBe(false);
   });
 
   it('gives ordinary rematches a fresh seed', () => {

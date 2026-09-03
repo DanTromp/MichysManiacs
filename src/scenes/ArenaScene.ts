@@ -160,17 +160,16 @@ export class ArenaScene extends Phaser.Scene {
   private overlayKind: PauseOverlayMode | 'gameOver' | null = null;
   private summary = new MatchSummaryTracker();
   private handoverFraming = false;
+  private handoverElapsedMs = 0;
   private handoverText!: Phaser.GameObjects.Text;
   readonly diagnostics: {
     seed: string | number;
     explicitSeed: boolean;
     turnDeadTimeMs: number[];
-    turnTransitionAt: number | null;
   } = {
     seed: 0,
     explicitSeed: false,
     turnDeadTimeMs: [],
-    turnTransitionAt: null,
   };
 
   /**
@@ -256,10 +255,10 @@ export class ArenaScene extends Phaser.Scene {
     this.overlayKind = null;
     this.summary = new MatchSummaryTracker();
     this.handoverFraming = false;
+    this.handoverElapsedMs = 0;
     this.diagnostics.seed = this.setup.seed;
     this.diagnostics.explicitSeed = this.setup.explicitSeed;
     this.diagnostics.turnDeadTimeMs = [];
-    this.diagnostics.turnTransitionAt = null;
 
     const params = new URLSearchParams(location.search);
     this.rng = createRng(this.setup.seed);
@@ -935,6 +934,7 @@ export class ArenaScene extends Phaser.Scene {
     ) {
       return;
     }
+    if (this.handoverFraming) this.handoverElapsedMs += Math.min(deltaMs, 200);
     // Fixed timestep. rAF deltas never reach the solver; a long frame (tab switch,
     // breakpoint) is clamped rather than replayed as one enormous step.
     this.accumulator += Math.min(deltaMs, 200);
@@ -978,7 +978,7 @@ export class ArenaScene extends Phaser.Scene {
     if (this.lastTurnNumber !== 0) sfx.play('turn');
     if (this.lastTurnNumber !== 0) {
       this.handoverFraming = true;
-      this.diagnostics.turnTransitionAt = performance.now();
+      this.handoverElapsedMs = 0;
       const team = this.sim.turn.team;
       const ownership =
         this.setup.mode === 'hotseat'
@@ -1007,10 +1007,8 @@ export class ArenaScene extends Phaser.Scene {
     if (!centred) return;
     this.handoverFraming = false;
     this.handoverText.setVisible(false);
-    if (this.diagnostics.turnTransitionAt !== null) {
-      this.diagnostics.turnDeadTimeMs.push(performance.now() - this.diagnostics.turnTransitionAt);
-      this.diagnostics.turnTransitionAt = null;
-    }
+    this.diagnostics.turnDeadTimeMs.push(this.handoverElapsedMs);
+    this.handoverElapsedMs = 0;
   }
 
   // ------------------------------------------------------------------ onboarding
@@ -1465,7 +1463,7 @@ export class ArenaScene extends Phaser.Scene {
     else if (this.sim.activeUnit) target = this.sim.activeUnit.body.position;
 
     if (target) {
-      const lerp = this.handoverFraming ? Math.max(CAMERA.lerp, 0.14) : CAMERA.lerp;
+      const lerp = this.handoverFraming ? Math.max(CAMERA.lerp, 0.3) : CAMERA.lerp;
       this.cameraTargetX = Phaser.Math.Linear(this.cameraTargetX, target.x, lerp);
       this.cameraTargetY = Phaser.Math.Linear(this.cameraTargetY, target.y, lerp);
       this.cameras.main.centerOn(this.cameraTargetX, this.cameraTargetY);
@@ -1483,7 +1481,7 @@ export class ArenaScene extends Phaser.Scene {
       : aiming || this.intents.inputMode() === 'global'
         ? CAMERA.aimZoom
         : CAMERA.idleZoom;
-    const zoomLerp = this.handoverFraming ? Math.max(CAMERA.zoomLerp, 0.18) : CAMERA.zoomLerp;
+    const zoomLerp = this.handoverFraming ? Math.max(CAMERA.zoomLerp, 0.3) : CAMERA.zoomLerp;
     const zoom = Phaser.Math.Linear(this.cameras.main.zoom, wantZoom, zoomLerp);
     this.cameras.main.setZoom(zoom);
   }
