@@ -125,6 +125,17 @@ const MUTATIONS = [
     ],
   },
   {
+    id: 'DF-27: stop probing whether a landing can actually fight',
+    edits: [
+      { file: 'src/config/tuning.ts', find: 'attackReachBonus: 40,', replace: 'attackReachBonus: 0,' },
+    ],
+    why: 'leaves a deadlocked crew inferring position from distance alone, which on broken terrain ranks the platform it can shoot from below the stone it cannot',
+    expect: [
+      'bench-normal-easy-0',
+      'is worth enough to overrule the distance terms',
+    ],
+  },
+  {
     id: 'DF-24: price every round flat again',
     edits: [
       {
@@ -190,9 +201,51 @@ function run(args) {
     cwd: root,
     encoding: 'utf8',
     shell: process.platform === 'win32',
-    maxBuffer: 64 * 1024 * 1024,
+      maxBuffer: 64 * 1024 * 1024,
   });
 }
+
+/**
+ * REFUSE TO RUN ON A DIRTY TREE.
+ *
+ * Every mutation here edits a source file and restores it in a `finally`. That restore is
+ * only correct if the file started in the state the repository thinks it is in — so a tree
+ * that is already modified when this begins makes every result meaningless, and worse, it
+ * makes them meaningless in a way that LOOKS like a finding.
+ *
+ * This is not hypothetical. A fresh reviewer ran this harness against a tree left dirty by
+ * an interrupted earlier run and got two "anchor not found" skips, a violated redundancy
+ * claim and a missed guard — four apparent failures, none of them real. They correctly
+ * re-ran it clean and got 12 of 12, but the first result had already been written up as a
+ * RED finding against the session.
+ *
+ * An instrument that reports a false failure is exactly as dangerous as one that reports a
+ * false success, and this project has a long file on the second kind. So: check, and say so.
+ */
+function assertCleanTree() {
+    const paths = [...new Set(MUTATIONS.flatMap((m) => m.edits.map((e) => e.file)))];
+    const status = spawnSync('git', ['status', '--porcelain', '--', ...paths], {
+      cwd: root,
+      encoding: 'utf8',
+      shell: process.platform === 'win32',
+    });
+    if (status.status !== 0) {
+      console.error('Could not run `git status`; refusing to mutate files blind.');
+      process.exit(1);
+    }
+    const dirty = (status.stdout ?? '').trim();
+    if (dirty.length > 0) {
+      console.error(
+        'REFUSING TO RUN: the files this harness mutates are already modified.\n\n' +
+          dirty +
+          '\n\nEvery mutation below edits one of these and restores it afterwards, which is only\n' +
+          'meaningful from a clean starting point. Commit or stash first, then re-run.\n'
+      );
+      process.exit(1);
+    }
+}
+
+assertCleanTree();
 
 let failures = 0;
 const report = [];

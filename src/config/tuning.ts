@@ -1460,6 +1460,56 @@ export const AI = {
      * still not be the sea. This buys a slightly worse position, never a drowning.
      */
     deadlockTurns: 6,
+    /**
+     * WHAT A DEADLOCKED CREW ASKS INSTEAD OF "HOW FAR AWAY IS HE?".
+     *
+     * The movement score values a landing by its DISTANCE to the target, and on broken
+     * vertical terrain that proxy is simply wrong. Measured on `two-sisters` /
+     * `bench-normal-easy-0`, turn 60: a survivor at (935, 525) had a best shot of **-32.55**
+     * from where he stood, and a best shot of **+39.48** from a landing he could reach in
+     * one sling — the platform at (1122, 285). The landing was in his move grid the whole
+     * time. He ranked it below standing still, because the platform is 648px from the enemy
+     * against his current 415px, and the range term reads that as worse.
+     *
+     * So a deadlocked crew stops guessing from distance and asks the real question, through
+     * the SHARED predictor: *sweep a few trajectories from that landing — do any of them
+     * reach him?* `predictTrajectory` takes an arbitrary origin (it is `previewSling` that
+     * is anchored to a body), and Session 5's `reachableInOneSling` already established this
+     * exact pattern for treasure placement.
+     *
+     * Deliberately narrow. It runs ONLY when a crew has been getting nowhere for
+     * `deadlockTurns`, and only over the best `shortlistSize` landings, so ordinary play
+     * never reaches it and the frame budget is untouched: 12 landings x 2 sides x 8
+     * elevations x 4 lengths is at most 768 previews against the 12000 ceiling.
+     */
+    deadlockProbe: {
+      /** How many of the best-scoring landings are probed. */
+      shortlistSize: 12,
+      elevationStepDeg: 12,
+      dragSteps: 4,
+      /**
+       * How close a probed trajectory must pass to a foe's centre to count as reaching him,
+       * as a share of the weapon's blast radius. Half the radius is "would do real damage"
+       * rather than "landed in the same postcode".
+       */
+      hitShare: 0.5,
+    },
+    /**
+     * What a landing is worth once the probe says a shot is available from it.
+     *
+     * Anchored between two measured quantities rather than chosen by taste. On the board
+     * this was built for (`two-sisters` / `bench-normal-easy-0`, turn 60) the platform loses
+     * to standing still by **40.37** on the distance terms — 19.4 of range plus 21.0 of
+     * approach — and is worth **72.03** in real shot quality (+39.48 from there against
+     * -32.55 from the stone). So the bonus has to clear the first figure and should not
+     * exceed the second, or it would buy positions that cannot really fight.
+     *
+     * A first attempt used 40, which is *below* the swing it exists to overrule. The seeds
+     * passed anyway — other terms happened to make up the difference — and the guard in
+     * `tests/ai-scenarios.test.ts` failed on the arithmetic rather than the outcome, which
+     * is exactly what it is for.
+     */
+    attackReachBonus: 56,
     /** Penalty per pixel of deviation from that band. */
     rangeMiss: 0.05,
     /**

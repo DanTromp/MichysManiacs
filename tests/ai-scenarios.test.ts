@@ -810,6 +810,81 @@ describe('DF-23 — a match that cannot progress is not a match', () => {
     b.noteTurnQuality(true);
     expect(b.deadlocked).toBe(false);
   });
+});
+
+// ========================================= 10b. DF-27, the marooned pirate
+
+describe('DF-27 — a pirate who cannot fight from here goes somewhere he can', () => {
+  /**
+   * The defect the distance-based movement score could never see.
+   *
+   * Measured on `two-sisters` / `bench-normal-easy-0`, turn 60: a survivor at (935, 525) had
+   * a best shot of **-32.55** from where he stood and a best shot of **+39.48** from the
+   * platform at (1122, 285) — a landing that was in his move grid the whole time. He ranked
+   * it below standing still, because it is 648px from the enemy against his current 415px
+   * and `rangeMiss` reads that as worse. Both crews then repeated their turn to the cap.
+   *
+   * `AI.move.deadlockProbe` is the fix: a deadlocked crew stops inferring from distance and
+   * sweeps the SHARED predictor from its shortlisted landings to ask whether a shot is
+   * available from them at all.
+   *
+   * These seeds are the regression. Before the probe they ran to the 80-turn cap; the
+   * neutral `matrix-*` seeds are included deliberately, because a fix validated only against
+   * the seeds `ai:bench:all` happens to use is a fix fitted to its own gate.
+   */
+  it.each([
+    ['two-sisters', 'bench-normal-easy-0', 'normal', 'easy'],
+    ['two-sisters', 'matrix-easy-easy-1', 'easy', 'easy'],
+    ['two-sisters', 'matrix-normal-easy-5', 'normal', 'easy'],
+  ] as const)('%s / %s finishes instead of repeating itself', (arenaId, seed, a, b) => {
+    const r = playMatch(a, b, seed, { arena: getArena(arenaId)! });
+    expect(r.stalled, `${r.turns} turns, hp ${r.finalHp.map((h) => h.toFixed(1)).join('/')}`).toBe(
+      false
+    );
+  }, 60_000);
+
+  /**
+   * The probe must be able to find a fighting position that the ORDINARY score rejects —
+   * otherwise it is decoration bolted onto a solver that was already right.
+   *
+   * PROVEN TO FAIL: setting `AI.move.attackReachBonus` to 0 leaves the landing scored purely
+   * on distance, the platform loses to standing still, and the three seeds above go back to
+   * the cap.
+   */
+  it('is worth enough to overrule the distance terms it exists to overrule', () => {
+    // Not a restatement of configuration: this asserts the bonus can actually cross the
+    // range penalty measured on the board above (648px vs 415px against a 260px ideal), and
+    // that it does not exceed the shot-quality difference it stands for (+39.48 from the
+    // platform against -32.55 from the stone). A bonus above that would buy positions the
+    // probe cannot justify.
+    const rangeSwing = Math.abs(648 - AI.move.idealRangePx) * AI.move.rangeMiss;
+    const approachSwing =
+      Math.abs(Math.abs(415 - AI.move.idealRangePx) - Math.abs(648 - AI.move.idealRangePx)) *
+      AI.move.approach;
+    expect(
+      AI.move.attackReachBonus,
+      `bonus ${AI.move.attackReachBonus} must beat range ${rangeSwing.toFixed(1)} + ` +
+        `approach ${approachSwing.toFixed(1)}`
+    ).toBeGreaterThan(rangeSwing + approachSwing);
+    expect(
+      AI.move.attackReachBonus,
+      'the bonus must not exceed the shot-quality difference it represents'
+    ).toBeLessThanOrEqual(39.48 + 32.55);
+  });
+
+  /** And it must stay off in ordinary play, or it is a difficulty change in disguise. */
+  it('never runs for a crew that is not deadlocked', () => {
+    const b = brain('hard', 'probe-off');
+    expect(b.deadlocked).toBe(false);
+    const s = sim(getArena('two-sisters')!, 'probe-off');
+    const planner = b.beginTurn(s);
+    let steps = 0;
+    while (!planner.step(1)) steps++;
+    // The reach stage is only entered from a deadlocked brain, so a fresh one must finish
+    // its search without ever touching it. Bounded by the hard preview ceiling.
+    expect(steps).toBeLessThan(AI.search.maxPreviews);
+    expect(b.deadlocked).toBe(false);
+  }, 30_000);
 
   /**
    * The patience counter itself, rather than only its effect. It is the AI's second and

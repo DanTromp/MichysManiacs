@@ -39,6 +39,7 @@
 
 import {
   AI,
+  AIM,
   assertAiIsSane,
   MATERIALS,
   SLING,
@@ -53,7 +54,13 @@ import {
 } from '../config/tuning';
 import type { Vec2 } from '../core/matter';
 import type { Rect, Trajectory } from '../core/ballistics';
-import { firstBlockingBox, segmentBlocked, surfaceBelow } from '../core/ballistics';
+import {
+  firstBlockingBox,
+  predictTrajectory,
+  segmentBlocked,
+  solveSling,
+  surfaceBelow,
+} from '../core/ballistics';
 import type { Rng } from '../core/rng';
 import { blastDamage, blastDamagePoint, shoveDamage, type BlastSpec } from './combat';
 import { expectedTreasureValue, treasureCapFor, treasureWouldCollect } from './treasure';
@@ -426,7 +433,80 @@ function footing(board: { terrain: readonly Rect[] }, at: Vec2): number {
   return best;
 }
 
-// -------------------------------------------------------------------------- the brain
+/**
+ * COULD A SHOT LAUNCHED FROM HERE REACH ANY OF THEM?
+ *
+ * The one question the movement solver could never ask. `Simulation.previewSling` is
+ * anchored to the acting pirate's body, so the AI cannot use it to evaluate a position it
+ * is not standing in — which is why the move score falls back on distance, and why on
+ * broken terrain it picks the wrong spot (see `AI.move.deadlockProbe`).
+ *
+ * But `previewSling` is the anchored thing, not the predictor. `predictTrajectory` is a
+ * pure function of a start point, a velocity and static terrain, and Session 5's
+ * `reachableInOneSling` already sweeps it from arbitrary origins to decide where a chest
+ * may legally be placed. This is the same technique aimed at a different question.
+ *
+ * It is a PROBE, not a promise. It launches from the landing point rather than from a
+ * clamped muzzle, and it asks only whether a trajectory passes close enough to a foe to do
+ * real damage — it does not check self-damage, blocked muzzles or ammunition. The real shot
+ * search runs next turn from the pirate's actual body and decides all of that properly. The
+ * probe's job is only to tell "somewhere I can fight from" apart from "somewhere I cannot".
+ */
+function canAttackFrom(
+  from: Vec2,
+  foes: readonly Entity[],
+  terrain: readonly Rect[],
+  weapons: readonly WeaponId[]
+): boolean {
+  const cfg = AI.move.deadlockProbe;
+  const s = AI.search;
+
+  for (const weaponId of weapons) {
+    const weapon = weaponOf(weaponId);
+    if (weapon.kind !== 'thrown' || !weapon.blast) continue;
+    const reachPx = weapon.blast.radius * cfg.hitShare;
+
+    for (const side of [1, -1] as const) {
+      for (let deg = s.minElevationDeg; deg <= s.maxElevationDeg; deg += cfg.elevationStepDeg) {
+        for (let i = 0; i < cfg.dragSteps; i++) {
+          const len =
+            s.minDragPx + ((s.maxDragPx - s.minDragPx) * i) / Math.max(1, cfg.dragSteps - 1);
+          const rad = (deg * Math.PI) / 180;
+          const drag = { x: side * Math.cos(rad) * len, y: Math.sin(rad) * len };
+          const solved = solveSling(drag, SLING.throw, {
+            deadZonePx: SLING.deadZonePx,
+            maxDragPx: SLING.maxDragPx,
+            powerCurve: SLING.powerCurve,
+            invertDrag: SLING.invertDrag,
+          });
+          if (solved.inDeadZone) continue;
+          const scale = weapon.throwSpeedScale;
+          const traj = predictTrajectory(
+            from,
+            { x: solved.velocity.x * scale, y: solved.velocity.y * scale },
+            {
+              frictionAir: weapon.frictionAir,
+              frames: AIM.previewFrames,
+              halfExtents: { x: weapon.radius, y: weapon.radius },
+              shape: 'circle',
+              contactTolerance: SLING.muzzleOverlapAllowancePx,
+              terrain,
+              waterLine: undefined,
+            }
+          );
+          for (const p of traj.points) {
+            for (const f of foes) {
+              if (dist(p, f.body.position) <= reachPx) return true;
+            }
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
+// --------------------------------------------------------------------------- the brain
 
 export class AiBrain {
   /**
@@ -1586,7 +1666,7 @@ export function createAi(difficulty: Difficulty, rng: Rng): AiBrain {
  * completion in one call — same code, same result, no wall clock.
  */
 export class AiTurnPlanner {
-  private stage: 'shots' | 'refine' | 'robust' | 'moves' | 'done' = 'shots';
+  private stage: 'shots' | 'refine' | 'robust' | 'moves' | 'reach' | 'done' = 'shots';
   private board: Board | null;
   private weapons: WeaponId[] = [];
   private grid: { side: 1 | -1; elevationDeg: number; dragPx: number }[] = [];
@@ -1607,6 +1687,13 @@ export class AiTurnPlanner {
   private moveGrid: { side: 1 | -1; elevationDeg: number; dragPx: number }[] = [];
   private moveCursor = 0;
   private bestMove: { drag: Vec2; score: number; landing: Vec2 | null } | null = null;
+  /**
+   * The best few landings, kept only when the crew is deadlocked.
+   *
+   * Ordinary play never populates this: it exists so the attack probe has a bounded
+   * shortlist to run over instead of the whole move grid. See `AI.move.deadlockProbe`.
+   */
+  private moveShortlist: { drag: Vec2; score: number; landing: Vec2 }[] = [];
 
   private evaluated = 0;
 
@@ -1660,6 +1747,9 @@ export class AiTurnPlanner {
           break;
         case 'moves':
           this.stepMove();
+          break;
+        case 'reach':
+          this.stepReach();
           break;
       }
     }
@@ -1890,7 +1980,9 @@ export class AiTurnPlanner {
   private stepMove(): void {
     const sample = this.moveGrid[this.moveCursor];
     if (!sample) {
-      this.stage = 'done';
+      // Deadlocked crews get one extra, bounded question asked of their best landings:
+      // "could I actually shoot from there?" See `AI.move.deadlockProbe`.
+      this.stage = this.brain.deadlocked && this.moveShortlist.length > 0 ? 'reach' : 'done';
       return;
     }
     this.moveCursor++;
@@ -1932,6 +2024,39 @@ export class AiTurnPlanner {
     const score = this.brain.scoreLanding(board, landed.at, { reachable });
     if (!this.bestMove || score > this.bestMove.score) {
       this.bestMove = { drag, score, landing: landed.at };
+    }
+    if (this.brain.deadlocked) {
+      this.moveShortlist.push({ drag, score, landing: landed.at });
+      this.moveShortlist.sort((a, b) => b.score - a.score);
+      if (this.moveShortlist.length > AI.move.deadlockProbe.shortlistSize) {
+        this.moveShortlist.length = AI.move.deadlockProbe.shortlistSize;
+      }
+    }
+  }
+
+  /**
+   * The deadlock probe: ask the shortlisted landings whether a shot is available from them.
+   *
+   * One landing per call, so this is sliced across frames like every other stage. The
+   * bonus is applied to the landing's score rather than replacing it, so footing, water and
+   * the edge penalty all still count — this buys a fighting position, not a reckless one.
+   */
+  private stepReach(): void {
+    const candidate = this.moveShortlist.shift();
+    if (!candidate) {
+      this.stage = 'done';
+      return;
+    }
+    const board = this.board;
+    if (!board) {
+      this.stage = 'done';
+      return;
+    }
+    if (!canAttackFrom(candidate.landing, board.foes, board.terrain, this.weapons)) return;
+
+    const boosted = candidate.score + AI.move.attackReachBonus;
+    if (!this.bestMove || boosted > this.bestMove.score) {
+      this.bestMove = { drag: candidate.drag, score: boosted, landing: candidate.landing };
     }
   }
 
