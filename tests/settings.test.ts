@@ -110,6 +110,32 @@ describe('choosing a store', () => {
     expect(store.get('k')).toBe('v');
   });
 
+  it('actually CONSULTS the probe, not just the existence of an object', () => {
+    // The gap this closes: every probe test above calls `isStorageUsable` directly, so a
+    // factory that ignored it entirely — `return raw ? new WebStore(raw) : new MemoryStore()`,
+    // which is what `typeof localStorage !== "undefined"` amounts to — passed all of them.
+    // Caught by `tools/falsify-mobile.mjs`, which mutated exactly that line and watched the
+    // suite stay green.
+    const throwsOnWrite = fakeStorage();
+    throwsOnWrite.setItem = () => {
+      throw new DOMException('QuotaExceededError');
+    };
+    expect(createSettingsStore(() => throwsOnWrite).kind).toBe('memory');
+
+    const lies = fakeStorage();
+    lies.getItem = () => 'not what you wrote';
+    expect(createSettingsStore(() => lies).kind).toBe('memory');
+
+    const throwsOnRead = fakeStorage();
+    throwsOnRead.getItem = () => {
+      throw new DOMException('SecurityError');
+    };
+    expect(createSettingsStore(() => throwsOnRead).kind).toBe('memory');
+
+    // And the positive control: a working store must still be taken.
+    expect(createSettingsStore(() => fakeStorage()).kind).toBe('web');
+  });
+
   it('a write that fails at runtime does not throw at the call site', () => {
     // The store passed the probe and then broke — a tab that filled up, or permission
     // revoked mid-session. A settings button must not throw inside a click handler.

@@ -171,11 +171,7 @@ const MUTATIONS = [
       'accepts any object that exists, which is what "typeof localStorage !== undefined" ' +
       'amounts to — including a store that throws on write and one that silently returns ' +
       'something other than what was written',
-    expect: [
-      'rejects a store that throws on write',
-      'rejects a store that throws on read',
-      'rejects a store that accepts a write and returns something else',
-    ],
+    expect: ['actually CONSULTS the probe, not just the existence of an object'],
     suites: ['tests/settings.test.ts'],
   },
   {
@@ -358,7 +354,11 @@ for (const m of MUTATIONS) {
   let anchorMissing = null;
   for (const edit of m.edits) {
     const path = join(root, edit.file);
-    const current = readFileSync(path, 'utf8');
+    // Normalised to LF before matching. The working tree is checked out with CRLF on
+    // Windows, and an anchor written with `\n` silently fails to match — which this harness
+    // reports as "anchor not found", i.e. as a failure of the guard rather than of the
+    // harness. Restoring writes the ORIGINAL bytes back, so the line endings survive.
+    const current = readFileSync(path, 'utf8').replace(/\r\n/g, '\n');
     if (!current.includes(edit.find)) {
       anchorMissing = `${edit.file}: ${JSON.stringify(edit.find.slice(0, 70))}`;
       break;
