@@ -127,7 +127,7 @@ const MUTATIONS = [
   {
     id: 'DF-27: stop probing whether a landing can actually fight',
     edits: [
-      { file: 'src/config/tuning.ts', find: 'attackReachBonus: 40,', replace: 'attackReachBonus: 0,' },
+      { file: 'src/config/tuning.ts', find: 'attackReachBonus: 56,', replace: 'attackReachBonus: 0,' },
     ],
     why: 'leaves a deadlocked crew inferring position from distance alone, which on broken terrain ranks the platform it can shoot from below the stone it cannot',
     expect: [
