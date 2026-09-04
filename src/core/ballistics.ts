@@ -452,6 +452,169 @@ export function predictTrajectory(
   return { points, impact, impactKind, impactFrame };
 }
 
+// ------------------------------------------------------- the dynamic-body blind spot
+
+/**
+ * An axis-aligned solid on a flight path that the predictor itself cannot see.
+ *
+ * `Rect` is deliberately all this takes. `predictTrajectory` knows only static terrain —
+ * predicting bounces off pirates, crates and barrels would mean stepping the real world,
+ * which has side effects — so the bodies have to be supplied by a caller that already knows
+ * where they are. In a turn-based game with the world at rest, that is exact rather than an
+ * approximation.
+ */
+export interface PathBlock {
+  /** Where the swept collider first touches the box, on the box's surface. */
+  at: Vec2;
+  /** Index into `Trajectory.points` of the segment the contact happened on. */
+  frame: number;
+  /** Index into the `boxes` array that was passed in. */
+  boxIndex: number;
+}
+
+/**
+ * THE FIRST SOLID BODY A PREDICTED PATH RUNS INTO — the shared correction for DF-22.
+ *
+ * DF-22 was recorded as *"the predictor over-reads a weak, nearly horizontal sling by more
+ * than an order of magnitude ... it integrates a free body and models no sliding friction"*.
+ * Measured across 1182 clean weak flat move slings on all three arenas, that mechanism does
+ * not exist: delivered travel is 1.05x predicted at the median and never below 1.01x. A
+ * pirate slung along an empty deck goes very slightly FURTHER than the aim line says.
+ *
+ * The real mechanism is this one. On Powder Run a 13.3px drag from x=300 predicts a landing
+ * at x=344.4 and delivers x=315.5, because a barrel sits at x=330 and the predictor cannot
+ * see it. The same drag from x=500, where the deck is clear: predicted 544.4, delivered
+ * 547.5. See `tools/predictor-matrix.ts`.
+ *
+ * `AiBrain.evaluateThrow` has closed this gap for SHOTS since Stage 4 (`firstBodyHit`).
+ * Nothing closed it for MOVES, and nothing closed it for the aim line the player is shown.
+ * This is that arithmetic, in one place, so all three consumers share it.
+ *
+ * @param boxes  AABBs of the solid bodies, already in world space.
+ * @param halfExtents  Half-extents of the moving collider; each box is inflated by them.
+ * @param graceFrames  Segments before this index are ignored, for a body that starts inside
+ *                     one of the boxes (a thrower holding his own ordnance, or a pirate
+ *                     standing shoulder to shoulder with a mate).
+ */
+export function firstBlockingBox(
+  traj: Trajectory,
+  boxes: readonly Rect[],
+  halfExtents: Vec2,
+  graceFrames = 0
+): PathBlock | null {
+  const pts = traj.points;
+  const start = pts[0];
+  if (!start) return null;
+
+  /**
+   * Boxes the collider is ALREADY overlapping when the path begins are DISARMED until the
+   * path leaves them.
+   *
+   * This is the resting-contact problem `segmentRectHit` solves for terrain (ADR 0005), and
+   * getting it wrong here is worse, because bodies stand next to each other constantly. Two
+   * pirates on the same deck 12px apart in x and 30px in y overlap once each box is
+   * inflated by the mover's own half-extents — so a raw sweep reports a contact at t = 0 for
+   * every launch that is not straight away from him, and the AI's move search loses every
+   * candidate it has.
+   *
+   * Measured: `phase-4b-parity`, normal vs normal, turn 37 — team 0's two pirates stood at
+   * (141,425) and (153,395), and with a naive start-overlap test the crew found NO legal
+   * repositioning at all for forty turns while a 0.89 HP enemy sat 522px away.
+   *
+   * Disarmed rather than skipped outright: a pirate who arcs up over his mate and comes
+   * down on him again really is blocked, and that contact still counts. A box arms itself
+   * the first time the path is clear of it.
+   */
+  const armed: boolean[] = boxes.map(
+    (r) => boxOverlap(start, r, halfExtents).depth < 0
+  );
+
+  for (let i = Math.max(1, graceFrames); i < pts.length; i++) {
+    const a = pts[i - 1]!;
+    const b = pts[i]!;
+    let best: (PathBlock & { t: number }) | null = null;
+    for (let j = 0; j < boxes.length; j++) {
+      const r = boxes[j]!;
+      if (!armed[j]) {
+        // Still inside it, or only just leaving. Arm it once the path is genuinely clear.
+        if (boxOverlap(b, r, halfExtents).depth < 0) armed[j] = true;
+        continue;
+      }
+      const t = sweepBox(
+        a,
+        b,
+        r.x - halfExtents.x,
+        r.x + r.width + halfExtents.x,
+        r.y - halfExtents.y,
+        r.y + r.height + halfExtents.y
+      );
+      if (t === null) continue;
+      if (best === null || t < best.t) {
+        best = {
+          at: { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t },
+          frame: i,
+          boxIndex: j,
+          t,
+        };
+      }
+    }
+    if (best) return { at: best.at, frame: best.frame, boxIndex: best.boxIndex };
+  }
+  return null;
+}
+
+/**
+ * Does the straight segment a->b pass through any of these boxes, inflated per axis?
+ *
+ * Deliberately a straight LINE and not a trajectory. It answers "can he see him from
+ * there?", which is the question a human asks before choosing where to stand, and it is
+ * cheap enough to run for every candidate landing in the AI's move grid. Lobbing over a
+ * wall is legitimate, so callers must treat a blocked line as a penalty rather than as a
+ * refusal.
+ */
+export function segmentBlocked(
+  a: Vec2,
+  b: Vec2,
+  boxes: readonly Rect[],
+  halfExtents: Vec2 = { x: 0, y: 0 }
+): boolean {
+  for (const r of boxes) {
+    const t = sweepBox(
+      a,
+      b,
+      r.x - halfExtents.x,
+      r.x + r.width + halfExtents.x,
+      r.y - halfExtents.y,
+      r.y + r.height + halfExtents.y
+    );
+    if (t !== null) return true;
+  }
+  return false;
+}
+
+/**
+ * The top surface of the highest slab directly beneath `x` at or below `fromY`, or null.
+ *
+ * Used to answer "and where does he end up, then?" once `firstBlockingBox` says a slung
+ * pirate never reaches his predicted landing. He does not stop in mid-air against the
+ * crate — he drops to the deck beside it, which is what the measurement shows: blocked at
+ * the barrel's face on Powder Run, he comes to rest on the sand 6px short of it.
+ */
+export function surfaceBelow(
+  terrain: readonly Rect[],
+  x: number,
+  fromY: number,
+  halfWidth = 0
+): number | null {
+  let best: number | null = null;
+  for (const t of terrain) {
+    if (x < t.x - halfWidth || x > t.x + t.width + halfWidth) continue;
+    if (t.y < fromY) continue;
+    if (best === null || t.y < best) best = t.y;
+  }
+  return best;
+}
+
 /**
  * Maps a slingshot drag to a launch velocity.
  *

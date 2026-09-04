@@ -1323,9 +1323,13 @@ export const AI = {
     /** Small credit for clearing cover, and for setting off an enemy-side barrel. */
     propKill: 0.8,
     /**
-     * What it costs to spend one round of a finite weapon. Purely a tie-break in favour of
-     * the infinite cherry bomb: without it the AI empties its three sticks of dynamite
-     * into chip damage in the opening turns and then has nothing left for the endgame.
+     * What it costs to spend one round of a finite weapon, at the crew's STARTING stock.
+     *
+     * Purely a tie-break in favour of the infinite cherry bomb: without it the AI empties
+     * its three sticks of dynamite into chip damage in the opening turns and then has
+     * nothing left for the endgame. See `AI.ammo` for the factors that scale it — a flat
+     * cost was DF-24, and it is why collecting a chest did not change what the computer
+     * spent.
      */
     ammoCost: 2.5,
     /**
@@ -1341,18 +1345,171 @@ export const AI = {
   },
 
   /**
+   * THE PRICE OF A ROUND — DF-24.
+   *
+   * `bestThrow` used to subtract a flat `score.ammoCost` from any finite weapon, so a crew
+   * holding five sticks of dynamite priced the fifth exactly as it priced its last one.
+   * Measured consequence over 324 benched matches: finite-weapon throws ran at 0.154/turn
+   * BEFORE a crew collected a chest and **0.110/turn after** — collecting ammunition made
+   * the computer spend *less*, on a thin post-collection sample. A chest was therefore
+   * worth more to a human, who can see the number go up and choose to spend it.
+   *
+   * Five factors, and each one is a multiplier on `score.ammoCost` so the tie-break keeps
+   * its original meaning at the starting locker:
+   *
+   *  1. REMAINING STOCK. The last stick is not the third stick. Cost scales with
+   *     `referenceStock / stock`, clamped, so a topped-up crew prices a round cheaply and a
+   *     crew down to one prices it dearly.
+   *  2. CAP HEADROOM. A crew already at the treasure cap for a weapon cannot be topped up
+   *     any further, so hoarding buys it nothing and the round gets cheaper.
+   *  3. TACTICAL OPPORTUNITY. You never regret the stick that finished somebody. A shot
+   *     that kills is priced at a fraction.
+   *  4. WEAPON UTILITY, expressed as damage actually predicted rather than as a per-weapon
+   *     constant — a boulder that drops a pirate in the sea and a stick that removes half a
+   *     health bar are both worth their round, and the scorer already knows which is which.
+   *  5. WASTE RISK. A round spent on chip damage is the thing the flat cost existed to
+   *     prevent, so a low-damage shot pays MORE than the base cost, not less.
+   */
+  ammo: {
+    /** The stock at which `score.ammoCost` applies unmodified: the starting locker. */
+    referenceStock: 3,
+    /** Floor and ceiling on the scarcity multiplier, so no stock level prices a round at 0. */
+    minScarcity: 0.4,
+    maxScarcity: 2.4,
+    /** Multiplier once the crew is at or above the treasure cap for that weapon. */
+    atCapScale: 0.5,
+    /** Multiplier for a shot that kills an enemy and none of its own. */
+    killScale: 0.15,
+    /**
+     * Predicted enemy damage, in HP, at which a shot is unambiguously "worth a round".
+     * A pirate has 28 HP, so this is a quarter of a health bar.
+     */
+    worthwhileDamage: 7,
+    /** The most a low-damage shot can be marked up by the waste-risk factor. */
+    maxWasteScale: 2.0,
+  },
+
+  /**
    * The movement solver. Same search, same `previewSling`, scored on where the pirate
    * ENDS UP instead of on what blows up — one solver, two uses, mirroring how the game's
    * own physics is arranged.
    */
   move: {
-    /** Per pixel of distance closed towards the primary target. */
+    /**
+     * Per pixel of progress TOWARDS THE PREFERRED BAND — `|d0 - ideal| - |d - ideal|`, not
+     * raw distance closed.
+     *
+     * It used to credit `d0 - d`, which reads as "getting nearer is good" and is wrong at
+     * short range in a way that produced an unwinnable position. Measured: `two-sisters`,
+     * `bench-easy-easy-4`, turn 40 onwards — two survivors on 6.8 and 1.4 HP ended up 31px
+     * apart on the mast platform. Neither could fire, because a cherry bomb's 108px blast
+     * at 31px kills the thrower too and `selfKill` is -120; and neither could retreat,
+     * because backing off to the wreck deck 156px away scored **-14.04** on this term alone
+     * against a `rangeMiss` gain of +4.1. So they threw bombs at each other for 40 turns.
+     *
+     * Signed progress towards the band fixes it without weakening the advance: closing 400px
+     * onto a 260px ideal is still worth exactly 36, because `|660-260| - |260-260|` is the
+     * same 400 the old term measured. The only behaviour that changes is the one that was
+     * broken — a pirate who is too CLOSE is now paid to back off.
+     */
     approach: 0.09,
     /**
      * The band the AI wants to be in: close enough to reach, far enough that its own
      * blast does not come back. Cherry bomb radius is 108.
      */
     idealRangePx: 260,
+    /**
+     * How many consecutive turns of finding NOTHING worth shooting at before the crew
+     * stops respecting that band and closes in.
+     *
+     * DF-23's other half. `two-sisters`, `bench-easy-easy-4`: two survivors on 6.8 and
+     * 1.4 HP threw cherry bombs at each other for 70 turns. With the stuck-gain bar alone
+     * one of them repositioned every other turn and oscillated between two spots — it was
+     * moving, but it had no reason to move anywhere in particular, because at 260px it was
+     * already exactly where its own range preference wanted it.
+     *
+     * The band is a preference, not a rule, and a human who has missed five turns running
+     * walks up to the man. This is that, bounded: after `patienceTurns` dead turns the
+     * preferred range collapses to `impatientRangePx` and the crew comes forward.
+     */
+    patienceTurns: 3,
+    /**
+     * Where an impatient crew wants to stand instead.
+     *
+     * Deliberately OUTSIDE the cherry bomb's 108px blast so closing in is aggression
+     * rather than suicide — the self-damage weight would refuse the shot anyway, which
+     * would simply produce a different stalemate.
+     */
+    impatientRangePx: 150,
+    /**
+     * ...and once a crew has been getting nowhere for this many turns, it stops asking
+     * whether a move is an improvement at all and simply takes the best legal landing.
+     *
+     * This is the deadlock breaker, and it is deliberately blunt. Two crews can end up
+     * separated by terrain neither can cross in one sling, with the wreck between them, and
+     * then every turn is byte-identical to the last: same position, same best shot, same
+     * hopeless bomb, for ever. Reproduced on `two-sisters` / `treasure-two-sisters-9`, turn
+     * 55: team 0's pirate had 96 legal landings whose best scored **-37.40** against a stay
+     * of **-37.77** — a gain of 0.37, under even the relaxed bar — so he stood still, and
+     * the match ran to the 80-turn cap.
+     *
+     * Nothing in a one-turn-deep search can reason its way out of that, because there IS no
+     * single move that improves anything. But there is always a move that CHANGES
+     * something, and a changed board is a board that can develop. The safety rails are
+     * untouched: the landing must still be on terrain, still clear the footing floor, and
+     * still not be the sea. This buys a slightly worse position, never a drowning.
+     */
+    deadlockTurns: 6,
+    /**
+     * WHAT A DEADLOCKED CREW ASKS INSTEAD OF "HOW FAR AWAY IS HE?".
+     *
+     * The movement score values a landing by its DISTANCE to the target, and on broken
+     * vertical terrain that proxy is simply wrong. Measured on `two-sisters` /
+     * `bench-normal-easy-0`, turn 60: a survivor at (935, 525) had a best shot of **-32.55**
+     * from where he stood, and a best shot of **+39.48** from a landing he could reach in
+     * one sling — the platform at (1122, 285). The landing was in his move grid the whole
+     * time. He ranked it below standing still, because the platform is 648px from the enemy
+     * against his current 415px, and the range term reads that as worse.
+     *
+     * So a deadlocked crew stops guessing from distance and asks the real question, through
+     * the SHARED predictor: *sweep a few trajectories from that landing — do any of them
+     * reach him?* `predictTrajectory` takes an arbitrary origin (it is `previewSling` that
+     * is anchored to a body), and Session 5's `reachableInOneSling` already established this
+     * exact pattern for treasure placement.
+     *
+     * Deliberately narrow. It runs ONLY when a crew has been getting nowhere for
+     * `deadlockTurns`, and only over the best `shortlistSize` landings, so ordinary play
+     * never reaches it and the frame budget is untouched: 12 landings x 2 sides x 8
+     * elevations x 4 lengths is at most 768 previews against the 12000 ceiling.
+     */
+    deadlockProbe: {
+      /** How many of the best-scoring landings are probed. */
+      shortlistSize: 12,
+      elevationStepDeg: 12,
+      dragSteps: 4,
+      /**
+       * How close a probed trajectory must pass to a foe's centre to count as reaching him,
+       * as a share of the weapon's blast radius. Half the radius is "would do real damage"
+       * rather than "landed in the same postcode".
+       */
+      hitShare: 0.5,
+    },
+    /**
+     * What a landing is worth once the probe says a shot is available from it.
+     *
+     * Anchored between two measured quantities rather than chosen by taste. On the board
+     * this was built for (`two-sisters` / `bench-normal-easy-0`, turn 60) the platform loses
+     * to standing still by **40.37** on the distance terms — 19.4 of range plus 21.0 of
+     * approach — and is worth **72.03** in real shot quality (+39.48 from there against
+     * -32.55 from the stone). So the bonus has to clear the first figure and should not
+     * exceed the second, or it would buy positions that cannot really fight.
+     *
+     * A first attempt used 40, which is *below* the swing it exists to overrule. The seeds
+     * passed anyway — other terms happened to make up the difference — and the guard in
+     * `tests/ai-scenarios.test.ts` failed on the arithmetic rather than the outcome, which
+     * is exactly what it is for.
+     */
+    attackReachBonus: 56,
     /** Penalty per pixel of deviation from that band. */
     rangeMiss: 0.05,
     /**
@@ -1374,10 +1531,57 @@ export const AI = {
      * drowned its own last pirate mid-reposition and ended the match that way.
      */
     minFootingPx: 26,
+    /**
+     * ...relaxed to this once a crew is DEADLOCKED.
+     *
+     * 26px forbids standing on any slab narrower than 52px, which is a sound default and
+     * occasionally a prison. Two Sisters has two 84px stepping stones between its islands,
+     * and a lone survivor on one of them has legal landings only on the stone he is already
+     * on — measured on `bench-easy-normal-5` at turn 70: **11 legal landings, 284 rejected
+     * on footing, 65 into the sea**. He can shuffle, but he cannot island-hop, so the match
+     * runs to the cap.
+     *
+     * Gated on `deadlocked` rather than `impatient` — six dead turns, not three — because
+     * this trades safety for mobility and should be the last thing tried, not the first.
+     * `AI.move.waterPenalty` (400) still dwarfs every other term, so this buys a narrow
+     * perch, never a swim.
+     */
+    deadlockFootingPx: 10,
     /** Landing in the water is not a move, it is a suicide. */
     waterPenalty: 400,
     /** A move must beat standing still by at least this much to be worth the risk. */
     minGain: 4.0,
+    /**
+     * ...unless the pirate has NOTHING to shoot at from where he is, in which case the
+     * bar drops to this.
+     *
+     * The asymmetry is real rather than convenient: the value of the shot from THIS spot
+     * has just been measured exactly, and the value of the shot from a candidate landing is
+     * unknown — `previewSling` is anchored to the pirate's actual body, so the AI cannot
+     * legally ask "what could I hit from over there?". A position known to be worthless
+     * must therefore lose to an unknown one, not tie with it.
+     *
+     * FALSIFIED TWICE, AND THE FIRST ATTEMPT WAS WRONG. Setting this back to `minGain`
+     * against an intermediate build left every known stall seed finishing, so it was
+     * deleted as an unfalsifiable knob. It was then restored, because with the corrected
+     * landing model in place the same edit puts `two-sisters` / `bench-easy-easy-4` back to
+     * **81 turns, 14.4 / 22.3 HP** — a fresh stalemate, not the one it was written for. The
+     * lesson is recorded rather than tidied away: a mutation run is only evidence about the
+     * build it was run against.
+     */
+    minGainWhenStuck: 0.5,
+    /**
+     * Penalty for a landing whose straight line to the target passes through terrain.
+     *
+     * A PENALTY and not a filter, because lobbing over a wall is a legitimate shot and
+     * plenty of good positions have no clear line. But standing on the deck the enemy is
+     * sheltering under is the single most common way the computer talks itself into a
+     * position it cannot fire from, and nothing in the movement score noticed. Sized above
+     * the `highGround` credit that put it up there — 61px of height above the crest is
+     * worth 3.05, so a penalty of 14 wins that argument without erasing high ground as a
+     * consideration.
+     */
+    blockedLinePenalty: 14,
     /**
      * How much more coarsely the move grid is sampled than the shot grid.
      *
