@@ -35,6 +35,7 @@ import {
   ONBOARDING,
   SLING,
   TEAMS,
+  TREASURE,
   TURN_RULE,
   UNIT,
   VIEW,
@@ -44,6 +45,7 @@ import {
   type WeaponId,
 } from '../config/tuning';
 import { Simulation, type Entity, type SimEvent } from '../game/simulation';
+import { TREASURE_SPRITE } from '../game/treasure';
 import { AiBrain, AiDriver } from '../game/ai';
 import { type Rng } from '../core/rng';
 import type { MatterNamespace, Vec2 } from '../core/matter';
@@ -103,6 +105,18 @@ export class ArenaScene extends Phaser.Scene {
 
   private views = new Map<number, Phaser.GameObjects.Image>();
   private hpBars = new Map<number, Phaser.GameObjects.Graphics>();
+
+  /**
+   * The chest and its landing marker.
+   *
+   * Treasure has no simulation entity (ADR 0010), so it is not part of `syncViews`'s
+   * entity loop and gets its own pair of objects driven from `sim.activeTreasure`. Both
+   * are pure presentation: the scene reads the chest's position and readiness, and never
+   * decides either.
+   */
+  private treasureView: Phaser.GameObjects.Image | null = null;
+  private treasureMarker: Phaser.GameObjects.Graphics | null = null;
+  private treasurePhase = 0;
 
   /**
    * Every player action, behind one surface. See `src/input/intents.ts`.
@@ -990,6 +1004,7 @@ export class ArenaScene extends Phaser.Scene {
     this.resetPerTurnState();
     this.consumeEvents(this.sim.drainEvents());
     this.syncViews();
+    this.drawTreasure(deltaMs);
     this.drawWater(deltaMs);
     this.drawWave();
     this.drawAim();
@@ -1146,6 +1161,66 @@ export class ArenaScene extends Phaser.Scene {
     img.setDisplaySize(size.w, size.h);
     this.entityLayer.add(img);
     return img;
+  }
+
+  /**
+   * Draw the chest, and the landing marker that announces it.
+   *
+   * Two states, matching the simulation's two: while `announced` the chest drops onto a
+   * pulsing target ring and cannot be taken; once `available` the ring goes and the chest
+   * bobs. The drop is a tween of the SPRITE only — the collectible position is the
+   * validated spot the whole time, so what the player sees falling can never disagree with
+   * what the rules will accept.
+   */
+  private drawTreasure(deltaMs: number): void {
+    const chest = this.sim.activeTreasure;
+    if (!chest) {
+      this.treasureView?.destroy();
+      this.treasureMarker?.destroy();
+      this.treasureView = null;
+      this.treasureMarker = null;
+      return;
+    }
+
+    if (!this.treasureView) {
+      this.treasureView = this.add.image(chest.x, chest.y, TEX.treasure);
+      this.treasureView.setDisplaySize(TREASURE_SPRITE.width, TREASURE_SPRITE.height);
+      this.entityLayer.add(this.treasureView);
+    }
+    if (!this.treasureMarker) {
+      this.treasureMarker = this.add.graphics().setDepth(40);
+      this.fxLayer.add(this.treasureMarker);
+    }
+
+    this.treasurePhase += deltaMs * 0.005;
+    const announcing = chest.phase === 'announced';
+    const g = this.treasureMarker;
+    g.clear();
+
+    if (announcing) {
+      // How far through the announcement we are, straight off the simulation's own
+      // countdown rather than off a second timer that could drift away from it.
+      const done = 1 - chest.framesUntilAvailable / TREASURE.announceFrames;
+      const drop = Math.max(0, 1 - done) ** 2;
+      this.treasureView.setPosition(chest.x, chest.y - drop * 190);
+      this.treasureView.setAlpha(0.55 + 0.45 * done);
+
+      const r = TREASURE_SPRITE.markerRadius * (1 + 0.18 * Math.sin(this.treasurePhase * 2));
+      g.lineStyle(3, 0xffd166, 0.85);
+      g.strokeCircle(chest.x, chest.y, r);
+      g.lineStyle(2, 0xffd166, 0.45);
+      g.strokeCircle(chest.x, chest.y, r * 1.6);
+      // Sweep hand, so "not yet" is legible without reading a number.
+      g.lineStyle(3, 0xffffff, 0.8);
+      g.beginPath();
+      g.arc(chest.x, chest.y, r, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * done, false);
+      g.strokePath();
+    } else {
+      this.treasureView.setAlpha(1);
+      this.treasureView.setPosition(chest.x, chest.y + Math.sin(this.treasurePhase) * 2);
+      g.lineStyle(2, 0xffd166, 0.35 + 0.2 * Math.sin(this.treasurePhase * 1.5));
+      g.strokeCircle(chest.x, chest.y, TREASURE_SPRITE.markerRadius);
+    }
   }
 
   private drawUnitHp(e: Entity): void {
@@ -1577,6 +1652,26 @@ export class ArenaScene extends Phaser.Scene {
           break;
         case 'phase':
           if (ev.phase === 'awaitTurn') sfx.play('turn');
+          break;
+        case 'treasure':
+          if (ev.stage === 'announced') {
+            // The fanfare plays on the DROP, before the chest can be taken, which is the
+            // point of the announcement: both crews are told at the same moment.
+            sfx.play('treasure');
+            this.floatText(ev.x, ev.y - 40, 'Treasure!', '#ffd166');
+          } else if (ev.stage === 'collected') {
+            sfx.play('collect');
+            this.dustVfx(ev.x, ev.y);
+            // Exactly what was awarded and the resulting count, in the same words the
+            // post-match summary uses.
+            const lines =
+              ev.awards.length > 0
+                ? ev.awards.map((a) => `${WEAPONS[a.weapon].name} +${a.amount} → ${a.total}`)
+                : ['Lockers full'];
+            lines.forEach((line, n) =>
+              this.floatText(ev.x, ev.y - 20 - n * 18, line, hex(TEAMS[ev.team]?.color ?? 0xffd166))
+            );
+          }
           break;
         case 'gameOver':
           this.showGameOver(ev.winner, ev.draw);
@@ -2099,6 +2194,20 @@ export class ArenaScene extends Phaser.Scene {
       if (e.kind !== 'barrel' && e.kind !== 'crate') continue;
       g.fillStyle(m.propColor, 0.9);
       g.fillCircle(r.x + e.body.position.x * scale, r.y + e.body.position.y * scale, m.propDotRadius);
+    }
+
+    // The chest. Drawn between the props and the crews so it reads as a thing to go for
+    // rather than as another barrel, and drawn during the announcement too — the marker is
+    // on screen at that point, so hiding it from the minimap would tell the player less
+    // than the arena already does.
+    const chest = this.sim.activeTreasure;
+    if (chest) {
+      const cx = r.x + chest.x * scale;
+      const cy = r.y + chest.y * scale;
+      g.fillStyle(0xffd166, chest.phase === 'available' ? 1 : 0.6);
+      g.fillCircle(cx, cy, m.unitDotRadius + 0.5);
+      g.lineStyle(1, 0x4a3018, 0.9);
+      g.strokeCircle(cx, cy, m.unitDotRadius + 0.5);
     }
 
     // Crews.

@@ -42,6 +42,7 @@ import {
   assertAiIsSane,
   MATERIALS,
   SLING,
+  TREASURE,
   UNIT,
   WEAPONS,
   weaponOf,
@@ -54,7 +55,8 @@ import type { Vec2 } from '../core/matter';
 import type { Rect, Trajectory } from '../core/ballistics';
 import type { Rng } from '../core/rng';
 import { blastDamage, blastDamagePoint, shoveDamage, type BlastSpec } from './combat';
-import type { Entity, Simulation } from './simulation';
+import { expectedTreasureValue, treasureWouldCollect } from './treasure';
+import type { Entity, Simulation, TreasureState } from './simulation';
 
 // ------------------------------------------------------------------------------- types
 
@@ -90,7 +92,14 @@ export interface ShotOutcome {
   wasted: boolean;
 }
 
-interface Board {
+/**
+ * Everything the computer is allowed to know about the board this turn.
+ *
+ * Exported because it is already the effective public surface — `scoreLanding` takes one
+ * and `makeBoard` returns one — and because `tests/ai.test.ts` needs to construct
+ * variations of a board to isolate a single scoring factor at a time.
+ */
+export interface Board {
   self: Entity;
   team: number;
   /** Living units on the AI's own team, including the one taking the turn. */
@@ -103,6 +112,22 @@ interface Board {
   width: number;
   /** The enemy the AI is trying to reach this turn. */
   target: Entity | null;
+  /**
+   * The chest, if one is on the board AND collectible.
+   *
+   * Null during the announcement, deliberately: the marker is on screen for 66 frames
+   * before the chest can be taken, and letting the computer plan against a chest the human
+   * has only just been shown would be exactly the privileged information the AI is not
+   * allowed to have.
+   */
+  treasure: TreasureState | null;
+  /**
+   * What an unopened chest is worth to this crew, in [0, 1]. Computed from the public
+   * reward table and the crew's OWN inventory — both of which the HUD shows the player —
+   * so it is an expectation, not a peek at a pre-rolled prize. There is nothing to peek
+   * at: the reward is not rolled until the moment of collection.
+   */
+  treasureValue: number;
 }
 
 interface Candidate {
@@ -111,6 +136,33 @@ interface Candidate {
   dragPx: number;
   drag: Vec2;
   outcome: ShotOutcome;
+}
+
+/** Extra facts about a candidate landing that only the move search can know. */
+export interface LandingOptions {
+  /**
+   * False when the sling that produces this landing is a surface skim the predictor
+   * over-reads. See `AiBrain.treasureBonus`. Omitted means "trivially reachable", which is
+   * the right default for the stay-put baseline in `moveAction`.
+   */
+  reachable?: boolean;
+}
+
+/**
+ * Does this trajectory actually leave the ground?
+ *
+ * The ballistic predictor integrates a free body and models no sliding friction, so a weak,
+ * nearly horizontal launch is predicted to skim a long way along a deck while the real body
+ * stops almost at once. Air time is the cheap, honest discriminator: a real sling rises
+ * tens of pixels, a skim rises none.
+ */
+function trajectoryLeavesGround(traj: Trajectory, minRisePx: number): boolean {
+  const pts = traj.points;
+  const start = pts[0];
+  if (!start) return false;
+  let rise = 0;
+  for (const p of pts) rise = Math.max(rise, start.y - p.y);
+  return rise >= minRisePx;
 }
 
 // --------------------------------------------------------------------------- geometry
@@ -298,6 +350,15 @@ function footing(board: { terrain: readonly Rect[] }, at: Vec2): number {
 // -------------------------------------------------------------------------- the brain
 
 export class AiBrain {
+  /**
+   * Chests this crew has committed a move for and not reached, keyed by the chest.
+   *
+   * The AI's only piece of cross-turn memory, and it exists for one reason: a chest is a
+   * static attractor, so a move the computer believes in but cannot deliver is an
+   * identical decision every turn forever. See `TREASURE.ai.maxAttempts`.
+   */
+  private treasureAttempts = new Map<string, number>();
+
   constructor(
     readonly difficulty: Difficulty,
     private readonly rng: Rng
@@ -350,6 +411,22 @@ export class AiBrain {
 
   // -------------------------------------------------------------------------- board
 
+  /** Stable identity for one chest, so a new drop starts with a clean slate. */
+  private static treasureKey(chest: TreasureState): string {
+    return `${chest.spawnedOnTurn}:${chest.x}:${chest.y}`;
+  }
+
+  /** Record that this crew has committed a move for the chest. Called by the driver. */
+  noteTreasureAttempt(chest: TreasureState): void {
+    const key = AiBrain.treasureKey(chest);
+    this.treasureAttempts.set(key, (this.treasureAttempts.get(key) ?? 0) + 1);
+  }
+
+  /** How many times this crew has already gone for this chest without getting it. */
+  attemptsAt(chest: TreasureState): number {
+    return this.treasureAttempts.get(AiBrain.treasureKey(chest)) ?? 0;
+  }
+
   private board(sim: Simulation): Board | null {
     const self = sim.activeUnit;
     if (!self) return null;
@@ -358,6 +435,11 @@ export class AiBrain {
     const foes = units.filter((u) => u.team !== team);
     const allies = units.filter((u) => u.team === team);
     const props = sim.liveEntities.filter((e) => e.kind === 'crate' || e.kind === 'barrel');
+
+    // A chest this crew has already thrown itself at `maxAttempts` times is taken off the
+    // board as far as this crew is concerned. The other crew's brain keeps its own count.
+    const chest = sim.treasureIsCollectible ? sim.activeTreasure : null;
+    const worthChasing = chest !== null && this.attemptsAt(chest) < TREASURE.ai.maxAttempts;
 
     // Pick a target: the enemy nearest to being finished, discounted by how far away he
     // is. This drives the movement solver; the shot scorer damages everyone it can reach
@@ -383,6 +465,8 @@ export class AiBrain {
       waterLine: sim.arena.waterLine,
       width: sim.arena.width,
       target,
+      treasure: worthChasing ? chest : null,
+      treasureValue: expectedTreasureValue(sim.inventory(team)),
     };
   }
 
@@ -1062,7 +1146,7 @@ export class AiBrain {
    * How good a place is this to be standing? Away from the water, above the tidal wave,
    * and within throwing range of the target.
    */
-  scoreLanding(board: Board, at: Vec2): number {
+  scoreLanding(board: Board, at: Vec2, opts: LandingOptions = {}): number {
     const m = AI.move;
     if (at.y >= board.waterLine) return -m.waterPenalty;
 
@@ -1087,7 +1171,109 @@ export class AiBrain {
     }
     if (margin < m.edgeMarginPx) score -= m.edgePenalty * (1 - margin / m.edgeMarginPx);
 
+    score += this.treasureBonus(board, at, margin, opts);
+
     return score;
+  }
+
+  /**
+   * What a chest is worth from a candidate landing spot — conditionally, and never
+   * unconditionally.
+   *
+   * The requirement is that the computer weigh five things: positional risk, expected ammo
+   * value, enemy opportunity, water risk, and available attack quality. Four of them are
+   * priced here as multipliers in [0,1] on `TREASURE.ai.maxBonus`; the fifth is not priced
+   * here at all, and deliberately so:
+   *
+   *  - **Available attack quality** is settled one level up and structurally.
+   *    `beginMoveStage` does not even *search* for a move when the best shot already scores
+   *    `AI.score.holdPosition`, so a shot worth taking cannot be gambled away for a chest
+   *    no matter what this function returns. Pricing it again here would double-count it.
+   *  - **Positional risk** is the `footing` term. Note it multiplies rather than subtracts:
+   *    a chest on a ledge is worth *less*, it does not make the ledge worth more. The hard
+   *    `AI.move.minFootingPx` filter in `stepMove` has already run before this is reached,
+   *    so the worst landings never get here at all.
+   *  - **Water risk** likewise. `scoreLanding` has already short-circuited on
+   *    `waterPenalty` above, and this fades the remaining credit out as the spot nears the
+   *    sea, so the computer will not creep towards the waterline for a prize.
+   *  - **Enemy opportunity** is two separate things and both matter: standing inside the
+   *    enemy's blast reach to collect (a hard zero — that is how a pirate dies holding a
+   *    chest), and a chest the enemy is simply closer to and will take first (a falloff).
+   *  - **Expected ammo value** is zero when every awardable weapon is at its cap, which is
+   *    what stops the computer crossing the map for a box it cannot use.
+   *
+   * Because every factor is a multiplier bounded by 1, the whole term is bounded by
+   * `TREASURE.ai.maxBonus`, which `assertTreasureIsSafe` holds far below
+   * `AI.move.waterPenalty`. That bound is the mechanical form of "it must not sacrifice a
+   * pirate merely because treasure exists".
+   */
+  private treasureBonus(
+    board: Board,
+    at: Vec2,
+    footingMargin: number,
+    opts: LandingOptions
+  ): number {
+    const chest = board.treasure;
+    if (!chest) return 0;
+
+    const cfg = TREASURE.ai;
+
+    // Expected ammo value. Nothing usable in the chest, nothing to weigh.
+    const value = board.treasureValue;
+    if (value <= 0) return 0;
+
+    // A landing the pirate cannot actually be delivered to is worth nothing.
+    //
+    // PROVEN TO FAIL: `ai:bench:all` stalled two matches without this. The predictor does
+    // not model sliding friction, so a 13px sling along a flat deck predicts a 47px skim
+    // that the real body grinds to a halt in about one pixel. With a chest as a fixed
+    // attractor that unreachable skim became the unique best move, and the computer
+    // replanned it for 36 consecutive turns — the match ran to the 80-turn cap. Only the
+    // treasure term is gated on this; ordinary repositioning scores exactly as before.
+    if (opts.reachable === false) return 0;
+
+    // How much of the prize this landing actually claims. Full credit only where the
+    // SHARED collection predicate says the chest would really be picked up — the same
+    // function `Simulation.stepTreasure` decides real collections with.
+    const d = dist(at, { x: chest.x, y: chest.y });
+    let reach: number;
+    if (treasureWouldCollect(at, chest)) {
+      reach = 1;
+    } else if (d >= cfg.approachRadiusPx) {
+      return 0;
+    } else {
+      // Decaying credit for closing on it, so the move search has a gradient to climb
+      // instead of a single invisible pixel to hit. Same purpose as `AI.score.graze`.
+      reach = cfg.approachShare * (1 - d / cfg.approachRadiusPx);
+    }
+
+    // Enemy opportunity, part one: a HARD zero for standing in the guns. Getting the chest
+    // and then being blown off the deck with it is not a good turn.
+    for (const foe of board.foes) {
+      if (dist(at, foe.body.position) <= cfg.enemyReachPx) return 0;
+    }
+
+    // Enemy opportunity, part two: if they are nearer to it than we are, they take it next
+    // turn and the trip was wasted.
+    const mine = dist(board.self.body.position, { x: chest.x, y: chest.y });
+    let theirs = Infinity;
+    for (const foe of board.foes) {
+      theirs = Math.min(theirs, dist(foe.body.position, { x: chest.x, y: chest.y }));
+    }
+    let contest = 1;
+    if (Number.isFinite(theirs) && theirs < mine) {
+      contest = Math.max(0, 1 - (mine - theirs) / cfg.contestFalloffPx);
+    }
+    if (contest <= 0) return 0;
+
+    // Positional risk: how much slab is under the landing. Uses the margin `scoreLanding`
+    // has already measured, so the two cannot disagree.
+    const footingFactor = Math.min(1, footingMargin / AI.move.edgeMarginPx);
+
+    // Water risk: fade out as the landing approaches the sea.
+    const waterFactor = Math.min(1, Math.max(0, (board.waterLine - at.y) / cfg.waterSafetyPx));
+
+    return cfg.maxBonus * value * reach * contest * footingFactor * waterFactor;
   }
 
   private addMoveNoise(sim: Simulation, board: Board, drag: Vec2): Vec2 {
@@ -1234,7 +1420,7 @@ export class AiTurnPlanner {
 
   private moveGrid: { side: 1 | -1; elevationDeg: number; dragPx: number }[] = [];
   private moveCursor = 0;
-  private bestMove: { drag: Vec2; score: number } | null = null;
+  private bestMove: { drag: Vec2; score: number; landing: Vec2 | null } | null = null;
 
   private evaluated = 0;
 
@@ -1519,8 +1705,13 @@ export class AiTurnPlanner {
     // and the pirate slides off on the next frame. Benched: the computer drowned its own
     // last pirate mid-reposition, which ended the match.
     if (footing(this.board!, traj.impact) < AI.move.minFootingPx) return;
-    const score = this.brain.scoreLanding(this.board!, traj.impact);
-    if (!this.bestMove || score > this.bestMove.score) this.bestMove = { drag, score };
+    // Only the treasure term consults this; ordinary repositioning is scored exactly as
+    // before. See `AiBrain.treasureBonus` for the stall it prevents.
+    const reachable = trajectoryLeavesGround(traj, TREASURE.ai.minAirbornePx);
+    const score = this.brain.scoreLanding(this.board!, traj.impact, { reachable });
+    if (!this.bestMove || score > this.bestMove.score) {
+      this.bestMove = { drag, score, landing: traj.impact };
+    }
   }
 
   /** The best throw found, with the finite-ammo tie-break applied. */
@@ -1547,11 +1738,20 @@ export class AiTurnPlanner {
     if (!board || !this.bestMove) return null;
     const stay = this.brain.scoreLanding(board, board.self.body.position);
     if (this.bestMove.score < stay + AI.move.minGain) return null;
+    // Name the chest when the chosen landing actually claims it. The bench counts treasure
+    // attempts off this string, and a player watching the log deserves to know why the
+    // computer just crossed the map.
+    const seeking =
+      board.treasure !== null &&
+      this.bestMove.landing !== null &&
+      treasureWouldCollect(this.bestMove.landing, board.treasure);
     return {
       kind: 'move',
       drag: this.brain.shakeMove(this.sim, board, this.bestMove.drag),
       score: this.bestMove.score,
-      reason: `repositioning (${stay.toFixed(1)} -> ${this.bestMove.score.toFixed(1)})`,
+      reason:
+        `repositioning${seeking ? ' for treasure' : ''} ` +
+        `(${stay.toFixed(1)} -> ${this.bestMove.score.toFixed(1)})`,
     };
   }
 
@@ -1848,7 +2048,17 @@ export class AiDriver {
     try {
       switch (action.kind) {
         case 'move':
-          if (action.drag) this.sim.performMove(action.drag);
+          if (action.drag) {
+            // Recorded BEFORE the sling, because what is being counted is the attempt, not
+            // the arrival — the whole point is to stop believing in a plan that keeps not
+            // working out. A collection clears the chest, so a successful crew simply never
+            // sees this counter again.
+            const chest = this.sim.activeTreasure;
+            if (chest && action.reason.includes('treasure')) {
+              this.brain.noteTreasureAttempt(chest);
+            }
+            this.sim.performMove(action.drag);
+          }
           return `move: ${action.reason}`;
 
         case 'throw': {

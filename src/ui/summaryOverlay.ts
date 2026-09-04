@@ -18,6 +18,7 @@ export function addSummaryOverlay(
     `Drowned ${summary.piratesDrowned}`,
     `Barrel chain ${summary.longestBarrelChain}`,
     `Friendly fire ${summary.friendlyFireIncidents}`,
+    `Treasure ${summary.treasureCollected}/${summary.treasureDropped}`,
   ];
   container.add(
     scene.add
@@ -49,6 +50,15 @@ export function addSummaryOverlay(
           `${TEAMS[0]!.name} and ${TEAMS[1]!.name} went down together`,
           textStyle(11, PALETTE.inkDim)
         )
+        .setOrigin(0.5)
+    );
+  } else if (summary.treasureHeadline) {
+    // Only when the chest actually changed hands. An uncollected chest already shows in
+    // the fact line as `Treasure 0/1`, and repeating "nobody took it" as a headline would
+    // give a non-event the same weight as the moment of the match.
+    container.add(
+      scene.add
+        .text(VIEW.width / 2, top + 65, summary.treasureHeadline, textStyle(11, PALETTE.inkDim))
         .setOrigin(0.5)
     );
   }
