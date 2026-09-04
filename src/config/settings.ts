@@ -79,10 +79,18 @@ export class Settings {
     this.state = parseSettings(store.get(SETTINGS_KEY));
   }
 
-  /** Which implementation backed this — `memory` under `file://`, `web` otherwise. */
+  /**
+   * Which implementation backed this.
+   *
+   * Decided by the startup probe in `createSettingsStore`, **not** by the URL scheme:
+   * usable storage gives `web` on any origin — including `file://`, which a current
+   * Chromium permits — and blocked or private-mode storage gives `memory` on any origin,
+   * including `https://`.
+   */
   get storageKind(): SettingsStore['kind'] {
     return this.store.kind;
   }
+  /** True when a write here is expected to survive a reload. Same probe, same caveat. */
   get persistent(): boolean {
     return this.store.persistent;
   }
