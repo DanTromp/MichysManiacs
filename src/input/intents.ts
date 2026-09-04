@@ -29,7 +29,7 @@
  * can be tapped. That evidence comes from `tools/verify-touch.mjs`.
  */
 
-import { INPUT, SLING, UNIT, WEAPONS, type WeaponId } from '../config/tuning';
+import { INPUT, SLING, TAP_SELECT_PADDING_PX, UNIT, WEAPONS, type WeaponId } from '../config/tuning';
 import type { Vec2 } from '../core/matter';
 import type { Simulation } from '../game/simulation';
 import type { SfxName } from '../audio/sfx';
@@ -44,6 +44,14 @@ export type InputMode = 'sling' | 'place' | 'global' | 'none';
 export interface PointerAt {
   world: Vec2;
   screen: Vec2;
+  /**
+   * Which pointer this is.
+   *
+   * Optional so headless callers and hotkeys need not invent one, but every real pointer
+   * path supplies it. A gesture is owned by the pointer that started it, and a second
+   * finger is ignored rather than allowed to release the first one's drag (DF-05).
+   */
+  pointerId?: number;
 }
 
 /** The live gesture. */
@@ -58,6 +66,14 @@ export interface AimState {
   fromScreen: Vec2;
   /** Latches once the gesture travels beyond `INPUT.tapSlopPx`. */
   travelled: boolean;
+  /**
+   * The pointer that started this gesture, if it identified itself.
+   *
+   * `null` means "unowned", which is what a hotkey-driven or headless gesture is, and an
+   * unowned gesture accepts input from anybody. Only a gesture with a real owner rejects
+   * a different pointer.
+   */
+  pointerId: number | null;
 }
 
 /**
@@ -180,6 +196,11 @@ export class PlayerIntents {
       this.aim = null;
       return 'ignored';
     }
+    // A second finger while a gesture is already live is IGNORED — it does not start a
+    // competing gesture and it does not take over the live one. A thumb resting on the
+    // screen is the commonest thing a hand does while holding a phone in landscape, and
+    // it must cost the shot being aimed exactly nothing (DF-05).
+    if (this.isForeignPointer(at)) return 'ignored';
     const kind = this.inputMode();
     if (kind === 'none') return 'ignored';
 
@@ -201,6 +222,7 @@ export class PlayerIntents {
         pointer: at.world,
         fromScreen: at.screen,
         travelled: false,
+        pointerId: at.pointerId ?? null,
       };
       return 'aimStarted';
     }
@@ -215,6 +237,7 @@ export class PlayerIntents {
       pointer: at.world,
       fromScreen: at.screen,
       travelled: false,
+      pointerId: at.pointerId ?? null,
     };
     return 'aimStarted';
   }
@@ -222,6 +245,9 @@ export class PlayerIntents {
   updateAim(at: PointerAt): IntentResult {
     const aim = this.aim;
     if (!aim) return 'ignored';
+    // A stray finger sliding across the screen must not drag the aim line the owning
+    // finger is holding.
+    if (this.isForeignPointer(at)) return 'ignored';
     aim.pointer = at.world;
     if (!aim.travelled) {
       const travel = Math.hypot(
@@ -235,6 +261,21 @@ export class PlayerIntents {
   }
 
   /**
+   * True when this pointer is not the one holding the live gesture.
+   *
+   * An unowned gesture (`pointerId` null — a hotkey, or a headless caller) belongs to
+   * everybody, and a pointer that does not identify itself is not treated as an intruder.
+   * The rejection is narrow on purpose: it fires only when two DIFFERENT identified
+   * pointers are in play at once, which is exactly the multi-touch case and nothing else.
+   */
+  private isForeignPointer(at: PointerAt): boolean {
+    const aim = this.aim;
+    if (!aim || aim.pointerId === null) return false;
+    if (at.pointerId === undefined) return false;
+    return at.pointerId !== aim.pointerId;
+  }
+
+  /**
    * End the gesture.
    *
    * `commit` false is every interrupted path — `pointercancel`, a release off-canvas,
@@ -243,6 +284,10 @@ export class PlayerIntents {
    */
   releaseAim(at: PointerAt, commit: boolean, reason: CancelReason = 'player'): IntentResult {
     const aim = this.aim;
+    // Checked BEFORE the aim is cleared. A second finger lifting off must leave the first
+    // finger's drag exactly as it found it — this is the case that would otherwise throw
+    // away a shot mid-aim, and it is why the check cannot live after `this.aim = null`.
+    if (aim && this.isForeignPointer(at)) return 'ignored';
     this.aim = null;
     if (!aim) return 'ignored';
     if (!commit) {
@@ -419,7 +464,7 @@ export class PlayerIntents {
 
   /** A living pirate of the ACTING crew under this world point, if any. */
   unitAt(world: Vec2): number | null {
-    const pad = INPUT.tapSelectPaddingPx;
+    const pad = TAP_SELECT_PADDING_PX;
     const halfW = UNIT.width / 2 + pad;
     const halfH = UNIT.height / 2 + pad;
     let best: { id: number; d: number } | null = null;

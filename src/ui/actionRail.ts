@@ -13,13 +13,16 @@
  * in the turn without reading anything, and see the consequence of attacking without
  * having to discover it.
  *
- * Drawn, never clicked. `ArenaScene.overHud()` treats `bounds` as interface so a press on
- * the rail cannot start a sling behind it.
+ * Drawn, never clicked. `ArenaScene.overHud()` treats the two pill rectangles as
+ * interface — they are registered in `src/ui/hudLayout.ts` as `railMove` and `railAttack`
+ * — so a press on the rail cannot start a sling behind it, and, unlike the full-width band
+ * this replaced, a press two pixels to the LEFT of the rail can.
  */
 
 import Phaser from 'phaser';
-import { HUD, TURN_RULE, VIEW } from '../config/tuning';
+import { HUD, TURN_RULE } from '../config/tuning';
 import { hex, PALETTE, textStyle } from './kit';
+import type { HudLayout } from './hudLayout';
 
 /** available: you may still do it · active: you are doing it · spent: it is gone. */
 export type StepState = 'available' | 'active' | 'spent';
@@ -30,36 +33,37 @@ export interface ActionRail {
   readonly state: { move: StepState; attack: StepState; caption: string };
   update(move: StepState, attack: StepState, caption: string, warn: boolean): void;
   setVisible(visible: boolean): void;
+  /** Move onto a new layout — a rotation, or a safe-area inset appearing. */
+  layout(next: HudLayout): void;
 }
 
-export function makeActionRail(scene: Phaser.Scene): ActionRail {
+export function makeActionRail(scene: Phaser.Scene, initial: HudLayout): ActionRail {
   const spec = HUD.actionRail;
-  const centreX = VIEW.width / 2;
-
-  // Both pills are laid out from their LEFT edge, symmetrically about centre with the
-  // arrow in the gap between them.
-  const leftX = centreX - spec.gap / 2 - spec.stepWidth;
-  const rightX = centreX + spec.gap / 2;
 
   const container = scene.add.container(0, 0);
   const g = scene.add.graphics();
-  const top = spec.y - spec.stepHeight / 2;
 
-  const label = (x: number, text: string): Phaser.GameObjects.Text =>
-    scene.add
-      .text(x + spec.stepWidth / 2 + 8, spec.y, text, textStyle(13))
-      .setOrigin(0.5, 0.5);
+  // Positions come from the layout module, which is also what `overHud` and the hit areas
+  // read, so the pills cannot end up drawn somewhere the pointer test does not know about.
+  let leftX = 0;
+  let rightX = 0;
+  let centreX = 0;
+  let top = 0;
+  let railY: number = spec.y;
 
-  const numeral = (x: number, text: string): Phaser.GameObjects.Text =>
-    scene.add.text(x + 13, spec.y, text, textStyle(14, hex(PALETTE.gold))).setOrigin(0.5, 0.5);
+  const label = (text: string): Phaser.GameObjects.Text =>
+    scene.add.text(0, 0, text, textStyle(13)).setOrigin(0.5, 0.5);
 
-  const moveNum = numeral(leftX, '1');
-  const moveLabel = label(leftX, TURN_RULE.moveStep);
-  const attackNum = numeral(rightX, '2');
-  const attackLabel = label(rightX, TURN_RULE.attackStep);
+  const numeral = (text: string): Phaser.GameObjects.Text =>
+    scene.add.text(0, 0, text, textStyle(14, hex(PALETTE.gold))).setOrigin(0.5, 0.5);
+
+  const moveNum = numeral('1');
+  const moveLabel = label(TURN_RULE.moveStep);
+  const attackNum = numeral('2');
+  const attackLabel = label(TURN_RULE.attackStep);
 
   const caption = scene.add
-    .text(centreX, spec.y + spec.captionOffsetY, TURN_RULE.sentence, textStyle(11, PALETTE.inkDim))
+    .text(0, 0, TURN_RULE.sentence, textStyle(11, PALETTE.inkDim))
     .setOrigin(0.5, 0);
 
   container.add([g, moveNum, moveLabel, attackNum, attackLabel, caption]);
@@ -110,15 +114,32 @@ export function makeActionRail(scene: Phaser.Scene): ActionRail {
     g.fillStyle(PALETTE.gold, state.move === 'spent' ? 0.4 : 0.75);
     g.fillTriangle(
       ax,
-      spec.y - spec.arrowHeight / 2,
+      railY - spec.arrowHeight / 2,
       ax,
-      spec.y + spec.arrowHeight / 2,
+      railY + spec.arrowHeight / 2,
       ax + spec.arrowWidth,
-      spec.y
+      railY
     );
   };
 
-  redraw();
+  /** Take positions from a layout and move every child onto them. */
+  const applyLayout = (next: HudLayout): void => {
+    const move = next.byId('railMove');
+    const attack = next.byId('railAttack');
+    leftX = move.art.x;
+    rightX = attack.art.x;
+    centreX = next.topCentreX;
+    railY = next.railY;
+    top = railY - spec.stepHeight / 2;
+    moveNum.setPosition(leftX + 13, railY);
+    moveLabel.setPosition(leftX + spec.stepWidth / 2 + 8, railY);
+    attackNum.setPosition(rightX + 13, railY);
+    attackLabel.setPosition(rightX + spec.stepWidth / 2 + 8, railY);
+    caption.setPosition(centreX, railY + spec.captionOffsetY);
+    redraw();
+  };
+
+  applyLayout(initial);
 
   return {
     container,
@@ -134,6 +155,9 @@ export function makeActionRail(scene: Phaser.Scene): ActionRail {
     },
     setVisible(visible: boolean) {
       container.setVisible(visible);
+    },
+    layout(next: HudLayout) {
+      applyLayout(next);
     },
   };
 }

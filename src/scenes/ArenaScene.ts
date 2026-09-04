@@ -65,6 +65,10 @@ import {
   type IconButton,
 } from '../ui/kit';
 import { makeActionRail, type ActionRail, type StepState } from '../ui/actionRail';
+import { computeHudLayout, pointOverHud, type HudLayout } from '../ui/hudLayout';
+import { fitMetrics, insetsEqual, insetsToLogical, readCssInsets, type Insets } from '../ui/safeArea';
+import { settings } from '../config/settings';
+import { pointerGate } from '../input/pointerGate';
 import { Onboarding, type CoachSnapshot } from '../ui/onboarding';
 import { PlayerIntents, type AimMode, type PointerAt } from '../input/intents';
 import { currentSetup, rememberCompletedSetup, type MatchSetup } from './MenuScene';
@@ -157,11 +161,18 @@ export class ArenaScene extends Phaser.Scene {
   private hintText!: Phaser.GameObjects.Text;
   private bannerText!: Phaser.GameObjects.Text;
   private teamNameLabels: Phaser.GameObjects.Text[] = [];
+  /** Portrait + name for each crew, repositioned rather than rebuilt on a relayout. */
+  private teamBarBlocks: {
+    block: Phaser.GameObjects.Container;
+    portrait: Phaser.GameObjects.Container;
+    label: Phaser.GameObjects.Text;
+  }[] = [];
   private weaponButtons = new Map<WeaponId, Button>();
   private endTurnButton!: Button;
   /** The on-screen equivalent of Escape and of the Space "sling instead" hotkey. */
   private cancelButton!: Button;
   private soundButton!: IconButton;
+  private menuButton!: IconButton;
   /** `1 MOVE (optional) -> 2 ATTACK`, each step available / active / spent. */
   private actionRail!: ActionRail;
   /** Points at the pirate and mimes the sling for a first-time player. */
@@ -176,6 +187,10 @@ export class ArenaScene extends Phaser.Scene {
   private activeMarkerGfx!: Phaser.GameObjects.Graphics;
   /** Screen rect of the minimap panel, so pointer handling can treat it as interface. */
   private minimapRect!: Phaser.Geom.Rectangle;
+  /** Derived from the arena's aspect ratio; the layout needs it before it can compose. */
+  private minimapHeight: number = HUD.minimap.height;
+  /** Safe-area insets in LOGICAL px. Zeros on anything without a notch. */
+  private safeInsets: Insets = { top: 0, right: 0, bottom: 0, left: 0 };
 
   private overlay: Phaser.GameObjects.Container | null = null;
   private overlayKind: PauseOverlayMode | 'gameOver' | null = null;
@@ -192,6 +207,13 @@ export class ArenaScene extends Phaser.Scene {
     turnDeadTimeMs: number[];
     /** Fork states of the live streams, so a browser check can compare them across loads. */
     streams: { sim: number; ai: number };
+    /** Safe-area insets in logical px, and the FIT scale they were converted through. */
+    safeInsets: Insets;
+    fitScale: number;
+    /** True while the pause screen is up because the app was backgrounded. */
+    autoPaused: boolean;
+    /** Which storage the settings landed in: `memory` under `file://`, `web` otherwise. */
+    settingsStorage: string;
   } = {
     seed: 0,
     explicitSeed: false,
@@ -200,6 +222,10 @@ export class ArenaScene extends Phaser.Scene {
     arenaSelection: 'default',
     turnDeadTimeMs: [],
     streams: { sim: 0, ai: 0 },
+    safeInsets: { top: 0, right: 0, bottom: 0, left: 0 },
+    fitScale: 1,
+    autoPaused: false,
+    settingsStorage: 'unknown',
   };
 
   /**
@@ -214,6 +240,17 @@ export class ArenaScene extends Phaser.Scene {
    */
   private onWindowBlur: (() => void) | null = null;
   private onVisibilityChange: (() => void) | null = null;
+  private onPageHide: (() => void) | null = null;
+  /** Unsubscribes the scale-manager resize hook that re-reads the safe-area insets. */
+  private detachSafeArea: (() => void) | null = null;
+  /**
+   * True while the pause screen is up because the app went to the background rather than
+   * because the player asked for it. Reported in diagnostics so a browser check can tell
+   * an auto-pause from a deliberate one; the two are otherwise identical by design.
+   */
+  private autoPausedByBackground = false;
+  /** The interface geometry, rebuilt whenever the safe-area insets change. */
+  private hudLayout: HudLayout = computeHudLayout();
 
   private waterPhase = 0;
   private cameraTargetX = 0;
@@ -287,8 +324,15 @@ export class ArenaScene extends Phaser.Scene {
     this.waterPhase = 0;
     this.lastTurnNumber = 0;
     this.teamNameLabels = [];
+    this.teamBarBlocks = [];
     this.overlay = null;
     this.overlayKind = null;
+    this.autoPausedByBackground = false;
+    this.safeInsets = { top: 0, right: 0, bottom: 0, left: 0 };
+    // A gate still held by a pointer from the previous match would refuse every touch in
+    // this one, and the game would look frozen while running perfectly.
+    pointerGate.reset();
+    this.diagnostics.settingsStorage = settings.storageKind;
     this.summary = new MatchSummaryTracker(this.setup.arenaId, ARENAS[this.setup.arenaId].name);
     this.handoverFraming = false;
     this.handoverElapsedMs = 0;
@@ -401,29 +445,113 @@ export class ArenaScene extends Phaser.Scene {
   }
 
   /**
-   * Native events that mean "that gesture is over, and not because the player finished it".
+   * Native events that mean "that gesture is over, and not because the player finished it"
+   * — and, now, "the app is no longer on screen".
    *
    * Registered on `window` and `document` rather than through Phaser's `Core.Events`,
    * because the DF this closes is written in terms of these exact events and a guard that
-   * removes "the blur listener" should have one unambiguous line to remove. Both are torn
-   * down on scene shutdown, which also covers `scene.restart()` for a rematch.
+   * removes "the blur listener" should have one unambiguous line to remove. All of them are
+   * torn down on scene shutdown, which also covers `scene.restart()` for a rematch.
+   *
+   * THE THREE SIGNALS, and why they do different things:
+   *
+   *   `blur`             the window lost focus. Common, cheap, and often transient — a
+   *                      devtools panel, an alt-tab, a notification. Drops the gesture and
+   *                      nothing else. Auto-pausing here would fire constantly on desktop.
+   *   `visibilitychange` the page is genuinely not on screen. This is the Page Visibility
+   *                      API signal a native webview raises when the app is backgrounded,
+   *                      so it is the one that AUTO-PAUSES, and on the way back it resumes
+   *                      the audio context the platform suspended (DF-09).
+   *   `pagehide`         the page is being torn down or frozen into the back/forward
+   *                      cache. Mobile Safari can fire this WITHOUT a preceding `blur` or
+   *                      `visibilitychange`, so without it a drag could survive into a
+   *                      restored page still marked live.
    */
   private bindLifecycle(): void {
-    this.onWindowBlur = () => this.intents.cancel('focusLost');
+    this.onWindowBlur = () => {
+      pointerGate.reset();
+      this.intents.cancel('focusLost');
+    };
     this.onVisibilityChange = () => {
-      if (document.hidden) this.intents.cancel('hidden');
+      if (document.hidden) {
+        this.handleBackgrounded();
+      } else {
+        this.handleForegrounded();
+      }
+    };
+    this.onPageHide = () => {
+      pointerGate.reset();
+      this.intents.cancel('hidden');
     };
     window.addEventListener('blur', this.onWindowBlur);
+    window.addEventListener('pagehide', this.onPageHide);
     document.addEventListener('visibilitychange', this.onVisibilityChange);
 
     this.events.once(Phaser.Scenes.Events.SHUTDOWN, () => {
       if (this.onWindowBlur) window.removeEventListener('blur', this.onWindowBlur);
+      if (this.onPageHide) window.removeEventListener('pagehide', this.onPageHide);
       if (this.onVisibilityChange) {
         document.removeEventListener('visibilitychange', this.onVisibilityChange);
       }
       this.onWindowBlur = null;
       this.onVisibilityChange = null;
+      this.onPageHide = null;
+      if (this.detachSafeArea) this.detachSafeArea();
+      this.detachSafeArea = null;
+      // A gate left held by a pointer whose release was eaten during teardown would
+      // refuse every touch in the rebuilt scene, and the game would look frozen while
+      // running perfectly.
+      pointerGate.reset();
     });
+  }
+
+  /**
+   * The app went to the background.
+   *
+   * Two things happen, and they are deliberately separate. The drag is dropped, which
+   * spends nothing — that has been true since Session 1. And the match is PAUSED, which is
+   * new, and is what makes the behaviour deterministic rather than merely survivable.
+   *
+   * Why pause rather than rely on the frame loop stopping. In a browser tab,
+   * `requestAnimationFrame` is throttled or stopped when the page is hidden, so the game
+   * did stop — by accident, at whatever moment the browser chose, with no state saying so.
+   * A native webview is not obliged to do that at all, and the ones that keep animating a
+   * backgrounded view would have let the computer take its whole turn in a match nobody was
+   * looking at. Pausing states the intention instead of inheriting it: `overlayKind` is
+   * set, `update()` returns early, the simulation and the AI are frozen, and the player
+   * comes back to a pause screen with a Resume button rather than to an aftermath.
+   *
+   * It does NOT auto-resume on return. Coming back to a running physics simulation you did
+   * not restart is exactly how an unattended turn gets spent.
+   */
+  private handleBackgrounded(): void {
+    pointerGate.reset();
+    this.intents.cancel('hidden');
+    this.autoPausedByBackground = false;
+    // Nothing to pause if the match is over, or if a modal already owns the screen —
+    // re-showing the pause panel over a confirmation would lose the confirmation.
+    if (this.overlayKind !== null) return;
+    if (this.sim.turn.phase === 'gameOver') return;
+    this.autoPausedByBackground = true;
+    this.showPause('pause');
+  }
+
+  /**
+   * The app came back.
+   *
+   * The AudioContext is the only thing resumed automatically. The browser suspends it when
+   * the page is hidden and never resumes it, and until now the sole `resume()` in the
+   * codebase lived inside `Sfx.unlock()`, which only the MENU calls — so a player who
+   * backgrounded a match came back to a permanently silent game, with no error, curable
+   * only by quitting to the menu (DF-09). Resuming a context that already exists is not a
+   * new AudioContext and does not need a fresh user gesture.
+   *
+   * The MATCH is not resumed: `handleBackgrounded` left a pause screen up, and dismissing
+   * it is the player's decision.
+   */
+  private handleForegrounded(): void {
+    sfx.resume();
+    this.refreshSafeArea();
   }
 
   // ------------------------------------------------------------------ static art
@@ -515,20 +643,33 @@ export class ArenaScene extends Phaser.Scene {
     this.minimapGfx = this.add.graphics();
     this.uiRoot.add([this.hudGfx, this.minimapGfx]);
 
+    // The minimap's height comes from the arena's aspect ratio, so the layout has to be
+    // told before anything is positioned against it.
+    this.minimapHeight = Math.min(
+      HUD.minimap.height,
+      (HUD.minimap.width * this.sim.bounds.height) / this.sim.bounds.width
+    );
+    this.hudLayout = this.composeLayout();
     this.minimapRect = new Phaser.Geom.Rectangle(
-      HUD.minimap.x,
-      HUD.minimap.y,
-      HUD.minimap.width,
-      Math.min(
-        HUD.minimap.height,
-        (HUD.minimap.width * this.sim.bounds.height) / this.sim.bounds.width
-      )
+      this.hudLayout.minimap.x,
+      this.hudLayout.minimap.y,
+      this.hudLayout.minimap.width,
+      this.hudLayout.minimap.height
     );
 
     // The banner moves up to make room for the action rail beneath it. Both live inside
-    // `HUD.topBarHeight`, so neither adds a region where a press does nothing.
+    // the top strip, so neither adds a region where a press does nothing.
+    //
+    // `bannerMaxWidth` is not decoration: the banner is a full sentence — turn number,
+    // crew name and phase — and at a long crew name it used to run straight under the
+    // End turn pill. It is the layout that knows how much room is left, so the layout is
+    // what says so.
     this.bannerText = this.add
-      .text(VIEW.width / 2, HUD.bannerY, '', textStyle(15))
+      .text(this.hudLayout.topCentreX, this.hudLayout.bannerY, '', {
+        ...textStyle(15),
+        align: 'center',
+        wordWrap: { width: this.hudLayout.bannerMaxWidth },
+      })
       .setOrigin(0.5);
     this.uiRoot.add(this.bannerText);
 
@@ -538,7 +679,7 @@ export class ArenaScene extends Phaser.Scene {
     this.buildActiveMarker();
 
     // The action rail: the primary readout of where the player is in the turn.
-    this.actionRail = makeActionRail(this);
+    this.actionRail = makeActionRail(this, this.hudLayout);
     this.uiRoot.add(this.actionRail.container);
 
     // The coach's own layers. The ring lives in world space so it tracks the pirate; the
@@ -550,22 +691,115 @@ export class ArenaScene extends Phaser.Scene {
     this.onboarding = new Onboarding(this, this.fxLayer, coachUi);
 
     this.hudText = this.add
-      .text(
-        VIEW.width / 2,
-        VIEW.height - HUD.statusFromBottom,
-        '',
-        textStyle(12, PALETTE.ink, { align: 'center' })
-      )
+      .text(VIEW.width / 2, this.hudLayout.statusY, '', {
+        ...textStyle(13, PALETTE.ink, { align: 'center' }),
+      })
       .setOrigin(0.5, 0);
+    /**
+     * The keyboard hint line.
+     *
+     * It is 11 px, which is 7.3 CSS px on a 360-tall phone — unreadable, and it always was.
+     * The response is NOT to make it bigger. Everything it lists is an accelerator for a
+     * control that is on screen (the weapon bar, the Cancel pill, tapping a mate, the End
+     * turn pill, the sound icon), so on a touch device it is a list of things a player
+     * cannot do and does not need. It is hidden entirely on touch and kept for desktop,
+     * where it is genuinely useful and legible.
+     */
     this.hintText = this.add
-      .text(
-        VIEW.width / 2,
-        VIEW.height - HUD.hintFromBottom,
-        '',
-        textStyle(11, PALETTE.inkFaint, { align: 'center' })
-      )
+      .text(VIEW.width / 2, this.hudLayout.hintY, '', {
+        ...textStyle(11, PALETTE.inkFaint, { align: 'center' }),
+      })
       .setOrigin(0.5, 0);
     this.uiRoot.add([this.hudText, this.hintText]);
+
+    this.bindSafeArea();
+  }
+
+  /** The current interface geometry, for the arena's minimap shape and Cancel's state. */
+  private composeLayout(): HudLayout {
+    return computeHudLayout({
+      insets: this.safeInsets,
+      minimapHeight: this.minimapHeight,
+    });
+  }
+
+  /**
+   * Watch for the safe-area insets changing, and relay out when they do.
+   *
+   * They change on rotation, when a native wrapper's status bar appears or disappears, and
+   * on iOS when the URL bar collapses. Phaser's scale manager raises `RESIZE` for all of
+   * those, and it is also polled by `resizeInterval` (see `src/main.ts`) because mobile
+   * Safari changes the visual viewport without firing a DOM `resize` event.
+   *
+   * `insetsEqual` is what keeps this cheap: on desktop the answer is zeros for ever and
+   * nothing is rebuilt.
+   */
+  private bindSafeArea(): void {
+    const onResize = (): void => this.refreshSafeArea();
+    this.scale.on(Phaser.Scale.Events.RESIZE, onResize);
+    this.detachSafeArea = () => this.scale.off(Phaser.Scale.Events.RESIZE, onResize);
+    this.refreshSafeArea();
+  }
+
+  /**
+   * Re-read the insets, convert them into the HUD's units, and move the interface if they
+   * moved.
+   *
+   * The conversion is the part worth reading, and it lives in `src/ui/safeArea.ts`: an
+   * `env()` inset is CSS pixels from the edge of the VIEWPORT, and the HUD is logical
+   * pixels from the edge of a letterboxed 960x540 stage. On a 19.5:9 phone the FIT
+   * letterbox is already 75 CSS px down each side and the notch inset is 47, so the correct
+   * indent is zero — a game that skipped that subtraction would indent its own interface
+   * to avoid a notch the canvas never reaches.
+   */
+  private refreshSafeArea(): void {
+    if (typeof window === 'undefined') return;
+    const metrics = fitMetrics(
+      this.scale.parentSize.width || this.scale.displaySize.width,
+      this.scale.parentSize.height || this.scale.displaySize.height,
+      VIEW.width,
+      VIEW.height
+    );
+    const next = insetsToLogical(readCssInsets(window), metrics);
+    this.diagnostics.safeInsets = next;
+    this.diagnostics.fitScale = metrics.scale;
+    if (insetsEqual(next, this.safeInsets)) return;
+    this.safeInsets = next;
+    this.applyLayout();
+  }
+
+  /**
+   * Move every positioned element onto the current layout.
+   *
+   * Nothing is destroyed and rebuilt. A relayout during a live drag must not take the
+   * player's aim away, and re-creating the weapon bar mid-gesture would drop the pointer
+   * handlers the gesture is riding on.
+   */
+  private applyLayout(): void {
+    const layout = this.composeLayout();
+    this.hudLayout = layout;
+    this.minimapRect.setTo(
+      layout.minimap.x,
+      layout.minimap.y,
+      layout.minimap.width,
+      layout.minimap.height
+    );
+    this.bannerText.setPosition(layout.topCentreX, layout.bannerY);
+    this.bannerText.setWordWrapWidth(layout.bannerMaxWidth);
+    this.hudText.setPosition(VIEW.width / 2, layout.statusY);
+    this.hintText.setPosition(VIEW.width / 2, layout.hintY);
+
+    const place = (container: Phaser.GameObjects.Container, id: string): void => {
+      const e = layout.byId(id);
+      container.setPosition(e.cx, e.cy);
+    };
+    place(this.endTurnButton.container, 'endTurn');
+    place(this.cancelButton.container, 'cancel');
+    place(this.soundButton.container, 'sound');
+    if (this.menuButton) place(this.menuButton.container, 'menu');
+    for (const [id, button] of this.weaponButtons) place(button.container, `weapon:${id}`);
+    this.actionRail.layout(layout);
+    this.layoutTeamBars(layout);
   }
 
   /**
@@ -578,17 +812,12 @@ export class ArenaScene extends Phaser.Scene {
    * permanently dead button teaches people to ignore that corner of the screen.
    */
   private buildTopRightControls(): void {
-    const { radius, gap, marginRight, y } = HUD.iconButton;
-
-    const menuX = VIEW.width - marginRight - radius;
-    const soundX = menuX - radius * 2 - gap;
-    const endTurnX = soundX - radius - gap - HUD.endTurn.width / 2;
-    const cancelX = endTurnX - HUD.endTurn.width / 2 - gap - HUD.cancel.width / 2;
+    const layout = this.hudLayout;
 
     this.endTurnButton = makeButton(
       this,
-      endTurnX,
-      y,
+      layout.byId('endTurn').cx,
+      layout.byId('endTurn').cy,
       'End turn',
       () => this.intents.endTurn(),
       {
@@ -601,8 +830,8 @@ export class ArenaScene extends Phaser.Scene {
 
     this.cancelButton = makeButton(
       this,
-      cancelX,
-      y,
+      layout.byId('cancel').cx,
+      layout.byId('cancel').cy,
       'Cancel',
       () => {
         sfx.play('click');
@@ -619,8 +848,8 @@ export class ArenaScene extends Phaser.Scene {
 
     this.soundButton = makeIconButton(
       this,
-      soundX,
-      y,
+      layout.byId('sound').cx,
+      layout.byId('sound').cy,
       sfx.muted ? TEX.uiSoundOff : TEX.uiSoundOn,
       () => {
         const muted = sfx.toggleMute();
@@ -630,10 +859,10 @@ export class ArenaScene extends Phaser.Scene {
       { tooltip: 'sound [m]' }
     );
 
-    const menu = makeIconButton(
+    this.menuButton = makeIconButton(
       this,
-      menuX,
-      y,
+      layout.byId('menu').cx,
+      layout.byId('menu').cy,
       TEX.uiMenu,
       () => {
         sfx.play('click');
@@ -646,7 +875,7 @@ export class ArenaScene extends Phaser.Scene {
       this.endTurnButton.container,
       this.cancelButton.container,
       this.soundButton.container,
-      menu.container,
+      this.menuButton.container,
     ]);
   }
 
@@ -656,30 +885,43 @@ export class ArenaScene extends Phaser.Scene {
    * hot-seat game where the only other cue is a colour.
    */
   private buildTeamBars(): void {
-    const bar = HUD.teamBar;
-    const y = VIEW.height - bar.centreFromBottom;
+    this.teamBarBlocks = TEAMS.map((team) => {
+      const block = this.add.container(0, 0);
+      const portrait = makePortrait(this, 0, 0, TEX.pirate(team.id), HUD.teamBar.portraitRadius, team.color);
+      const label = this.add.text(0, 0, team.name, {
+        ...textStyle(13),
+        color: hex(team.color),
+      });
+      block.add([portrait, label]);
+      this.uiRoot.add(block);
+      return { block, portrait, label };
+    });
+    this.teamNameLabels = this.teamBarBlocks.map((b) => b.label);
+    this.layoutTeamBars(this.hudLayout);
+  }
 
-    this.teamNameLabels = TEAMS.map((team) => {
-      const left = team.id === 0;
+  /**
+   * Position the two team blocks against the current layout.
+   *
+   * Split out from construction so a safe-area change can move them without rebuilding
+   * them. The portrait is the endcap and the bar is drawn by `drawTeamBars` against the
+   * same layout element, so the two cannot disagree about where the block is.
+   */
+  private layoutTeamBars(layout: HudLayout): void {
+    const bar = HUD.teamBar;
+    const width = layout.teamBarWidth;
+    this.teamBarBlocks.forEach(({ block, portrait, label }, teamId) => {
+      const element = layout.byId(`teamBar:${teamId}`);
+      const left = teamId === 0;
       const portraitX = left
-        ? bar.marginX + bar.portraitRadius
-        : VIEW.width - bar.marginX - bar.portraitRadius;
+        ? element.art.x + bar.portraitRadius
+        : element.art.x + element.art.width - bar.portraitRadius;
       const barX = left
         ? portraitX + bar.portraitRadius + bar.gap
-        : portraitX - bar.portraitRadius - bar.gap - bar.width;
-
-      this.uiRoot.add(
-        makePortrait(this, portraitX, y, TEX.pirate(team.id), bar.portraitRadius, team.color)
-      );
-
-      const label = this.add
-        .text(left ? barX : barX + bar.width, y - bar.height / 2 - 15, team.name, {
-          ...textStyle(13),
-          color: hex(team.color),
-        })
-        .setOrigin(left ? 0 : 1, 0);
-      this.uiRoot.add(label);
-      return label;
+        : portraitX - bar.portraitRadius - bar.gap - width;
+      block.setPosition(0, element.cy);
+      portrait.setPosition(portraitX, 0);
+      label.setPosition(left ? barX : barX + width, -bar.height / 2 - 15).setOrigin(left ? 0 : 1, 0);
     });
   }
 
@@ -693,17 +935,14 @@ export class ArenaScene extends Phaser.Scene {
    */
   private buildWeaponBar(): void {
     const spec = HUD.weaponBar;
-    const y = VIEW.height - spec.centreFromBottom;
-    const count = WEAPON_ORDER.length;
-    const totalW = count * spec.buttonWidth + (count - 1) * spec.gap;
-    const startX = (VIEW.width - totalW + spec.buttonWidth) / 2;
 
-    WEAPON_ORDER.forEach((id, i) => {
+    WEAPON_ORDER.forEach((id) => {
       const weapon = WEAPONS[id];
+      const element = this.hudLayout.byId(`weapon:${id}`);
       const button = makeButton(
         this,
-        startX + i * (spec.buttonWidth + spec.gap),
-        y,
+        element.cx,
+        element.cy,
         weapon.name,
         () => this.selectWeapon(id),
         {
@@ -793,16 +1032,40 @@ export class ArenaScene extends Phaser.Scene {
 
   // ------------------------------------------------------------------ input
 
-  /** True when the pointer is over a HUD element rather than the play field. */
+  /**
+   * Camera shake, behind the reduced-motion setting (DF-08).
+   *
+   * ONE choke point rather than a condition at each of the two call sites, so an effect
+   * added later cannot forget to ask. Shake fired unconditionally before this — on wave
+   * start and on every single explosion — with no way to turn it down. On a handheld
+   * device that is not a stylistic preference: a shaking camera 30 cm from the face is
+   * where vestibular discomfort starts, and a chain of five barrels shakes it five times.
+   */
+  private shakeCamera(durationMs: number, intensity: number): void {
+    if (settings.reducedMotion) return;
+    this.cameras.main.shake(durationMs, intensity);
+  }
+
+  /**
+   * True when the pointer is over a HUD element rather than the play field.
+   *
+   * DF-12. This used to be two comparisons against `HUD.topBarHeight` and
+   * `HUD.bottomBarHeight`, which made every pixel above y=58 and below y=422 interface
+   * across the FULL WIDTH — 176 px of a 540 px stage in which a press did nothing at all.
+   * Since Session 1 made a tap the pointer-only way to select a mate, that also meant a
+   * pirate standing behind either band could not be selected, and the shipped arenas put
+   * pirates there: with the crow's-nest mate active on `two-sisters` the camera sits at
+   * `scrollY = 0` and his mate on the rock ledge is at screen y 425, inside the bottom
+   * band; on `crows-perch` a low mate pins `scrollY` to 220 and the pirate in the nest is
+   * at screen y -25, entirely behind the top strip.
+   *
+   * It is now a test against the rectangles the interface is actually drawn in, taken from
+   * the same layout the art and the hit areas come from, so the three cannot drift apart.
+   * A hidden control — Cancel, when there is nothing to cancel — is not in the set, so the
+   * space it would occupy belongs to the play field until it appears.
+   */
   private overHud(p: Phaser.Input.Pointer): boolean {
-    if (p.y < HUD.topBarHeight) return true;
-    if (p.y > VIEW.height - HUD.bottomBarHeight) return true;
-    // The minimap hangs below the top strip, so it needs testing on its own. The action
-    // rail deliberately does NOT get an entry here: its pills sit inside `topBarHeight`,
-    // and its caption is bare text with nothing to press. Adding a dead zone over the
-    // play field would make a pirate standing high on screen untappable, which is the
-    // opposite of what tap-to-select is for.
-    return this.minimapRect.contains(p.x, p.y);
+    return pointOverHud(this.hudLayout, p.x, p.y);
   }
 
   /**
@@ -827,17 +1090,26 @@ export class ArenaScene extends Phaser.Scene {
    * camera had got with its zoom, which is not a question about the player at all.
    */
   private pointerAt(p: Phaser.Input.Pointer): PointerAt {
-    return { world: this.worldPoint(p), screen: { x: p.x, y: p.y } };
+    return { world: this.worldPoint(p), screen: { x: p.x, y: p.y }, pointerId: p.id };
   }
 
   private bindInput(): void {
     this.input.on('pointermove', (p: Phaser.Input.Pointer) => {
+      // A stray finger must not drag the aim line the owning finger is holding. The
+      // intent layer refuses it too; this stops `pointerWorld` — which `gameout` uses as
+      // the last known position — being moved by the wrong hand.
+      if (pointerGate.isForeign(p.id)) return;
       const at = this.pointerAt(p);
       this.pointerWorld = at.world;
       this.intents.updateAim(at);
     });
 
     this.input.on('pointerdown', (p: Phaser.Input.Pointer) => {
+      // A second finger while another pointer owns the interface is ignored outright.
+      // Not cancelled: a thumb resting on the screen is the commonest thing a hand does
+      // while holding a phone in landscape, and it must not throw away the shot being
+      // aimed (DF-05).
+      if (pointerGate.isForeign(p.id)) return;
       const at = this.pointerAt(p);
       if (this.overlay || this.overHud(p)) {
         // Belt and braces. A press on the HUD can only happen with no button held, so any
@@ -847,6 +1119,7 @@ export class ArenaScene extends Phaser.Scene {
         this.intents.releaseAim(at, false, 'player');
         return;
       }
+      pointerGate.claim(p.id);
       this.pointerWorld = at.world;
       // Right-click is the desktop accelerator for Cancel. It is not the only route —
       // that is what the Cancel pill is for.
@@ -858,8 +1131,10 @@ export class ArenaScene extends Phaser.Scene {
     });
 
     this.input.on('pointerup', (p: Phaser.Input.Pointer) => {
+      if (pointerGate.isForeign(p.id)) return;
       const at = this.pointerAt(p);
       this.pointerWorld = at.world;
+      pointerGate.release(p.id);
       // `wasCanceled` is Phaser's flag for a native `touchcancel`, which it routes through
       // `processUpEvents` — so it arrives here as an ordinary release. Not checking it
       // meant a gesture the *browser* had abandoned (a system gesture, a call, the app
@@ -877,8 +1152,8 @@ export class ArenaScene extends Phaser.Scene {
       // Moving those two from press to release is what made this reachable: the press was
       // already `overHud`-gated, the release was not, and the kit only swallows a release
       // a button actually CLAIMED — so a gesture that started on the play field and
-      // finished over the 118px weapon bar reached the scene and committed. For the wave
-      // that is unconditional: it ignores the pointer position entirely.
+      // finished over the weapon bar reached the scene and committed. For the wave that is
+      // unconditional: it ignores the pointer position entirely.
       //
       // A SLING released over the HUD must still fire. Aiming up-and-right means dragging
       // DOWN, straight into the weapon bar, and swallowing that is the exact regression
@@ -895,6 +1170,8 @@ export class ArenaScene extends Phaser.Scene {
     // was unregistered, so the gesture stayed live and the aim line kept drawing with no
     // button held (DF-02).
     this.input.on('pointerupoutside', (p: Phaser.Input.Pointer) => {
+      if (pointerGate.isForeign(p.id)) return;
+      pointerGate.release(p.id);
       this.intents.releaseAim(this.pointerAt(p), false, 'releasedOutside');
     });
 
@@ -907,6 +1184,7 @@ export class ArenaScene extends Phaser.Scene {
     // arrived, and this is the last net under it.
     this.input.on('gameout', () => {
       if (this.input.activePointer.isDown) return;
+      pointerGate.reset();
       this.intents.releaseAim(
         { world: this.pointerWorld, screen: { x: 0, y: 0 } },
         false,
@@ -1693,7 +1971,7 @@ export class ArenaScene extends Phaser.Scene {
           // This violates explicit "one-way drain" pattern but is intentional and safe.
           // See updateCamera() line ~1372 for the polling fallback.
           if (ev.stage === 'start') {
-            this.cameras.main.shake(900, 0.004);
+            this.shakeCamera(900, 0.004);
             sfx.play('wave');
           }
           break;
@@ -1732,7 +2010,7 @@ export class ArenaScene extends Phaser.Scene {
 
   private explosionVfx(x: number, y: number, radius: number): void {
     const scale = radius / WEAPONS.cherryBomb.blast.radius;
-    this.cameras.main.shake(BLAST.screenShake.duration, BLAST.screenShake.intensity * scale);
+    this.shakeCamera(BLAST.screenShake.duration, BLAST.screenShake.intensity * scale);
 
     const ring = this.add.graphics().setDepth(45);
     ring.lineStyle(4, 0xffd166, 1);
@@ -1867,6 +2145,7 @@ export class ArenaScene extends Phaser.Scene {
   private showPause(mode: PauseOverlayMode): void {
     this.overlay?.destroy(true);
     this.overlayKind = mode;
+    this.diagnostics.autoPaused = this.autoPausedByBackground;
     this.overlay = makePauseOverlay(this, mode, {
       resume: () => this.closePause(),
       restart: () => {
@@ -1889,7 +2168,13 @@ export class ArenaScene extends Phaser.Scene {
     this.overlay?.destroy(true);
     this.overlay = null;
     this.overlayKind = null;
+    this.autoPausedByBackground = false;
+    this.diagnostics.autoPaused = false;
     this.soundButton.setTexture(sfx.muted ? TEX.uiSoundOff : TEX.uiSoundOn);
+    // A pause that began while the app was in the background has a suspended audio
+    // context behind it. Resuming here as well as on `visibilitychange` covers the
+    // webview that restores the page without ever reporting it visible.
+    sfx.resume();
     sfx.play('click');
   }
 
@@ -1996,17 +2281,22 @@ export class ArenaScene extends Phaser.Scene {
     const g = this.hudGfx;
     g.clear();
 
+    const layout = this.hudLayout;
+    const topStripBottom = layout.insets.top + HUD.topBarHeight;
+    const barTop = VIEW.height - layout.insets.bottom - HUD.bottomBarHeight;
+
     // A soft scrim rather than a hard strip: the arena is the thing worth looking at, and
-    // the top elements only need enough contrast behind them to stay legible.
+    // the top elements only need enough contrast behind them to stay legible. Note this
+    // is PAINT and nothing else — since DF-12 the strip no longer decides where a press
+    // goes, so the scrim can cover ground a tap still reaches.
     for (let i = 0; i < 8; i++) {
       g.fillStyle(0x0b0906, 0.09);
-      g.fillRect(0, 0, VIEW.width, HUD.topBarHeight - i * 5);
+      g.fillRect(0, 0, VIEW.width, topStripBottom - i * 5);
     }
 
     // Bottom bar.
-    const barTop = VIEW.height - HUD.bottomBarHeight;
     g.fillStyle(0x140f0a, 0.82);
-    g.fillRect(0, barTop, VIEW.width, HUD.bottomBarHeight);
+    g.fillRect(0, barTop, VIEW.width, VIEW.height - barTop);
     g.lineStyle(2, PALETTE.plank, 0.9);
     g.lineBetween(0, barTop, VIEW.width, barTop);
     g.lineStyle(1, PALETTE.gold, 0.22);
@@ -2059,8 +2349,12 @@ export class ArenaScene extends Phaser.Scene {
 
     const mode = this.intents.inputMode();
     const spec = WEAPONS[this.weapon];
-    this.cancelButton.container.setVisible(!cpu && (this.armed || this.drag !== null));
+    const cancelVisible = !cpu && (this.armed || this.drag !== null);
+    this.cancelButton.container.setVisible(cancelVisible);
     this.cancelButton.setEnabled(!cpu);
+    // `overHud` must not claim the pixels a hidden Cancel would occupy: while there is
+    // nothing to cancel, that space is play field and a pirate standing there is tappable.
+    this.setCancelPresent(cancelVisible);
 
     if (t.phase === 'gameOver') {
       // "drag from your pirate to sling him" is not advice anybody needs now.
@@ -2068,6 +2362,7 @@ export class ArenaScene extends Phaser.Scene {
       this.hintText.setText('');
       this.actionRail.setVisible(false);
       this.cancelButton.container.setVisible(false);
+      this.setCancelPresent(false);
       return;
     }
     this.actionRail.setVisible(true);
@@ -2080,11 +2375,15 @@ export class ArenaScene extends Phaser.Scene {
         this.ai?.intent ? `the computer is ${this.ai.intent}` : 'the computer is taking its turn'
       );
       this.hudText.setColor(hex(TEAMS[CPU_TEAM]!.color));
-      this.hintText.setText('sit tight \u00b7  [m] mute  \u00b7  [esc] main menu');
+      this.hintText.setText(this.hasTouch ? '' : 'sit tight \u00b7  [m] mute  \u00b7  [esc] main menu');
       return;
     }
 
     // One short line about the gesture, and nothing about the turn — the rail says that.
+    //
+    // The wording is deliberately gesture-neutral. "click" appeared nowhere and "drag"
+    // means the same thing to a finger, which is the point: a touch player must never be
+    // read instructions for hardware they are not holding.
     const action =
       mode === 'place'
         ? `tap a valid spot to drop a crate  (${t.actionsRemaining} left)`
@@ -2096,13 +2395,46 @@ export class ArenaScene extends Phaser.Scene {
     this.hudText.setText(action);
     this.hudText.setColor(mode === 'global' ? '#5ec8f0' : this.armed ? '#ff9c6b' : '#9ce8a8');
 
-    // Hotkeys are accelerators, and the line now says so. Every one of them has a control
-    // on screen: the weapon bar, the Cancel pill, tapping a mate, the End turn pill, the
-    // sound icon.
+    /**
+     * The keyboard hint line — DESKTOP ONLY from here on.
+     *
+     * Every entry is an accelerator for a control that is already on screen: the weapon
+     * bar, the Cancel pill, tapping a mate, the End turn pill, the sound icon. On a touch
+     * device it is therefore a list of things the player cannot do, rendered at 11 logical
+     * px, which is 7.3 CSS px on a 360-tall phone. Nothing in the game's comprehension may
+     * depend on a line nobody can read and half the players cannot act on, so on touch it
+     * is simply not drawn, and the space belongs to the status line above it.
+     *
+     * It is kept for desktop, where it is legible and genuinely useful.
+     */
     this.hintText.setText(
-      'shortcuts:  [1-5] weapon  \u00b7  [space] cancel  \u00b7  [tab] other pirate  \u00b7  ' +
-        '[enter] end turn  \u00b7  [m] mute'
+      this.hasTouch
+        ? ''
+        : 'shortcuts:  [1-5] weapon  \u00b7  [space] cancel  \u00b7  [tab] other pirate  \u00b7  ' +
+            '[enter] end turn  \u00b7  [m] mute'
     );
+  }
+
+  /**
+   * Whether the Cancel pill's rectangle currently belongs to the interface.
+   *
+   * Kept in the layout rather than read off the button, because `overHud` runs on every
+   * pointer event and must not have to walk the display list to answer.
+   */
+  private setCancelPresent(present: boolean): void {
+    const cancel = this.hudLayout.byId('cancel');
+    if (cancel.present !== present) cancel.present = present;
+  }
+
+  /**
+   * Does this device report a touchscreen?
+   *
+   * Phaser's own detection, not a user-agent string. Used only to decide whether to draw
+   * the keyboard hint line; nothing about what the game ACCEPTS depends on it, because a
+   * laptop with a touchscreen must keep both.
+   */
+  private get hasTouch(): boolean {
+    return this.game.device.input.touch;
   }
 
   /**
@@ -2158,41 +2490,43 @@ export class ArenaScene extends Phaser.Scene {
    */
   private drawTeamBars(g: Phaser.GameObjects.Graphics): void {
     const bar = HUD.teamBar;
-    const y = VIEW.height - bar.centreFromBottom;
-    const top = y - bar.height / 2;
+    // The layout narrows this when a safe-area inset squeezes the bottom row; the drawing
+    // has to use the same figure or the frame and the fill disagree.
+    const width = this.hudLayout.teamBarWidth;
 
     for (const team of TEAMS) {
+      const element = this.hudLayout.byId(`teamBar:${team.id}`);
+      const y = element.cy;
+      const top = y - bar.height / 2;
       const left = team.id === 0;
       const portraitX = left
-        ? bar.marginX + bar.portraitRadius
-        : VIEW.width - bar.marginX - bar.portraitRadius;
+        ? element.art.x + bar.portraitRadius
+        : element.art.x + element.art.width - bar.portraitRadius;
       const x = left
         ? portraitX + bar.portraitRadius + bar.gap
-        : portraitX - bar.portraitRadius - bar.gap - bar.width;
+        : portraitX - bar.portraitRadius - bar.gap - width;
 
       const hp = this.sim.teamHp(team.id);
       const frac = hp.max === 0 ? 0 : hp.current / hp.max;
-      const filled = bar.width * frac;
+      const filled = width * frac;
       const active = this.sim.turn.team === team.id;
 
       g.fillStyle(0x000000, 0.55);
-      g.fillRoundedRect(x - 2, top - 2, bar.width + 4, bar.height + 4, 5);
+      g.fillRoundedRect(x - 2, top - 2, width + 4, bar.height + 4, 5);
       g.fillStyle(0x2c2118, 1);
-      g.fillRoundedRect(x, top, bar.width, bar.height, 4);
+      g.fillRoundedRect(x, top, width, bar.height, 4);
       g.fillStyle(frac < bar.dangerFraction ? 0xff4d4d : team.color, 1);
-      g.fillRoundedRect(left ? x : x + bar.width - filled, top, filled, bar.height, 4);
+      g.fillRoundedRect(left ? x : x + width - filled, top, filled, bar.height, 4);
       // A highlight along the top of the fill, so it reads as a bar and not a block.
       g.fillStyle(0xffffff, 0.18);
-      g.fillRoundedRect(left ? x : x + bar.width - filled, top + 2, filled, 4, 2);
+      g.fillRoundedRect(left ? x : x + width - filled, top + 2, filled, 4, 2);
       g.lineStyle(active ? 2 : 1, PALETTE.gold, active ? 0.9 : 0.3);
-      g.strokeRoundedRect(x, top, bar.width, bar.height, 4);
+      g.strokeRoundedRect(x, top, width, bar.height, 4);
 
       // One pip per pirate in the original roster, filled while he lives.
       const roster = this.sim.allEntities.filter((e) => e.kind === 'unit' && e.team === team.id);
       roster.forEach((u, i) => {
-        const px = left
-          ? x + 8 + i * bar.pipSpacing
-          : x + bar.width - 8 - i * bar.pipSpacing;
+        const px = left ? x + 8 + i * bar.pipSpacing : x + width - 8 - i * bar.pipSpacing;
         g.fillStyle(u.dead ? 0x000000 : 0xf6e7c8, u.dead ? 0.55 : 0.95);
         g.fillCircle(px, y, bar.pipRadius);
       });

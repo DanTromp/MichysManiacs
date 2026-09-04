@@ -35,6 +35,45 @@ export const VIEW = {
   backgroundColor: 0x0d1b2a,
 } as const;
 
+/**
+ * THE MOBILE TOUCH RULE, and the arithmetic that makes it checkable.
+ *
+ * A LOGICAL PIXEL IS NOT A CSS PIXEL. Everything else in this file is expressed in the
+ * 960x540 logical stage, but `Phaser.Scale.FIT` rescales that stage to fit the viewport,
+ * so what a finger actually has to hit is `logical * scale` CSS pixels. Confusing the two
+ * is how a "90x58 button" turns out to be 65.0 x 41.9 under a real thumb — which is what
+ * the shipped weapon bar measured at 844x390 before this session.
+ *
+ * `minTargetCssPx` is the target size WCAG 2.5.5 (AAA) and Apple's HIG both settle on.
+ * `minViewport*` is the smallest landscape shape this game claims to support: 640x360 is
+ * the common budget-Android 16:9 landscape, and the 20:9 (800x360) and 18.5:9 (740x360)
+ * shapes are the same height, so 360 is the binding constraint for every phone. Tablets
+ * and desktop are width-bound and scale UP, so they are never the worst case.
+ *
+ * Nothing below is authored: both figures are DERIVED, so a test that reads them is not
+ * comparing two constants to each other. Change `minViewportCssHeight` and the required
+ * logical size moves with it, and `tests/hudLayout.test.ts` re-measures every control.
+ */
+export const TOUCH = {
+  /** Minimum comfortable interactive target, in CSS pixels, after FIT scaling. */
+  minTargetCssPx: 44,
+  /** The smallest supported landscape viewport, in CSS pixels. */
+  minViewportCssWidth: 640,
+  minViewportCssHeight: 360,
+} as const;
+
+/** FIT scale at the smallest supported viewport. `min(640/960, 360/540)` = 0.6667. */
+export const MIN_SUPPORTED_SCALE = Math.min(
+  TOUCH.minViewportCssWidth / VIEW.width,
+  TOUCH.minViewportCssHeight / VIEW.height
+);
+
+/**
+ * How many LOGICAL pixels a target must span for it to be `minTargetCssPx` CSS pixels at
+ * the smallest supported viewport. `44 / 0.6667` = 66.
+ */
+export const MIN_TARGET_LOGICAL_PX = TOUCH.minTargetCssPx / MIN_SUPPORTED_SCALE;
+
 export const PHYSICS = {
   gravityY: 1,
   gravityScale: 0.001,
@@ -270,9 +309,28 @@ export const SLING = {
 export const INPUT = {
   /** A press and release within this many screen px of each other is a tap. */
   tapSlopPx: 12,
-  /** How far beyond a mate's own box a tap still counts as picking him. */
-  tapSelectPaddingPx: 12,
 } as const;
+
+/**
+ * How far beyond a mate's own box a tap still counts as picking him.
+ *
+ * DERIVED, not authored. Tap-to-select is the pointer-only replacement for the Tab key
+ * (DF-01), so the pirate is an interactive target and the touch rule applies to him as
+ * much as to a button. His collision box is `UNIT.width` = 20 logical px across, which is
+ * 13.3 CSS px on a 360-tall phone — a third of the rule. The padding is therefore whatever
+ * it takes to bring the SHORT axis of the tap box up to `MIN_TARGET_LOGICAL_PX`:
+ *
+ *     (MIN_TARGET_LOGICAL_PX - UNIT.width) / 2  =  (66 - 20) / 2  =  23
+ *
+ * It was 12, giving a 44x54 box that measured 29.3 CSS px. Widening it cannot cause an
+ * accidental move: `releaseAim` only consults `unitAt` for a gesture that did NOT travel
+ * beyond `tapSlopPx`, and `unitAt` returns the NEAREST mate, so overlapping boxes resolve
+ * rather than collide.
+ */
+export const TAP_SELECT_PADDING_PX = Math.max(
+  0,
+  (MIN_TARGET_LOGICAL_PX - UNIT.width) / 2
+);
 
 /** Predictive aim line. Pure presentation, but it is most of the feel. */
 export const AIM = {
@@ -972,23 +1030,36 @@ export const HUD = {
     frameAlpha: 0.9,
   },
 
-  /** Round icon buttons, top-right: sound and menu. */
+  /** Round icon buttons, top-right: sound, menu, and Cancel's neighbours. */
   iconButton: {
-    radius: 17,
-    gap: 8,
+    radius: 21,
+    /**
+     * Art-edge to art-edge. Chosen so the two hit CIRCLES are exactly
+     * `MIN_TARGET_LOGICAL_PX` apart centre to centre and therefore only touch: at radius
+     * 21 the art is 42 wide, so 66 - 42 = 24. Any smaller and the sound button's inflated
+     * target would sit over the menu button's art, which is worse than a small target
+     * because it mis-fires rather than merely missing.
+     */
+    gap: 24,
     marginRight: 14,
     y: 30,
   },
 
-  /** The "End turn" pill that sits left of the icon buttons. */
-  endTurn: { width: 104, height: 34 },
-
   /**
-   * The Cancel pill, left of "End turn". Visible only while a weapon is armed or a drag
-   * is live — it is the on-screen equivalent of Escape and of the Space "sling instead"
-   * hotkey, both of which were keyboard-only (DF-01).
+   * The "End turn" pill and the Cancel pill, left of the icon buttons.
+   *
+   * Both are NARROWER and TALLER than they were (104x34 / 96x34). The height went up
+   * because 34 + 2*8 of padding is 50 logical px, which is 33.3 CSS px on a 360-tall
+   * phone and fails the touch rule outright; the width came down to buy the space the
+   * taller targets need, because the top strip has to carry the action rail as well and
+   * the two were 3 px from overlapping once the targets were made legal.
+   *
+   * Cancel is visible only while a weapon is armed or a drag is live — it is the
+   * on-screen equivalent of Escape and of the Space "sling instead" hotkey, both of which
+   * were keyboard-only (DF-01).
    */
-  cancel: { width: 96, height: 34 },
+  endTurn: { width: 84, height: 36 },
+  cancel: { width: 76, height: 36 },
 
   /**
    * THE ACTION RAIL — `1 MOVE (optional) -> 2 ATTACK`.
@@ -1006,10 +1077,10 @@ export const HUD = {
   actionRail: {
     /** Centre line of the pills, from the top of the view. */
     y: 42,
-    stepWidth: 140,
+    stepWidth: 134,
     stepHeight: 26,
     /** Gap between the two steps, which is where the arrow is drawn. */
-    gap: 26,
+    gap: 20,
     arrowWidth: 12,
     arrowHeight: 9,
     /** The consequence line, directly under the rail. */

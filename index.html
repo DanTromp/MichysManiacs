@@ -2,9 +2,55 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <!--
+      `viewport-fit=cover` is what makes `env(safe-area-inset-*)` resolve to anything other
+      than zero. Without it a notched phone letterboxes the page away from the notch and
+      reports insets of 0, which looks like "there is no notch" and is not the same thing.
+      `user-scalable=no` / `maximum-scale=1` stop a double-tap or a pinch zooming the page
+      out from under a slingshot drag; the canvas already sets `touch-action: none`, but
+      that only governs gestures the canvas receives.
+    -->
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover"
+    />
+    <meta name="color-scheme" content="dark" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <!--
+      An inline SVG favicon, as a data URI.
+
+      Not decoration: without it every served deployment logs `Failed to load resource:
+      404 (Not Found)` for `/favicon.ico`, and the bundled-build verifier asserts a clean
+      console. A `data:` URI is the only form that works for BOTH targets — the single-file
+      release build rejects any `<link href>` pointing at a local file, because a page
+      opened from `file://` has nothing to fetch it from.
+    -->
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230d1b2a'/%3E%3Cpath d='M16 6l2.6 6.2 6.7.5-5.1 4.4 1.6 6.5L16 20.1l-5.8 3.5 1.6-6.5-5.1-4.4 6.7-.5z' fill='%23f2c14e'/%3E%3C/svg%3E"
+    />
     <title>Michy's Maniacs</title>
     <style>
+      /*
+        `env()` cannot be read from script — there is no `CSS.env` to ask — so it is
+        resolved into custom properties here and read back with `getComputedStyle` by
+        `src/ui/safeArea.ts`. The `0px` fallbacks are the right answer on a device with no
+        notch and on any browser that does not implement `env()` at all.
+
+        This block is the ONLY place safe-area handling has to be added, because both build
+        targets consume this one file: `npm run build` emits it into `dist/`, and
+        `npm run build:release` inlines it into `release/PirateGame.html`. It must stay an
+        inline <style>; the release build refuses to ship a local `<link href>` because a
+        single file opened from `file://` has nothing to fetch it from.
+      */
+      :root {
+        --safe-top: env(safe-area-inset-top, 0px);
+        --safe-right: env(safe-area-inset-right, 0px);
+        --safe-bottom: env(safe-area-inset-bottom, 0px);
+        --safe-left: env(safe-area-inset-left, 0px);
+      }
       html,
       body {
         margin: 0;
@@ -14,16 +60,33 @@
         overflow: hidden;
         font-family: Georgia, 'Times New Roman', serif;
         color: #f6e7c8;
+        /* A swipe on the page chrome must not scroll or rubber-band a game being aimed. */
+        touch-action: none;
+        overscroll-behavior: none;
+        -webkit-user-select: none;
+        user-select: none;
+        -webkit-tap-highlight-color: transparent;
       }
       #game {
+        /*
+          `100dvh`, not `100vh`. On mobile Safari and Chrome `100vh` is the LARGEST viewport
+          height — the one with the URL bar collapsed — so at rest the canvas is taller than
+          the window and the bottom of the interface sits below the fold. `dvh` tracks the
+          dynamic viewport. The `100vh` line before it is the fallback for browsers that do
+          not know `dvh`, where the old behaviour is still better than nothing.
+        */
         width: 100vw;
         height: 100vh;
+        width: 100dvw;
+        height: 100dvh;
         display: flex;
         align-items: center;
         justify-content: center;
+        touch-action: none;
       }
       canvas {
         image-rendering: pixelated;
+        touch-action: none;
       }
     </style>
   </head>

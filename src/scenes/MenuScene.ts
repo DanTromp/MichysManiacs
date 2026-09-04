@@ -10,9 +10,7 @@
 import Phaser from 'phaser';
 import {
   AI,
-  AUDIO,
   DIFFICULTIES,
-  HUD,
   TEAMS,
   VIEW,
   WEAPONS,
@@ -22,6 +20,7 @@ import {
 } from '../config/tuning';
 import { sfx } from '../audio/sfx';
 import {
+  fitSceneToSafeArea,
   hex,
   inset,
   makeButton,
@@ -34,6 +33,8 @@ import {
   type Button,
   type IconButton,
 } from '../ui/kit';
+import { fitMetrics, insetsToLogical, readCssInsets } from '../ui/safeArea';
+import { MENU } from '../ui/menuLayout';
 import { ensurePlaceholderArt, TEX } from '../render/art';
 import {
   menuSelectionAfterCompletedMatch,
@@ -73,35 +74,9 @@ export function rememberCompletedSetup(setup: MatchSetup): void {
   hotseatStartingTeam = setup.hotseatStartingTeam;
 }
 
-/** Layout, in one place. The menu is a fixed 960x540 composition. */
-const MENU = {
-  panel: { x: 190, y: 10, width: 580, height: 516 },
-  titleY: 50,
-  portraitRadius: 27,
-  portraitInset: 228,
-  opponentLabelY: 116,
-  opponentY: 146,
-  opponentWidth: 236,
-  difficultyY: 204,
-  difficultyWidth: 116,
-  difficultyGap: 8,
-  arenaLabelY: 244,
-  arenaY: 274,
-  arenaWidth: 128,
-  arenaGap: 6,
-  playY: 336,
-  howY: 386,
-  soundY: 432,
-  weaponStripY: 482,
-  weaponGap: 78,
-} as const;
-
 export class MenuScene extends Phaser.Scene {
   private soundButton!: IconButton;
   private muteLabel!: Phaser.GameObjects.Text;
-  private volLabel!: Phaser.GameObjects.Text;
-  private volDown!: Button;
-  private volUp!: Button;
 
   private modeButtons = new Map<GameMode, Button>();
   private difficultyButtons = new Map<Difficulty, Button>();
@@ -175,12 +150,42 @@ export class MenuScene extends Phaser.Scene {
         VIEW.width / 2,
         VIEW.height - 12,
         'Art and audio are original or CC0 — see CREDITS.md. No Nitrome assets.',
-        textStyle(10, PALETTE.inkFaint)
+        textStyle(11, PALETTE.inkFaint)
       )
       .setOrigin(0.5)
       .setDepth(11);
 
     this.input.keyboard?.on('keydown-ENTER', () => this.start());
+    this.bindSafeArea();
+  }
+
+  /**
+   * Keep the whole menu inside the safe area.
+   *
+   * Same reasoning as the instructions screen: a fixed 960x540 composition with no play
+   * field, so the honest response to a notch is to shrink the picture into the rectangle
+   * that is visible. A no-op wherever the insets are zero, which is every desktop.
+   */
+  private bindSafeArea(): void {
+    const apply = (): void => {
+      const metrics = fitMetrics(
+        this.scale.parentSize.width || this.scale.displaySize.width,
+        this.scale.parentSize.height || this.scale.displaySize.height,
+        VIEW.width,
+        VIEW.height
+      );
+      fitSceneToSafeArea(
+        this,
+        insetsToLogical(readCssInsets(window), metrics),
+        VIEW.width,
+        VIEW.height
+      );
+    };
+    apply();
+    this.scale.on(Phaser.Scale.Events.RESIZE, apply);
+    this.events.once(Phaser.Scenes.Events.SHUTDOWN, () =>
+      this.scale.off(Phaser.Scale.Events.RESIZE, apply)
+    );
   }
 
   // ------------------------------------------------------------------ the choices
@@ -244,24 +249,19 @@ export class MenuScene extends Phaser.Scene {
           lastSetup = { ...lastSetup, mode: 'cpu', difficulty: id };
           this.refreshSetup();
         },
-        { width: MENU.difficultyWidth, height: 40, fontSize: 15 }
+      { width: MENU.difficultyWidth, height: 46, fontSize: 15 }
       );
       button.container.setDepth(12);
       this.difficultyButtons.set(id, button);
     });
 
     this.difficultyHint = this.add
-      .text(VIEW.width / 2, MENU.difficultyY + 30, '', textStyle(11, PALETTE.inkFaint))
+      .text(VIEW.width / 2, MENU.difficultyHintY, '', textStyle(11, PALETTE.inkFaint))
       .setOrigin(0.5)
       .setDepth(11);
   }
 
   private buildArenaChoice(): void {
-    this.add
-      .text(VIEW.width / 2, MENU.arenaLabelY, 'Choose the battleground', textStyle(13, PALETTE.inkDim))
-      .setOrigin(0.5)
-      .setDepth(11);
-
     const options = ['random', ...ARENA_IDS] as const;
     const total = options.length * MENU.arenaWidth + (options.length - 1) * MENU.arenaGap;
     const startX = (VIEW.width - total + MENU.arenaWidth) / 2;
@@ -277,14 +277,17 @@ export class MenuScene extends Phaser.Scene {
           lastSetup = { ...lastSetup, arenaSelection: id };
           this.refreshSetup();
         },
-        { width: MENU.arenaWidth, height: 38, fontSize: 13 }
+        { width: MENU.arenaWidth, height: 44, fontSize: 13 }
       );
       button.container.setDepth(12);
       this.arenaButtons.set(id, button);
     });
 
+    // The "Choose the battleground" heading folded into the line beneath the buttons.
+    // Its own row would have had to sit in the 11 px between the difficulty hint and the
+    // arena buttons, and the row pitch is not negotiable — see the note on `MENU`.
     this.arenaHint = this.add
-      .text(VIEW.width / 2, MENU.arenaY + 27, '', textStyle(10, PALETTE.inkFaint))
+      .text(VIEW.width / 2, MENU.arenaY + 28, '', textStyle(11, PALETTE.inkFaint))
       .setOrigin(0.5)
       .setDepth(11);
   }
@@ -309,7 +312,7 @@ export class MenuScene extends Phaser.Scene {
         sfx.play('click');
         this.scene.start('instructions');
       },
-      { width: 380, height: 38, fontSize: 16 }
+      { width: 380, height: 44, fontSize: 16 }
     );
     how.container.setDepth(12);
   }
@@ -333,8 +336,8 @@ export class MenuScene extends Phaser.Scene {
     for (const [id, button] of this.arenaButtons) button.setSelected(id === visibleArena);
     this.arenaHint.setText(
       visibleArena === 'random'
-        ? 'A seeded choice; Next Arena always rotates to a different battleground.'
-        : ARENAS[visibleArena].description
+        ? 'Battleground: a seeded choice; Next Arena always rotates to a different one.'
+        : `Battleground: ${ARENAS[visibleArena].description}`
     );
 
     const arenaLabel = visibleArena === 'random' ? 'Random arena' : ARENAS[visibleArena].name;
@@ -379,20 +382,21 @@ export class MenuScene extends Phaser.Scene {
     }
   }
 
-  private buildSoundControls(g: Phaser.GameObjects.Graphics, y: number): void {
-    const boxW = 380;
-    const boxH = 40;
-    const x = VIEW.width / 2 - boxW / 2;
-    inset(g, x, y - boxH / 2, boxW, boxH);
-
-    this.add
-      .text(x + 16, y, 'Sound', textStyle(14, PALETTE.inkDim))
-      .setOrigin(0, 0.5)
-      .setDepth(11);
-
+  /**
+   * Sound, as one large icon in the corner of the panel.
+   *
+   * It was a 380x40 inset box carrying an icon, a label and a 36x28 pair of volume
+   * buttons. Those buttons were 44 logical px of target — 29.3 CSS px on a 360-tall phone,
+   * two thirds of the rule — and fixing them in place would have cost a whole row that the
+   * five real choices need. Volume now lives with the rest of the settings on the pause
+   * screen; muting stays here because this button is also the AudioContext unlock gesture,
+   * and a player who wants the game silent should be able to say so before it makes a
+   * sound.
+   */
+  private buildSoundControls(_g: Phaser.GameObjects.Graphics, y: number): void {
     this.soundButton = makeIconButton(
       this,
-      x + 96,
+      MENU.soundX,
       y,
       sfx.muted ? TEX.uiSoundOff : TEX.uiSoundOn,
       () => {
@@ -401,60 +405,20 @@ export class MenuScene extends Phaser.Scene {
         this.refreshVolume();
         if (!muted) sfx.play('click');
       },
-      { radius: 14, tooltip: '' }
+      { tooltip: '' }
     );
     this.soundButton.container.setDepth(12);
 
     this.muteLabel = this.add
-      .text(x + 118, y, '', textStyle(13, PALETTE.ink))
-      .setOrigin(0, 0.5)
-      .setDepth(11);
-
-    this.volDown = makeButton(
-      this,
-      x + 208,
-      y,
-      '\u2212',
-      () => {
-        sfx.unlock();
-        sfx.setVolume(sfx.volume - AUDIO.volumeStep);
-        this.refreshVolume();
-        sfx.play('click');
-      },
-      { width: 36, height: 28, fontSize: 20, hitPadding: HUD.hitPaddingPx }
-    );
-    this.volUp = makeButton(
-      this,
-      x + 250,
-      y,
-      '+',
-      () => {
-        sfx.unlock();
-        sfx.setVolume(sfx.volume + AUDIO.volumeStep);
-        this.refreshVolume();
-        sfx.play('click');
-      },
-      { width: 36, height: 28, fontSize: 20, hitPadding: HUD.hitPaddingPx }
-    );
-    this.volDown.container.setDepth(12);
-    this.volUp.container.setDepth(12);
-
-    this.volLabel = this.add
-      .text(x + boxW - 16, y, '', textStyle(14, PALETTE.ink))
-      .setOrigin(1, 0.5)
+      .text(MENU.soundX, y + 32, '', textStyle(12, PALETTE.inkDim))
+      .setOrigin(0.5, 0)
       .setDepth(11);
     this.refreshVolume();
   }
 
   private refreshVolume(): void {
-    const steps = Math.round(1 / AUDIO.volumeStep);
-    const bars = Math.round(sfx.volume * steps);
-    this.volLabel.setText(`${'|'.repeat(bars)}${'\u00b7'.repeat(Math.max(0, steps - bars))}`);
-    this.volLabel.setColor(sfx.muted ? PALETTE.inkFaint : PALETTE.ink);
-    this.muteLabel.setText(sfx.muted ? 'off' : 'on');
+    this.muteLabel.setText(sfx.muted ? 'sound off' : 'sound on');
     this.soundButton.setTexture(sfx.muted ? TEX.uiSoundOff : TEX.uiSoundOn);
-    this.volDown.setEnabled(!sfx.muted);
-    this.volUp.setEnabled(!sfx.muted);
   }
 
   /** A row of weapon icons, so the menu shows what the game actually contains. */
@@ -468,7 +432,7 @@ export class MenuScene extends Phaser.Scene {
       const x = startX + i * MENU.weaponGap;
       this.add.image(x, y - 8, TEX.icon(id)).setDisplaySize(22, 22).setDepth(11);
       this.add
-        .text(x, y + 9, WEAPONS[id].name, textStyle(9, PALETTE.inkDim))
+        .text(x, y + 9, WEAPONS[id].name, textStyle(11, PALETTE.inkDim))
         .setOrigin(0.5)
         .setDepth(11);
     });

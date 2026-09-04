@@ -23,6 +23,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import fs from 'node:fs/promises';
 import { requireCurrentArtifact } from './release-provenance.mjs';
+import { describeViewport, isPhoneShaped, resolveViewport } from './viewport.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const file = path.join(repoRoot, 'release', 'PirateGame.html');
@@ -32,6 +33,9 @@ await fs.mkdir(shotDir, { recursive: true });
 
 // Fail closed on a stale artifact before launching a browser (DF-18).
 await requireCurrentArtifact(repoRoot, file);
+
+/** DF-14: was 1200x760 and nothing else. See tools/viewport.mjs. */
+const VIEWPORT = resolveViewport();
 
 const PACE = Number(process.env.AI_PACE ?? 10);
 const MAX_TURNS = Number(process.env.AI_MAX_TURNS ?? 44);
@@ -57,7 +61,11 @@ for (const channel of ['msedge', 'chrome', undefined]) {
 }
 if (!browser) throw new Error('no usable browser found (tried msedge, chrome, bundled chromium)');
 
-const page = await browser.newPage({ viewport: { width: 1200, height: 760 } });
+const page = await browser.newPage({
+  viewport: { width: VIEWPORT.width, height: VIEWPORT.height },
+  hasTouch: isPhoneShaped(VIEWPORT),
+});
+console.log(`  viewport: ${describeViewport(VIEWPORT)}`);
 const errors = [];
 page.on('pageerror', (e) => errors.push(`pageerror: ${e.message}`));
 page.on('console', (m) => {
