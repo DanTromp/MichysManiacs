@@ -55,19 +55,46 @@ describe('arena decoupling', () => {
   });
 
   describe('Two Sisters catalogue extraction', () => {
-    it('preserves every normalized data field and array order', () => {
-      const beforeExtraction = {
-        ...benchmarkWaveArena(),
+    it('preserves every normalized data field and array order, plus the DF-21 crate', () => {
+      /**
+       * This began as a migration guard: it proved that pulling Two Sisters into the
+       * catalogue changed none of its data, by comparing it against the wave benchmark
+       * fixture the arena was extracted from.
+       *
+       * DF-21 then added one deliberate difference — the crate at x=800, y=318 that
+       * mirrors the x=640 stack. The fixture is NOT updated to match: it is a frozen
+       * benchmark, and the whole point of DF-11's fix was to stop feel-bench figures
+       * moving when a production arena changes. So the guard now asserts the arena equals
+       * the fixture *plus exactly that one crate*, which keeps it able to catch any other
+       * drift.
+       */
+      const df21Crate = { kind: 'crate' as const, x: 800, y: 318 };
+      const fixture = benchmarkWaveArena();
+      const extracted = getArena('two-sisters')!;
+
+      // Compare with the one deliberate addition removed, so array ORDER is still asserted
+      // (the crate sits mid-array, beside the stack it mirrors, not appended at the end).
+      const withoutDf21 = {
+        ...extracted,
+        props: extracted.props.filter(
+          (p) => !(p.kind === df21Crate.kind && p.x === df21Crate.x && p.y === df21Crate.y)
+        ),
+      };
+      expect(withoutDf21.props).toHaveLength(extracted.props.length - 1);
+      expect(withoutDf21).toEqual({
+        ...fixture,
         name: 'Two Sisters',
         description: 'Balanced islands, high perches, and a contested wreck.',
-      };
-      const extracted = getArena('two-sisters');
-
-      expect(extracted).toEqual(beforeExtraction);
+      });
       expect(extracted).toEqual(ARENAS['two-sisters']);
-      expect(extracted!.terrain.map((slab) => slab.style)).toEqual(
-        beforeExtraction.terrain.map((slab) => slab.style)
+      expect(extracted.terrain.map((slab) => slab.style)).toEqual(
+        fixture.terrain.map((slab) => slab.style)
       );
+      // The fixture must stay frozen, or the feel bench starts tracking arena edits again.
+      expect(
+        fixture.props.some((p) => p.x === df21Crate.x && p.y === df21Crate.y),
+        'the wave benchmark fixture must not follow production arena changes'
+      ).toBe(false);
     });
 
     it('returns independent arena data for each match', () => {
@@ -102,7 +129,12 @@ describe('arena decoupling', () => {
         winner: 1,
         draw: false,
         turns: 23,
-        frames: 4056,
+        // 4056 before DF-21 added the mirroring crate at x=800. Everything else about the
+        // match is unchanged — same winner, same turn count, same self-damage, same final
+        // HP — so the only effect was 15 fewer frames of settling. Recorded rather than
+        // relaxed: this snapshot exists to catch drift nobody intended, and the way to
+        // keep it useful is to move it deliberately and say why.
+        frames: 4041,
         selfDamage: [33.043927341847045, 7.833022794294263],
         finalHp: [0, 16.20885735365527],
       });
@@ -265,6 +297,61 @@ describe.each(ARENA_IDS)('production arena validation: %s', (arenaId) => {
   });
 });
 
+/**
+ * DF-21. Two Sisters had no symmetry guard at all — Powder Run and Crow's Perch each got
+ * one when they were written, and the arena that predates them did not. That is how a
+ * three-crate stack at x=640 sat opposite a two-crate stack at x=800 since Milestone 1,
+ * giving team 0 cover 34px taller at the contested centre, with every other prop mirroring
+ * exactly. It was found by measuring the shipped artifact, not by any test.
+ */
+describe('Two Sisters is mirror-symmetric', () => {
+  it('mirrors every prop about the centre line', () => {
+    const arena = getArena('two-sisters')!;
+    const centre = arena.width / 2;
+    const key = (p: { kind: string; x: number; y: number }) =>
+      `${p.kind}@${Math.round(p.x)},${Math.round(p.y)}`;
+
+    const left = arena.props.filter((p) => p.x < centre);
+    const right = arena.props.filter((p) => p.x > centre);
+    expect(left.length, 'no props left of centre to compare').toBeGreaterThan(0);
+    expect(right.length).toBe(left.length);
+
+    const mirrored = left.map((p) => key({ ...p, x: arena.width - p.x })).sort();
+    expect(right.map(key).sort()).toEqual(mirrored);
+  });
+
+  it('gives both crews the same height of cover at the contested centre', () => {
+    const arena = getArena('two-sisters')!;
+    const centre = arena.width / 2;
+    const stackTop = (side: 'left' | 'right') => {
+      const props = arena.props.filter((p) =>
+        side === 'left' ? p.x < centre && p.x > 400 : p.x > centre && p.x < 1040
+      );
+      expect(props.length, `no centre stack on the ${side}`).toBeGreaterThan(0);
+      return Math.min(...props.map((p) => p.y));
+    };
+    // Lower y is higher cover. Equal tops means neither crew shoots over the other's.
+    expect(stackTop('left')).toBe(stackTop('right'));
+  });
+
+  it('mirrors every terrain slab about the centre line', () => {
+    const arena = getArena('two-sisters')!;
+    const centre = arena.width / 2;
+    const key = (s: { x: number; y: number; width: number; height: number }) =>
+      `${s.x},${s.y},${s.width},${s.height}`;
+
+    const left = arena.terrain.filter((s) => s.x + s.width / 2 < centre);
+    const right = arena.terrain.filter((s) => s.x + s.width / 2 > centre);
+    expect(left.length).toBeGreaterThan(0);
+    expect(right.length).toBe(left.length);
+
+    const mirrored = left
+      .map((s) => key({ ...s, x: arena.width - s.x - s.width }))
+      .sort();
+    expect(right.map(key).sort()).toEqual(mirrored);
+  });
+});
+
 describe('Powder Run fairness and completion', () => {
   it('mirrors openings and barrel-chain opportunities', () => {
     const arena = getArena('powder-run')!;
@@ -381,13 +468,15 @@ describe("Crow's Perch fairness and completion", () => {
     );
   });
 
-  it('makes the summit wave-safe, exposed, and reachable from both sides', () => {
+  it('makes the summit wave-safe, exposed, and flanked evenly', () => {
     const arena = getArena('crows-perch')!;
+    const crest = arena.waterLine - WEAPONS.tidalWave.crestHeightPx;
     const summit = arena.terrain.find(
       (slab) => slab.x === 570 && slab.y === 210 && slab.width === 180
     )!;
     const approaches = arena.terrain.filter((slab) => slab.y === 390);
-    expect(summit.y).toBeLessThan(arena.waterLine - WEAPONS.tidalWave.crestHeightPx);
+
+    expect(summit.y).toBeLessThan(crest);
     expect(approaches).toHaveLength(2);
     expect(summit.x - (approaches[0]!.x + approaches[0]!.width)).toBe(170);
     expect(approaches[1]!.x - (summit.x + summit.width)).toBe(170);
@@ -395,6 +484,25 @@ describe("Crow's Perch fairness and completion", () => {
       arena.props.filter((prop) => prop.y < 300),
       'summit stays exposed until a player spends crates'
     ).toEqual([]);
+
+    /**
+     * DF-20, recorded rather than asserted. The natural assertion here is that the summit
+     * is the ONLY wave-safe ground — otherwise the climb buys nothing and the arena's
+     * stated identity is decoration. It is not true: a pirate resting on a side platform
+     * has his centre at 375.1 against a crest of 406, so he is safe by 30.9px without
+     * climbing anything.
+     *
+     * Lowering the platforms to fix that was tried and measured, and it broke the arena:
+     * 3 stalls where there had been none, 12-0 side bias in both mirror pairings, team 1
+     * self-killing 7 times per 12 matches, and forfeits up to 15. The geometry stayed
+     * mirror-symmetric throughout, so the bias came from how the AI reads the changed
+     * approach angles, not from the layout. Reverted; see DF-20.
+     *
+     * This comment exists so the next person to notice the gap finds the measurement
+     * instead of repeating it.
+     */
+    const sidePlatformRestingCentre = 390 - UNIT.height / 2;
+    expect(sidePlatformRestingCentre).toBeLessThan(crest);
   });
 
   it('keeps props clear of spawns and leaves legal crate space on each route', () => {

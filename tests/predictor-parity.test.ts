@@ -5,6 +5,7 @@ import { createRng } from '../src/core/rng';
 import { predictTrajectory } from '../src/core/ballistics';
 import { SLING, UNIT, WEAPONS, PHYSICS, TURN, WORLD } from '../src/config/tuning';
 import { createArena, type Arena } from '../src/game/arena';
+import { ARENA_IDS, getArena } from '../src/game/arenas';
 
 /**
  * The aim line is priority #1 for the whole project, and until now nothing tested it
@@ -27,7 +28,7 @@ function settle(sim: Simulation, frames = 200): void {
 }
 
 /** How deep a point sits inside a terrain slab. Zero or less means it is clear. */
-function penetration(p: { x: number; y: number }, arena = createArena()): number {
+function penetration(p: { x: number; y: number }, arena: Arena = createArena()): number {
   let worst = 0;
   for (const slab of arena.terrain) {
     const dLeft = p.x - slab.x;
@@ -366,5 +367,223 @@ describe('resting contact is not an impact', () => {
     // Guards against someone "fixing" a flaky settle test by moving the threshold.
     expect(TURN.settleSpeed).toBeGreaterThan(0);
     expect(TURN.settleFrames).toBeGreaterThan(0);
+  });
+});
+
+/**
+ * DF-19 — predictor parity across the WHOLE production catalogue, not just Two Sisters.
+ *
+ * Everything above this point measures the predictor against the default arena and a
+ * synthetic parity range. That was adequate while there was one arena. Session 4 shipped
+ * three, and predictor parity is the foundation the AI stands on: it aims through
+ * `previewSling()`, the same model that draws the player's aim line. If the predictor and
+ * the solver disagree about a particular arena's geometry, then every claim about AI
+ * difficulty on that arena is measuring the disagreement rather than the AI.
+ *
+ * The argument that parity *must* hold — the new terrain is static and axis-aligned, which
+ * is all the predictor models — is a good argument. It is not a measurement, and a
+ * protected foundation should not rest on an argument at the exact moment the thing it
+ * protects gains two new instances.
+ */
+describe('DF-19: predictor parity holds on every production arena', () => {
+  /**
+   * The real arena, minus props.
+   *
+   * The predictor deliberately knows only about *static* terrain — predicting bounces off
+   * dynamic bodies would mean stepping the real world, which has side effects — so a
+   * barrel in the flight path is a designed divergence, not drift. Stripping props keeps
+   * the terrain and the spawns exactly as shipped while removing the one source of
+   * divergence that is meant to be there.
+   */
+  function bareArena(id: (typeof ARENA_IDS)[number]): Arena {
+    return { ...getArena(id)!, props: [] };
+  }
+
+  function simFor(id: (typeof ARENA_IDS)[number], seed = `parity-${id}`) {
+    return new Simulation({ matter: Matter, rng: createRng(seed), arena: bareArena(id) });
+  }
+
+  // Every arena in the catalogue, derived — not a hand-written list that could fall behind
+  // it. Adding a fourth arena adds a case here automatically.
+  it.each(ARENA_IDS.map((id) => [id] as const))(
+    'the aim line never passes through solid terrain on %s',
+    (id) => {
+      const sim = simFor(id);
+      const arena = sim.arena;
+      settle(sim);
+      const unit = sim.activeUnit!;
+      expect(unit, `${id} produced no active unit`).toBeDefined();
+
+      let penetrating = 0;
+      let worst = 0;
+      let checked = 0;
+      let firstFailure: string | null = null;
+
+      for (let deg = 0; deg < 360; deg += 4) {
+        for (let len = SLING.deadZonePx + 1; len <= SLING.maxDragPx; len += 9) {
+          const rad = (deg * Math.PI) / 180;
+          const drag = { x: Math.cos(rad) * len, y: Math.sin(rad) * len };
+          const preview = sim.previewSling('move', drag);
+          if (!preview) continue;
+          checked++;
+          for (const p of preview.trajectory.points) {
+            const depth = penetration(p, arena);
+            if (depth > worst) worst = depth;
+            if (depth > 0.5) {
+              penetrating++;
+              firstFailure ??= `${id}: drag ${deg}deg/${len}px reached (${p.x.toFixed(1)}, ${p.y.toFixed(1)}), ${depth.toFixed(2)}px inside terrain`;
+              break;
+            }
+          }
+        }
+      }
+
+      // Population floor AFTER the filter, so an arena whose previews all returned null
+      // cannot report a clean sweep of nothing.
+      expect(checked, `${id} only produced ${checked} legal drags`).toBeGreaterThan(1000);
+      expect(penetrating, firstFailure ?? `${id}`).toBe(0);
+      expect(worst, `${id} worst penetration ${worst.toFixed(2)}px`).toBeLessThanOrEqual(0.5);
+    }
+  );
+
+  it.each(ARENA_IDS.map((id) => [id] as const))(
+    'the predictor tracks the solver frame for frame on %s',
+    (id) => {
+      /**
+       * The purest form of the parity claim, and the one that survives real arena
+       * geometry: the predictor is meant to be *the same arithmetic the solver runs*, so
+       * point `i` of the trajectory should be where the body actually is after `i` steps.
+       *
+       * An earlier version of this test compared the predicted impact against where the
+       * pirate came to REST, and failed by 68–112px on all three arenas. That was the
+       * instrument, not the game: on these arenas a launch often grazes a platform edge
+       * exactly as predicted, then slides off and falls to the ground, so "where he ended
+       * up" is several bounces past the thing the predictor claims to model. The design
+       * has always said first impact is what is predicted exactly and divergence after the
+       * first bounce is accepted. Measuring up to `impactFrame` measures that claim.
+       */
+      const drags = [
+        { x: -110, y: 50 },
+        { x: -140, y: 30 },
+        { x: -80, y: 60 },
+        { x: -165, y: 20 },
+        { x: 110, y: 50 },
+        { x: 140, y: 30 },
+        { x: 80, y: 60 },
+        { x: 165, y: 20 },
+      ];
+
+      let comparisons = 0;
+      let worstErr = 0;
+      let worstWhere = '';
+
+      for (const drag of drags) {
+        // Fresh world per drag: performMove mutates it.
+        const sim = simFor(id);
+        settle(sim);
+        const preview = sim.previewSling('move', drag);
+        if (!preview || preview.blocked) continue;
+        const pts = preview.trajectory.points;
+        if (pts.length < 3) continue;
+        const unit = sim.activeUnit!;
+
+        // Stop at first impact — after that the solver is resolving contacts the predictor
+        // deliberately does not model.
+        const lastFrame = Math.min(
+          preview.trajectory.impactFrame ?? pts.length - 1,
+          pts.length - 1
+        );
+        if (lastFrame < 2) continue;
+
+        sim.performMove(drag);
+        for (let frame = 1; frame <= lastFrame; frame++) {
+          sim.step();
+          const p = pts[frame];
+          if (!p) break;
+          const err = Math.hypot(unit.body.position.x - p.x, unit.body.position.y - p.y);
+          if (err > worstErr) {
+            worstErr = err;
+            worstWhere = `${id}: drag ${JSON.stringify(drag)} frame ${frame} predicted (${p.x.toFixed(1)}, ${p.y.toFixed(1)}) actual (${unit.body.position.x.toFixed(1)}, ${unit.body.position.y.toFixed(1)})`;
+          }
+          comparisons++;
+        }
+      }
+
+      // Population floor AFTER filtering, and the margin reported as a number.
+      expect(comparisons, `${id} produced only ${comparisons} frame comparisons`).toBeGreaterThan(
+        40
+      );
+      // Measured: 0.000px across 412 / 399 / 354 comparisons (Two Sisters / Powder Run /
+      // Crow's Perch). The predictor runs the same integration the solver does, and up to
+      // first contact there is nothing for them to disagree about — so exact agreement is
+      // the expected result, not a suspiciously round one. The 1px threshold is there to
+      // catch drift, and is two orders of magnitude tighter than the 18px one-frame
+      // tolerance the impact-point tests use. Shown failing at 0.5px of injected drift.
+      expect(worstErr, `worst divergence — ${worstWhere} — ${worstErr.toFixed(3)}px`).toBeLessThan(
+        1
+      );
+    }
+  );
+
+  it.each(ARENA_IDS.map((id) => [id] as const))(
+    'a thrown cherry bomb explodes where the aim line says it will on %s',
+    (id) => {
+      const drags = [
+        { x: -120, y: 40 },
+        { x: -150, y: 10 },
+        { x: -90, y: 70 },
+        { x: -165, y: 60 },
+        { x: 120, y: 40 },
+        { x: 150, y: 10 },
+        { x: 90, y: 70 },
+        { x: 165, y: 60 },
+      ];
+
+      let checked = 0;
+      let worstErr = 0;
+      for (const drag of drags) {
+        const sim = simFor(id);
+        settle(sim);
+        const preview = sim.previewSling('throw', drag, 'cherryBomb');
+        if (!preview || preview.blocked) continue;
+        if (preview.trajectory.impactKind !== 'terrain') continue;
+
+        sim.performThrow(drag, 'cherryBomb');
+        let boom: { x: number; y: number } | null = null;
+        for (let i = 0; i < 600 && boom === null; i++) {
+          sim.step();
+          for (const ev of sim.drainEvents()) {
+            if (ev.type === 'explosion' && ev.source === 'cherryBomb') boom = { x: ev.x, y: ev.y };
+          }
+        }
+        if (boom === null) continue;
+
+        const predicted = preview.trajectory.impact!;
+        const err = Math.hypot(boom.x - predicted.x, boom.y - predicted.y);
+        if (err > worstErr) worstErr = err;
+        expect(
+          err,
+          `${id}: drag ${JSON.stringify(drag)} predicted (${predicted.x.toFixed(1)}, ${predicted.y.toFixed(1)}) but detonated (${boom.x.toFixed(1)}, ${boom.y.toFixed(1)}) — ${err.toFixed(2)}px off`
+        ).toBeLessThan(PHYSICS.maxSpeed);
+        checked++;
+      }
+
+      expect(checked, `${id} produced only ${checked} comparable detonations`).toBeGreaterThanOrEqual(3);
+      expect(worstErr, `${id} worst detonation error ${worstErr.toFixed(2)}px`).toBeLessThan(
+        PHYSICS.maxSpeed
+      );
+    }
+  );
+
+  it('covers every arena the catalogue ships, so a new arena cannot slip past unmeasured', () => {
+    // The sweeps above are generated from ARENA_IDS. This asserts the catalogue is not
+    // empty and that the id list and the arena data agree — otherwise `it.each` over an
+    // empty list would register no tests at all and the suite would report green.
+    expect(ARENA_IDS.length).toBeGreaterThanOrEqual(3);
+    for (const id of ARENA_IDS) {
+      const arena = getArena(id);
+      expect(arena, `${id} is in ARENA_IDS but getArena returned null`).not.toBeNull();
+      expect(arena!.terrain.length, `${id} has no terrain`).toBeGreaterThan(0);
+    }
   });
 });

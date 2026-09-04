@@ -47,6 +47,10 @@ export const ARENAS: Record<ArenaId, CatalogueArena> = {
       { kind: 'crate', x: 640, y: 318 },
       { kind: 'crate', x: 800, y: 386 },
       { kind: 'crate', x: 800, y: 352 },
+      // DF-21: the mirror of the x=640 stack. Without it the contested centre gave team 0
+      // cover 34px taller than team 1's, on an arena where every other prop mirrors
+      // exactly. Present since Milestone 1; found by measuring the shipped artifact.
+      { kind: 'crate', x: 800, y: 318 },
       { kind: 'barrel', x: 320, y: 420 },
       { kind: 'barrel', x: 286, y: 420 },
       { kind: 'crate', x: 120, y: 422 },
