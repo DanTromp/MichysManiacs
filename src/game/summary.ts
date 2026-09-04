@@ -1,4 +1,5 @@
 import type { SimEvent } from './simulation';
+import { ARENAS, DEFAULT_ARENA_ID, type ArenaId } from './arenas';
 
 export interface BiggestHit {
   amount: number;
@@ -13,6 +14,8 @@ export interface MatchMoment {
 }
 
 export interface MatchSummary {
+  arenaId: ArenaId;
+  arenaName: string;
   turnsPlayed: number;
   biggestHit: BiggestHit | null;
   piratesDrowned: number;
@@ -34,6 +37,11 @@ export class MatchSummaryTracker {
   private winner: number | null = null;
   private draw = false;
   private unitDeathsByTeam: [number, number] = [0, 0];
+
+  constructor(
+    private readonly arenaId: ArenaId = DEFAULT_ARENA_ID,
+    private readonly arenaName: string = ARENAS[DEFAULT_ARENA_ID].name
+  ) {}
 
   consume(events: readonly SimEvent[]): void {
     for (const event of events) {
@@ -77,6 +85,8 @@ export class MatchSummaryTracker {
       this.draw && this.unitDeathsByTeam[0] > 0 && this.unitDeathsByTeam[1] > 0;
 
     return {
+      arenaId: this.arenaId,
+      arenaName: this.arenaName,
       turnsPlayed: this.turnsPlayed,
       biggestHit: this.biggestHit ? { ...this.biggestHit } : null,
       piratesDrowned,

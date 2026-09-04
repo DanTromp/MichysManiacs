@@ -21,14 +21,19 @@ export function addSummaryOverlay(
   ];
   container.add(
     scene.add
-      .text(VIEW.width / 2, top, facts.join('  ·  '), textStyle(12, PALETTE.inkDim))
+      .text(VIEW.width / 2, top, `Arena: ${summary.arenaName}`, textStyle(13, hex(PALETTE.gold)))
+      .setOrigin(0.5)
+  );
+  container.add(
+    scene.add
+      .text(VIEW.width / 2, top + 20, facts.join('  ·  '), textStyle(12, PALETTE.inkDim))
       .setOrigin(0.5)
   );
   container.add(
     scene.add
       .text(
         VIEW.width / 2,
-        top + 24,
+        top + 44,
         `Moment of the match: ${summary.moment.label}`,
         textStyle(14, hex(PALETTE.gold))
       )
@@ -40,7 +45,7 @@ export function addSummaryOverlay(
       scene.add
         .text(
           VIEW.width / 2,
-          top + 45,
+          top + 65,
           `${TEAMS[0]!.name} and ${TEAMS[1]!.name} went down together`,
           textStyle(11, PALETTE.inkDim)
         )

@@ -137,7 +137,7 @@ console.log(`  scene after boot: ${await sceneKey()}`);
 await shot('01-menu');
 
 // --- instructions -----------------------------------------------------------------
-await clickView(480, 368); // "How to play"
+await clickView(480, 386); // "How to play"
 await page.waitForTimeout(700);
 const onInstructions = (await sceneKey()).includes('instructions');
 console.log(`  instructions screen reachable: ${onInstructions}`);
@@ -146,9 +146,9 @@ await clickView(480, 504); // "Back to the menu"
 await page.waitForTimeout(600);
 
 // --- sound controls ---------------------------------------------------------------
-await clickView(386, 418); // mute toggle
+await clickView(386, 432); // mute toggle
 await page.waitForTimeout(200);
-await clickView(386, 418); // back on
+await clickView(386, 432); // back on
 await page.waitForTimeout(200);
 const audioUnlocked = await page.evaluate(() => {
   const s = window.__game.scene.getScene('menu');
@@ -160,10 +160,10 @@ const audioUnlocked = await page.evaluate(() => {
 // so it has to be the mode where both crews are players; the menu now defaults to
 // vs Computer, and letting the AI take blue's turns here would mean the test and the AI
 // were fighting over the same turn. The computer is covered by tools/verify-ai.mjs.
-await clickView(480 + 236 / 2 + 6, 194); // "Hot seat"
+await clickView(480 + 236 / 2 + 6, 146); // "Hot seat"
 await page.waitForTimeout(300);
 await shot('01b-menu-hotseat');
-await clickView(480, 318); // "Play"
+await clickView(480, 336); // "Play"
 await page.waitForTimeout(1800);
 const inArena = (await sceneKey()).includes('arena');
 console.log(`  entered the arena: ${inArena}`);

@@ -16,42 +16,46 @@
 import { Matter } from '../tests/helpers/matter';
 import { Simulation, type SimEvent } from '../src/game/simulation';
 import { createRng } from '../src/core/rng';
-import { createArena, type Arena } from '../src/game/arena';
+import { benchmarkArena, benchmarkWaveArena, type Arena } from '../src/game/arena';
 import {
   MATERIALS,
   SLING,
-  UNIT,
   WEAPONS,
   WEAPON_ORDER,
   WORLD,
   type WeaponId,
 } from '../src/config/tuning';
 
-const GROUND_TOP = 440;
+export function benchmarkGroundTop(): number {
+  // Rect coordinates use the upper-left corner, so the floor surface is y, not y + height.
+  return benchmarkArena().terrain[0]!.y;
+}
 
 /** A featureless flat range: nothing to bounce off but the floor. */
 function rangeArena(props: Arena['props'] = []): Arena {
-  return {
-    name: 'bench',
-    width: WORLD.width,
-    height: WORLD.height,
-    waterLine: WORLD.waterLine,
-    terrain: [{ x: 0, y: GROUND_TOP, width: WORLD.width, height: 200, style: 'rock' }],
-    spawns: [
-      { team: 0, x: 140, y: 400 },
-      { team: 1, x: 1380, y: 400 },
-    ],
-    props,
-  };
+  const arena = benchmarkArena();
+  arena.props = props;
+  return arena;
 }
 
-function bench(props: Arena['props'] = []): Simulation {
+export function createFeelBenchSimulation(props: Arena['props'] = []): Simulation {
   const sim = new Simulation({
     matter: Matter,
     rng: createRng('bench'),
     arena: rangeArena(props),
   });
   for (let i = 0; i < 200; i++) sim.step();
+  return sim;
+}
+
+export function createWaveFeelBenchSimulation(startingTeam: number): Simulation {
+  const sim = new Simulation({
+    matter: Matter,
+    rng: createRng('wave'),
+    arena: benchmarkWaveArena(),
+    startingTeam,
+  });
+  for (let i = 0; i < 240; i++) sim.step();
   return sim;
 }
 
@@ -76,7 +80,7 @@ interface Fling {
 }
 
 function fling(dragLen: number, deg = 45): Fling {
-  const sim = bench();
+  const sim = createFeelBenchSimulation();
   const unit = sim.activeUnit!;
   const drag = dragFor(dragLen, deg);
   const preview = sim.previewSling('move', drag)!;
@@ -146,7 +150,7 @@ function throwShot(weapon: WeaponId, dragLen = SLING.maxDragPx, deg = 30): Shot 
   const spec = WEAPONS[weapon];
   if (spec.kind !== 'thrown') return null;
 
-  const sim = bench();
+  const sim = createFeelBenchSimulation();
   const startX = sim.activeUnit!.body.position.x;
   const drag = dragFor(dragLen, deg);
   const preview = sim.previewSling('throw', drag, weapon)!;
@@ -256,7 +260,7 @@ function shoveReport(): void {
       width: WORLD.width,
       height: WORLD.height,
       waterLine: WORLD.waterLine,
-      terrain: [{ x: 0, y: GROUND_TOP, width: 700, height: 200, style: 'rock' }],
+      terrain: [{ x: 0, y: benchmarkGroundTop(), width: 700, height: 200, style: 'rock' }],
       spawns: [
         { team: 0, x: 200, y: 400 },
         { team: 1, x: victimX, y: 400 },
@@ -327,18 +331,12 @@ function waveReport(): void {
       `\n\nTIDAL WAVE — push mode "${mode}"${mode === WEAPONS.tidalWave.pushMode ? '  (SHIPPED)' : ''}\n`
     );
     for (const startingTeam of [0, 1]) {
-      const sim = new Simulation({
-        matter: Matter,
-        rng: createRng('wave'),
-        arena: createArena(),
-        startingTeam,
-      });
-      for (let i = 0; i < 240; i++) sim.step();
+      const sim = createWaveFeelBenchSimulation(startingTeam);
 
       if (mode === 'sweep' && startingTeam === 0) {
         const crest = sim.waveCrestY;
         console.log(
-          `  crest y = ${crest} (waterline ${WORLD.waterLine} - ${WEAPONS.tidalWave.crestHeightPx})`
+          `  crest y = ${crest} (waterline ${sim.arena.waterLine} - ${WEAPONS.tidalWave.crestHeightPx})`
         );
         for (const u of sim.units()) {
           console.log(
@@ -349,7 +347,6 @@ function waveReport(): void {
         console.log('');
       }
 
-      const before = new Map(sim.units().map((u) => [u.id, u.hp]));
       sim.setWavePushMode(mode);
       sim.performTidalWave();
       for (let i = 0; i < 60 * 30 && sim.turn.phase === 'resolvingAction'; i++) sim.step();
@@ -383,8 +380,10 @@ function waveReport(): void {
   );
 }
 
-slingReport();
-weaponReport();
-shoveReport();
-chainReport();
-waveReport();
+if (!process.env.VITEST) {
+  slingReport();
+  weaponReport();
+  shoveReport();
+  chainReport();
+  waveReport();
+}

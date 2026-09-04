@@ -36,10 +36,12 @@ import {
 } from '../ui/kit';
 import { ensurePlaceholderArt, TEX } from '../render/art';
 import {
+  menuSelectionAfterCompletedMatch,
   setupForNewMatch,
   type MatchSetup,
   type TeamId,
 } from '../game/matchSetup';
+import { ARENAS, ARENA_IDS } from '../game/arenas';
 
 export type { MatchSetup } from '../game/matchSetup';
 
@@ -50,9 +52,9 @@ export type { MatchSetup } from '../game/matchSetup';
  * In memory only: `localStorage` is unreliable under `file://` (DESIGN.md), and losing a
  * menu choice on reload is not worth a storage exception on the player's desktop.
  */
-type MenuChoice = Pick<MatchSetup, 'mode' | 'difficulty'>;
+type MenuChoice = Pick<MatchSetup, 'mode' | 'difficulty' | 'arenaSelection'>;
 
-let lastSetup: MenuChoice = { mode: 'cpu', difficulty: 'normal' };
+let lastSetup: MenuChoice = { mode: 'cpu', difficulty: 'normal', arenaSelection: 'default' };
 let hotseatStartingTeam: TeamId = 0;
 
 export function currentSetup(): MatchSetup {
@@ -62,22 +64,35 @@ export function currentSetup(): MatchSetup {
   );
 }
 
+export function rememberCompletedSetup(setup: MatchSetup): void {
+  lastSetup = {
+    mode: setup.mode,
+    difficulty: setup.difficulty,
+    arenaSelection: menuSelectionAfterCompletedMatch(setup),
+  };
+  hotseatStartingTeam = setup.hotseatStartingTeam;
+}
+
 /** Layout, in one place. The menu is a fixed 960x540 composition. */
 const MENU = {
-  panel: { x: 190, y: 30, width: 580, height: 474 },
-  titleY: 78,
-  portraitRadius: 32,
+  panel: { x: 190, y: 10, width: 580, height: 516 },
+  titleY: 50,
+  portraitRadius: 27,
   portraitInset: 228,
-  opponentLabelY: 160,
-  opponentY: 194,
+  opponentLabelY: 116,
+  opponentY: 146,
   opponentWidth: 236,
-  difficultyY: 254,
+  difficultyY: 204,
   difficultyWidth: 116,
   difficultyGap: 8,
-  playY: 318,
-  howY: 368,
-  soundY: 418,
-  weaponStripY: 476,
+  arenaLabelY: 244,
+  arenaY: 274,
+  arenaWidth: 128,
+  arenaGap: 6,
+  playY: 336,
+  howY: 386,
+  soundY: 432,
+  weaponStripY: 482,
   weaponGap: 78,
 } as const;
 
@@ -90,8 +105,10 @@ export class MenuScene extends Phaser.Scene {
 
   private modeButtons = new Map<GameMode, Button>();
   private difficultyButtons = new Map<Difficulty, Button>();
+  private arenaButtons = new Map<'random' | (typeof ARENA_IDS)[number], Button>();
   private playButton!: Button;
   private difficultyHint!: Phaser.GameObjects.Text;
+  private arenaHint!: Phaser.GameObjects.Text;
 
   constructor() {
     super('menu');
@@ -104,6 +121,7 @@ export class MenuScene extends Phaser.Scene {
     // buttons from the previous visit.
     this.modeButtons.clear();
     this.difficultyButtons.clear();
+    this.arenaButtons.clear();
     this.drawBackdrop();
 
     const g = this.add.graphics().setDepth(10);
@@ -146,6 +164,7 @@ export class MenuScene extends Phaser.Scene {
 
     this.buildOpponentChoice();
     this.buildDifficultyChoice();
+    this.buildArenaChoice();
     this.buildPlay();
     this.buildSoundControls(g, MENU.soundY);
     this.buildWeaponStrip(g, MENU.weaponStripY);
@@ -222,7 +241,7 @@ export class MenuScene extends Phaser.Scene {
           sfx.play('click');
           // Choosing a difficulty is also choosing to play the computer. Otherwise the
           // row is a set of controls that visibly do nothing in hot seat.
-          lastSetup = { mode: 'cpu', difficulty: id };
+          lastSetup = { ...lastSetup, mode: 'cpu', difficulty: id };
           this.refreshSetup();
         },
         { width: MENU.difficultyWidth, height: 40, fontSize: 15 }
@@ -233,6 +252,39 @@ export class MenuScene extends Phaser.Scene {
 
     this.difficultyHint = this.add
       .text(VIEW.width / 2, MENU.difficultyY + 30, '', textStyle(11, PALETTE.inkFaint))
+      .setOrigin(0.5)
+      .setDepth(11);
+  }
+
+  private buildArenaChoice(): void {
+    this.add
+      .text(VIEW.width / 2, MENU.arenaLabelY, 'Choose the battleground', textStyle(13, PALETTE.inkDim))
+      .setOrigin(0.5)
+      .setDepth(11);
+
+    const options = ['random', ...ARENA_IDS] as const;
+    const total = options.length * MENU.arenaWidth + (options.length - 1) * MENU.arenaGap;
+    const startX = (VIEW.width - total + MENU.arenaWidth) / 2;
+    options.forEach((id, i) => {
+      const button = makeButton(
+        this,
+        startX + i * (MENU.arenaWidth + MENU.arenaGap),
+        MENU.arenaY,
+        id === 'random' ? 'Random' : ARENAS[id].name,
+        () => {
+          sfx.unlock();
+          sfx.play('click');
+          lastSetup = { ...lastSetup, arenaSelection: id };
+          this.refreshSetup();
+        },
+        { width: MENU.arenaWidth, height: 38, fontSize: 13 }
+      );
+      button.container.setDepth(12);
+      this.arenaButtons.set(id, button);
+    });
+
+    this.arenaHint = this.add
+      .text(VIEW.width / 2, MENU.arenaY + 27, '', textStyle(10, PALETTE.inkFaint))
       .setOrigin(0.5)
       .setDepth(11);
   }
@@ -276,10 +328,20 @@ export class MenuScene extends Phaser.Scene {
     this.difficultyHint.setText(vsCpu ? level.blurb : 'no computer crew in a hot seat game');
     this.difficultyHint.setColor(vsCpu ? PALETTE.inkDim : PALETTE.inkFaint);
 
+    const visibleArena =
+      lastSetup.arenaSelection === 'default' ? 'two-sisters' : lastSetup.arenaSelection;
+    for (const [id, button] of this.arenaButtons) button.setSelected(id === visibleArena);
+    this.arenaHint.setText(
+      visibleArena === 'random'
+        ? 'A seeded choice; Next Arena always rotates to a different battleground.'
+        : ARENAS[visibleArena].description
+    );
+
+    const arenaLabel = visibleArena === 'random' ? 'Random arena' : ARENAS[visibleArena].name;
     this.playButton.setSubtitle(
       vsCpu
-        ? `${TEAMS[0]!.name} vs the computer \u00b7 ${level.label}`
-        : `${TEAMS[0]!.name} vs ${TEAMS[1]!.name}`
+        ? `${TEAMS[0]!.name} vs computer \u00b7 ${level.label} \u00b7 ${arenaLabel}`
+        : `${TEAMS[0]!.name} vs ${TEAMS[1]!.name} \u00b7 ${arenaLabel}`
     );
   }
 

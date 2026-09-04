@@ -92,6 +92,16 @@ describe('authoritative match summary', () => {
     expect(summary.friendlyFireIncidents).toBe(0);
   });
 
+  it('includes arena identity in the match summary', () => {
+    const tracker = new MatchSummaryTracker('crows-perch', "Crow's Perch");
+    tracker.consume([gameOver(0, false, 4)]);
+
+    expect(tracker.snapshot()).toMatchObject({
+      arenaId: 'crows-perch',
+      arenaName: "Crow's Perch",
+    });
+  });
+
   it('recognises mutual destruction', () => {
     const summary = track(death(0, 'blast'), death(1, 'blast'), gameOver(null, true, 6));
     expect(summary).toMatchObject({ draw: true, mutualDestruction: true, winner: null });

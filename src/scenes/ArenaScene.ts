@@ -64,8 +64,14 @@ import {
 import { makeActionRail, type ActionRail, type StepState } from '../ui/actionRail';
 import { Onboarding, type CoachSnapshot } from '../ui/onboarding';
 import { PlayerIntents, type AimMode, type PointerAt } from '../input/intents';
-import { currentSetup, type MatchSetup } from './MenuScene';
-import { createMatchStreams, setupForRematch, startingTeam } from '../game/matchSetup';
+import { currentSetup, rememberCompletedSetup, type MatchSetup } from './MenuScene';
+import {
+  createMatchStreams,
+  setupForNextArena,
+  setupForRematch,
+  startingTeam,
+} from '../game/matchSetup';
+import { ARENAS, resolveArena } from '../game/arenas';
 import { MatchSummaryTracker } from '../game/summary';
 import { makePauseOverlay, type PauseOverlayMode } from '../ui/pauseOverlay';
 import { addSummaryOverlay } from '../ui/summaryOverlay';
@@ -165,12 +171,18 @@ export class ArenaScene extends Phaser.Scene {
   readonly diagnostics: {
     seed: string | number;
     explicitSeed: boolean;
+    arenaId: string;
+    arenaName: string;
+    arenaSelection: string;
     turnDeadTimeMs: number[];
     /** Fork states of the live streams, so a browser check can compare them across loads. */
     streams: { sim: number; ai: number };
   } = {
     seed: 0,
     explicitSeed: false,
+    arenaId: 'two-sisters',
+    arenaName: 'Two Sisters',
+    arenaSelection: 'default',
     turnDeadTimeMs: [],
     streams: { sim: 0, ai: 0 },
   };
@@ -201,6 +213,9 @@ export class ArenaScene extends Phaser.Scene {
     seed: 0,
     explicitSeed: false,
     hotseatStartingTeam: 0,
+    arenaId: 'two-sisters',
+    arenaSelection: 'default',
+    arenaRotation: 0,
   };
   /** Non-null only in `cpu` mode. Drives team `CPU_TEAM` through the public API. */
   private ai: AiDriver | null = null;
@@ -233,6 +248,9 @@ export class ArenaScene extends Phaser.Scene {
       seed: data?.seed ?? fallback.seed,
       explicitSeed: data?.explicitSeed ?? fallback.explicitSeed,
       hotseatStartingTeam: data?.hotseatStartingTeam ?? fallback.hotseatStartingTeam,
+      arenaId: data?.arenaId ?? fallback.arenaId,
+      arenaSelection: data?.arenaSelection ?? fallback.arenaSelection,
+      arenaRotation: data?.arenaRotation ?? fallback.arenaRotation,
     };
   }
 
@@ -256,11 +274,14 @@ export class ArenaScene extends Phaser.Scene {
     this.teamNameLabels = [];
     this.overlay = null;
     this.overlayKind = null;
-    this.summary = new MatchSummaryTracker();
+    this.summary = new MatchSummaryTracker(this.setup.arenaId, ARENAS[this.setup.arenaId].name);
     this.handoverFraming = false;
     this.handoverElapsedMs = 0;
     this.diagnostics.seed = this.setup.seed;
     this.diagnostics.explicitSeed = this.setup.explicitSeed;
+    this.diagnostics.arenaId = this.setup.arenaId;
+    this.diagnostics.arenaName = ARENAS[this.setup.arenaId].name;
+    this.diagnostics.arenaSelection = this.setup.arenaSelection;
     this.diagnostics.turnDeadTimeMs = [];
 
     const params = new URLSearchParams(location.search);
@@ -279,6 +300,7 @@ export class ArenaScene extends Phaser.Scene {
       matter,
       rng: streams.sim,
       startingTeam: startingTeam(this.setup),
+      arena: resolveArena(this.setup.arenaId),
     });
 
     // Everything the player can ask for, behind one surface. Built here rather than in a
@@ -890,7 +912,7 @@ export class ArenaScene extends Phaser.Scene {
     //   enter   the End turn pill
     //   esc     the Cancel pill, then the Menu icon
     //   m       the sound icon
-    //   r       the Rematch button on the win screen
+    //   r / n   the Rematch / Next Arena buttons on the win screen
     this.input.keyboard?.on('keydown-SPACE', () => {
       this.intents.cancel('player');
     });
@@ -909,6 +931,9 @@ export class ArenaScene extends Phaser.Scene {
     });
     this.input.keyboard?.on('keydown-R', () => {
       if (this.sim.turn.phase === 'gameOver') this.scene.restart(setupForRematch(this.setup));
+    });
+    this.input.keyboard?.on('keydown-N', () => {
+      if (this.sim.turn.phase === 'gameOver') this.scene.restart(setupForNextArena(this.setup));
     });
     this.input.keyboard?.on('keydown-M', () => {
       const muted = sfx.toggleMute();
@@ -1728,8 +1753,8 @@ export class ArenaScene extends Phaser.Scene {
 
   private showGameOver(winner: number | null, draw: boolean): void {
     if (this.overlay) return;
-    const w = 460;
-    const h = 350;
+    const w = 500;
+    const h = 370;
     const x = (VIEW.width - w) / 2;
     const y = (VIEW.height - h) / 2;
     const winnerTeam = draw ? null : TEAMS[winner ?? 0]!;
@@ -1782,8 +1807,8 @@ export class ArenaScene extends Phaser.Scene {
 
     const rematch = makeButton(
       this,
-      VIEW.width / 2 - 96,
-      y + 288,
+      VIEW.width / 2 - 164,
+      y + 308,
       'Rematch',
       () => {
         sfx.play('click');
@@ -1791,20 +1816,32 @@ export class ArenaScene extends Phaser.Scene {
         // would be the last thing anybody expects from a button called "Rematch".
         this.scene.restart(setupForRematch(this.setup));
       },
-      { width: 176, height: 48, badge: 'R' }
+      { width: 148, height: 48, badge: 'R' }
+    );
+    const nextArena = makeButton(
+      this,
+      VIEW.width / 2,
+      y + 308,
+      'Next Arena',
+      () => {
+        sfx.play('click');
+        this.scene.restart(setupForNextArena(this.setup));
+      },
+      { width: 148, height: 48, badge: 'N' }
     );
     const menu = makeButton(
       this,
-      VIEW.width / 2 + 96,
-      y + 288,
-      'Main menu',
+      VIEW.width / 2 + 164,
+      y + 308,
+      'New Match',
       () => {
         sfx.play('click');
+        rememberCompletedSetup(this.setup);
         this.scene.start('menu');
       },
-      { width: 176, height: 48, badge: 'esc' }
+      { width: 148, height: 48, badge: 'M' }
     );
-    container.add([rematch.container, menu.container]);
+    container.add([rematch.container, nextArena.container, menu.container]);
 
     this.uiRoot.add(container);
     this.overlay = container;

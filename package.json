@@ -16,7 +16,9 @@
     "spike:json": "node tools/stage0/run-spike.mjs --json",
     "feel": "vite-node tools/feel.ts",
     "ai:bench": "vite-node tools/ai-bench.ts",
+    "ai:bench:all": "vite-node tools/ai-bench.ts -- --arenas=all --strict",
     "verify:release": "node tools/verify-release.mjs",
+    "verify:arenas": "node tools/verify-arenas.mjs",
     "verify:touch": "node tools/verify-touch.mjs",
     "verify:ai": "node tools/verify-ai.mjs"
   },

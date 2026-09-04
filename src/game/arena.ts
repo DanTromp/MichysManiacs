@@ -11,6 +11,7 @@
 
 import { PHYSICS, WORLD } from '../config/tuning';
 import type { Rect } from '../core/ballistics';
+import { resolveArena } from './arenas';
 
 export type TerrainStyle = 'rock' | 'wood' | 'sand';
 
@@ -32,6 +33,7 @@ export interface PropSpawn {
 
 export interface Arena {
   name: string;
+  description?: string;
   width: number;
   height: number;
   waterLine: number;
@@ -41,72 +43,78 @@ export interface Arena {
 }
 
 /**
- * "Two Sisters" — mirrored islands with a wrecked ship between them.
+ * Canonical flat arena for deterministic physics measurements.
  *
- * The layout is deliberately symmetric so hot-seat play is fair, and vertical: the high
- * platforms are the strong positions, which is what will make the Stage 3 tidal wave
- * (fixed height, sweeps the bottom) a meaningful threat later.
+ * This is benchmark data, not a production arena. Keep its single floor first: measurement
+ * tools use that slab as the authoritative ground surface.
  */
-export function createArena(): Arena {
-  const terrain: TerrainSlab[] = [
-    // --- Left island ---
-    { x: 40, y: 470, width: 360, height: 200, style: 'sand' },
-    { x: 74, y: 440, width: 292, height: 34, style: 'rock' },
-    // Left high platform
-    { x: 180, y: 300, width: 190, height: 28, style: 'wood' },
-    // Left island buttress, gives cover from the middle
-    { x: 356, y: 396, width: 44, height: 78, style: 'rock' },
-
-    // --- Right island (mirror) ---
-    { x: 1040, y: 470, width: 360, height: 200, style: 'sand' },
-    { x: 1074, y: 440, width: 292, height: 34, style: 'rock' },
-    { x: 1070, y: 300, width: 190, height: 28, style: 'wood' },
-    { x: 1040, y: 396, width: 44, height: 78, style: 'rock' },
-
-    // --- Centre wreck: the contested middle ground ---
-    { x: 600, y: 404, width: 240, height: 30, style: 'wood' },
-    { x: 690, y: 434, width: 60, height: 120, style: 'wood' },
-    // Crow's nest above the wreck — the highest, most exposed spot on the map
-    { x: 676, y: 250, width: 88, height: 26, style: 'wood' },
-
-    // --- Stepping stones over the water ---
-    { x: 470, y: 540, width: 84, height: 30, style: 'rock' },
-    { x: 886, y: 540, width: 84, height: 30, style: 'rock' },
-  ];
-
-  const spawns: SpawnPoint[] = [
-    { team: 0, x: 140, y: 410 },
-    { team: 0, x: 262, y: 268 },
-    { team: 1, x: 1300, y: 410 },
-    { team: 1, x: 1178, y: 268 },
-  ];
-
-  // Pre-placed physics props, so interactive physics exists before anyone spends an item.
-  const props: PropSpawn[] = [
-    // Crate stack on the centre wreck — the Stage 0 stacking test, in the actual game.
-    { kind: 'crate', x: 640, y: 386 },
-    { kind: 'crate', x: 640, y: 352 },
-    { kind: 'crate', x: 640, y: 318 },
-    { kind: 'crate', x: 800, y: 386 },
-    { kind: 'crate', x: 800, y: 352 },
-    // Island props
-    { kind: 'barrel', x: 320, y: 420 },
-    { kind: 'barrel', x: 286, y: 420 },
-    { kind: 'crate', x: 120, y: 422 },
-    { kind: 'barrel', x: 1120, y: 420 },
-    { kind: 'barrel', x: 1154, y: 420 },
-    { kind: 'crate', x: 1320, y: 422 },
-  ];
-
+export function benchmarkArena(): Arena {
   return {
-    name: 'Two Sisters',
+    name: 'Flat Benchmark',
     width: WORLD.width,
     height: WORLD.height,
     waterLine: WORLD.waterLine,
-    terrain,
-    spawns,
-    props,
+    terrain: [{ x: 0, y: 440, width: WORLD.width, height: 200, style: 'rock' }],
+    spawns: [
+      { team: 0, x: 140, y: 400 },
+      { team: 1, x: 1380, y: 400 },
+    ],
+    props: [],
   };
+}
+
+/**
+ * Frozen wave benchmark preserving the original low/high-ground comparison.
+ *
+ * It intentionally owns a snapshot rather than calling createArena(), so production arena
+ * edits cannot silently change the feel report.
+ */
+export function benchmarkWaveArena(): Arena {
+  return {
+    name: 'Wave Benchmark',
+    width: WORLD.width,
+    height: WORLD.height,
+    waterLine: WORLD.waterLine,
+    terrain: [
+      { x: 40, y: 470, width: 360, height: 200, style: 'sand' },
+      { x: 74, y: 440, width: 292, height: 34, style: 'rock' },
+      { x: 180, y: 300, width: 190, height: 28, style: 'wood' },
+      { x: 356, y: 396, width: 44, height: 78, style: 'rock' },
+      { x: 1040, y: 470, width: 360, height: 200, style: 'sand' },
+      { x: 1074, y: 440, width: 292, height: 34, style: 'rock' },
+      { x: 1070, y: 300, width: 190, height: 28, style: 'wood' },
+      { x: 1040, y: 396, width: 44, height: 78, style: 'rock' },
+      { x: 600, y: 404, width: 240, height: 30, style: 'wood' },
+      { x: 690, y: 434, width: 60, height: 120, style: 'wood' },
+      { x: 676, y: 250, width: 88, height: 26, style: 'wood' },
+      { x: 470, y: 540, width: 84, height: 30, style: 'rock' },
+      { x: 886, y: 540, width: 84, height: 30, style: 'rock' },
+    ],
+    spawns: [
+      { team: 0, x: 140, y: 410 },
+      { team: 0, x: 262, y: 268 },
+      { team: 1, x: 1300, y: 410 },
+      { team: 1, x: 1178, y: 268 },
+    ],
+    props: [
+      { kind: 'crate', x: 640, y: 386 },
+      { kind: 'crate', x: 640, y: 352 },
+      { kind: 'crate', x: 640, y: 318 },
+      { kind: 'crate', x: 800, y: 386 },
+      { kind: 'crate', x: 800, y: 352 },
+      { kind: 'barrel', x: 320, y: 420 },
+      { kind: 'barrel', x: 286, y: 420 },
+      { kind: 'crate', x: 120, y: 422 },
+      { kind: 'barrel', x: 1120, y: 420 },
+      { kind: 'barrel', x: 1154, y: 420 },
+      { kind: 'crate', x: 1320, y: 422 },
+    ],
+  };
+}
+
+/** Compatibility factory for the default production arena. */
+export function createArena(): Arena {
+  return resolveArena();
 }
 
 /** Throws if the arena violates a rule the physics depends on. */

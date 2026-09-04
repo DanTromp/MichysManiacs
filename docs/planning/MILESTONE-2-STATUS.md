@@ -56,10 +56,10 @@ Status values: **Pending** · **In progress** · **Blocked** · **In review** ·
 | # | Session | Status | Commit / branch | Validation evidence | Unresolved blockers | Deferred findings raised |
 | --- | --- | --- | --- | --- | --- | --- |
 | 0 | Planning & baseline | **Complete** | `dantromp-docs-milestone-2-planning` | All 8 commands pass at `feebe57`; both browser suites PASS | None | See table below (11 raised) |
-| 1 | The first five minutes | **In review** | `dantromp-m2-session-1-first-five-minutes` (from `fdf5c39`) | All 9 commands pass: typecheck exit 0; **250 tests / 13 files**; `verify:release` **16/16 PASS**; **`verify:touch` 74/74 PASS across 2 viewports**; `verify:ai` 5/5 PASS; feel + ai:bench unchanged. **15 guards each shown failing against the code they target**, in 7 falsification runs. **CI green** on Linux + Chromium | None. **No human playtest yet** — automation cannot prove the coach reads well to a first-time player | DF-12 … DF-16 (5 raised, none fixed) |
-| 2 | Make the sling delightful | **In review** | `dantromp-make-sling-delightful` | **All 9 commands pass:** typecheck exit 0; **250 tests / 13 files (unchanged)**; `npm run feel` exit 0 (all figures unchanged); `npm run ai:bench` exit 0 (unchanged); `npm run build:release` exit 0 (1.43 MB); `npm run verify:release` **16/16 PASS**; `npm run verify:ai` **5/5 PASS**. **No console errors.** Browser: Microsoft Edge 152.0.4191. | None. **Session lacks human playtest** (DF-16 standing) — automation cannot prove satisfaction ratings ≥4/5 | None new — DF-08 (reduced-motion) is pre-assigned to Session 2 and deliberately deferred to Session 7 |
-| 3 | Match rhythm, fairness, and rematches | **In review** | `dantromp-match-rhythm-fairness-rematches` | typecheck exit 0; **278 tests / 17 files**; feel + AI bench unchanged (0 stalls, 1 forfeit); release build **1.44 MB**; `verify:release` **21/21**; `verify:touch` **78/78 across 2 viewports**; `verify:ai` **5/5**. Browser: Microsoft Edge **152.0.4191.53**. **9 guards shown failing against the code they target**, in 4 falsification runs | **No human playtest** — automated checks do not prove perceived rhythm or summary readability | DF-17, DF-18 raised (neither fixed) |
-| 4 | Arena variety foundation | **Pending** | — | — | — | — |
+| 1 | The first five minutes | **Complete** | merged as `0e6bad9` (PR #6) | All 9 commands pass: typecheck exit 0; **250 tests / 13 files**; `verify:release` **16/16 PASS**; **`verify:touch` 74/74 PASS across 2 viewports**; `verify:ai` 5/5 PASS; feel + ai:bench unchanged. **15 guards each shown failing against the code they target**, in 7 falsification runs. **CI green** on Linux + Chromium | None. **No human playtest yet** — automation cannot prove the coach reads well to a first-time player | DF-12 … DF-16 (5 raised, none fixed) |
+| 2 | Make the sling delightful | **Complete** | merged as `4d6d9d7` (PR #7) | **All 9 commands pass:** typecheck exit 0; **250 tests / 13 files (unchanged)**; `npm run feel` exit 0 (all figures unchanged); `npm run ai:bench` exit 0 (unchanged); `npm run build:release` exit 0 (1.43 MB); `npm run verify:release` **16/16 PASS**; `npm run verify:ai` **5/5 PASS**. **No console errors.** Browser: Microsoft Edge 152.0.4191. | None. **Session lacks human playtest** (DF-16 standing) — automation cannot prove satisfaction ratings ≥4/5 | None new — DF-08 (reduced-motion) is pre-assigned to Session 2 and deliberately deferred to Session 7 |
+| 3 | Match rhythm, fairness, and rematches | **Complete** | merged as `47c829b` (PR #8) | typecheck exit 0; **296 tests / 18 files**; feel + AI bench unchanged (0 stalls, 1 forfeit); release build **1.44 MB**; `verify:release` **21/21**; `verify:touch` **78/78 across 2 viewports**; `verify:ai` **5/5**. Browser: Microsoft Edge **152.0.4191.53**. **CI green** on Linux + Chromium. **11 guards shown failing against the code they target** | **No human playtest** — automated checks do not prove perceived rhythm or summary readability | DF-17 (closed as accepted seam), DF-18 (closed) |
+| 4 | Arena variety foundation | **Merged, AC1/AC2 open** | merged from `dantromp-arena-decoupling-foundation` | typecheck exit 0; **352 tests / 19 files**; `npm run feel` exit 0 (DF-11 resolved); `npm run ai:bench:all` **324 games across 3 arenas, 0 stalls, 0 refusals**; release build **1.44 MB**, provenance over 31 inputs; `verify:release` **21/21**; `verify:arenas` **11/11**; `verify:touch` **78/78 across 2 viewports**; `verify:ai` **5/5**. Browser: Microsoft Edge **152.0.4191.53**. **CI green** | **AC1 and AC2 were never tested** — merged on an explicit product decision, not because they were met. No playtest conducted (DF-16 stands) | DF-20, DF-21 raised; DF-19 raised and registered as a Session 6 prerequisite; DF-11 closed |
 | 5 | Treasure creates a mid-match story | **Pending** | — | — | — | — |
 | 6 | AI personality and difficulty validation | **Pending** | — | — | — | — |
 | 7 | Mobile-readiness gate | **Pending** | — | — | — | — |
@@ -113,7 +113,7 @@ The scope-lock rule says a discovered defect goes in Deferred Findings, not in t
 
 **Seam available:** the `SimEvent` union (`explosion`, `damage`, `death`, `launch`, `place`, `shove`, `settle`, `wave`, `phase`, `gameOver`) is already drained one-way by `ArenaScene.consumeEvents()`.
 
-**Gate caveat — read DF-11 before relying on "feel-bench numbers remain unchanged".** The bench is partly arena-coupled and partly not. Confirm the specific figures you gate on trace either to `src\config\tuning.ts` or to an emitted simulation event; the blast and damage figures do (they are read off `explosion` and `damage` events), the arena-geometry-dependent ones may not.
+**DF-11 resolved by Session 4A.** The feel bench now uses explicit benchmark fixtures rather than the production arena or a locally hardcoded ground height, so its geometry-dependent figures are stable across production-arena additions.
 </details>
 
 <details>
@@ -154,21 +154,290 @@ Nine guards, each shown failing against the code it targets, across four falsifi
 </details>
 
 <details>
-<summary><strong>Session 4 — Arena variety foundation</strong> (Pending)</summary>
+<summary><strong>Session 4 — Arena variety foundation</strong> (In review)</summary>
 
 **Player outcome:** The same five weapons lead to different decisions because terrain, cover, vertical safety and chain opportunities change.
 
 **Acceptance criteria**
-- [ ] Every weapon has at least one valuable use on every arena, but its relative value changes between arenas.
-- [ ] Both starting crews have comparable safe opening options.
-- [ ] AI completes matches on all arenas without stalls or systematic self-drowning.
-- [ ] Arena selection, rematch and random rotation are covered by browser tests.
+
+Two of these are structural and are met. Two are judgements about how the arenas *play*, and automation cannot settle them — they are recorded as outstanding rather than ticked, because a checked box that rests on a proxy is how a session talks itself into believing it is finished.
+
+- [ ] **Every weapon has at least one valuable use on every arena, but its relative value changes between arenas.** — **Not established. Deferred by product decision at merge.** `tests/arena.test.ts` asserts structural proxies (lane widths, barrel clusters, platform heights, tidal-wave safe ground) and those pass. "Valuable use" and "relative value" are player judgements about tactics; no automated check measures them, and none reasonably could. **No playtest was conducted.**
+- [ ] **Both starting crews have comparable safe opening options.** — **Structurally established; experientially not. Deferred by product decision at merge.** Spawn symmetry, footing and reachability are asserted for every arena, and a headed-browser measurement through the game's own `previewSling` found **0 px difference on all six mirror pairs** across the three arenas. What remains unmeasured is whether the resulting openings *feel* comparable. **No playtest was conducted.**
+- [x] **AI completes matches on all arenas without stalls or systematic self-drowning.** — `npm run ai:bench:all` benches **every** arena and fails closed on stalls, refused actions, or an arena that was silently skipped. Latest: **324 games across 3 arenas, 0 stalls, 0 refusals**. It runs in CI, so it cannot quietly stop covering an arena.
+- [x] **Arena selection, rematch and random rotation are covered by browser tests.** — `tools/verify-arenas.mjs`, **11 checks**, real menu and game-over buttons, real mouse, real `file://`. It shares the build-provenance gate, ends matches through the simulation rather than a private scene call, waits on conditions rather than the clock, asserts `arenaRotation`, and opens with a control proving its clicks reach Phaser.
+
+**Merge decision, 4 September 2026.** Merged with **AC1 and AC2 open**, on an explicit product-owner decision, not because they were satisfied. The objective gate is proven; the subjective gate was never exercised. Recorded plainly so that no later session can read this row as "all four criteria green" — two of them were never tested, and DF-16 still stands.
+
+**Measured before merge, in a headed browser against the shipped artifact** (harness kept outside the repo). Three of the four design hypotheses raised for the playtest did not survive measurement:
+
+| Question | Result |
+| --- | --- |
+| Two Sisters wreck deck clears the wave by only 2 px? | **No — 16.9 px.** The wave tests body-centre y, not surface y, so the arithmetic was wrong. Withdrawn. |
+| Crow's Perch side platform already wave-safe, making the summit pointless? | **Confirmed — safe by 30.9 px.** Raised as **DF-20**. |
+| Crow's Perch summit reachable in one sling? | **No — 105.2 px short at best**, from either spawn. Compounds DF-20. |
+| Two Sisters centre cover asymmetric? | **Confirmed — 3 crates vs 2, 34 px taller on team 0's side.** Pre-existing; raised as **DF-21**. |
+| Opening reach symmetric between sides? | **Yes — 0 px on all six mirror pairs.** AC2's structural half is sound. |
+
+**Evidence boundary:** the automated suite establishes that the arenas exist, are structurally sound and symmetric, that the AI can play all of them, and that selection/rematch/rotation work in a real browser. It does **not** establish that the arenas are *tactically different* or *fair to play*. That is AC1 and AC2, and it remains a human gate that has not been run.
 
 **Guardrails:** do not copy Nitrome layouts. Keep terrain static and axis-aligned for predictor parity. No arena-specific rule exceptions — differences come from data and geometry. Keep `Two Sisters` as the balanced reference. New arenas: **Powder Run** (tight lanes, barrel chains) and **Crow's Perch** (vertical routes, exposed high ground, meaningful Tidal Wave safety).
 
 **Seam available and confirmed:** `Simulation({ arena })` already accepts an injected arena and calls `validateArena()`. This is a low-risk extension.
 
-**Blocking prerequisite — DF-11.** Resolve the feel bench's arena coupling **before** adding arenas. `tools\feel.ts:30` restates `GROUND_TOP = 440` (the Two Sisters ledge top, `src\game\arena.ts:54` / `:62`) with no shared symbol, and the tidal-wave bench uses the real `createArena()` (line 333) while the other benches use a synthetic range. Add arenas without fixing this and feel-bench output becomes partly meaningless while still reporting green.
+| Phase | Status | Evidence |
+| --- | --- | --- |
+| 4A | ✅ Complete | 277 tests; typecheck exit 0; feel output identical; Two Sisters AI outcomes identical; all four falsification guards exercised |
+| 4B | ✅ Complete | Typed Two Sisters-only catalogue; MatchSetup → ArenaScene → Simulation injection; data and seeded gameplay parity pinned |
+| 4C | ✅ Complete | **Powder Run and Crow's Perch sub-gates green; 324-game three-arena bench has 0 stalls and 0 refused actions** |
+| 4D | ✅ Complete | Named/Random menu selection, deterministic rotation, rematch retention, arena-aware summaries/diagnostics, and release browser coverage |
+
+### Phase 4A evidence — 2026-09-03
+
+**Baseline `npm run feel` (before changes, reproduced exactly after changes):**
+
+| Measurement | Baseline figures |
+| --- | --- |
+| 45° sling (`drag: range/apex/hang/settle`) | `15: 48/15/0.32/0.73`; `30: 64/20/0.37/0.80`; `50: 93/31/0.47/0.88`; `70: 134/46/0.58/1.00`; `90: 186/66/0.70/1.12`; `110: 249/91/0.83/1.25`; `130: 323/122/0.97/1.38`; `150: 405/159/1.10/1.52`; `165: 476/190/1.22/1.63` |
+| Full-power angle (`angle: range/apex/hang`) | `15: 521/114/0.93`; `30: 515/148/1.07`; `45: 476/190/1.22`; `60: 377/237/1.35`; `75: 215/277/1.47` |
+| Weapons (`contact/finish/carry/bounces/settle/blast/worst hit`) | Cherry `704/702/-1/0/0.98/108/0`; Dynamite `608/784/176/2/2.95/168/0`; Boulder `520/695/176/0/3.95/0/0` |
+| Boulder shove (`victim: shove/damage/result`) | `560: 0/0/safe`; `660: 0/0/safe`; `740: 275/20/safe`; `800: 61/11.7/safe`; `860: 6/0/safe`; ledge `600 safe`, `640 drowned`, `670 drowned` |
+| Barrel chain (`spacing: detonated/frames/damage`) | `60: 4/4/55/14.0`; `80: 4/4/59/10.2`; `110: 1/4/91/0`; `150: 1/4/31/0` |
+| Tidal Wave | crest `406`; sweep leaves low crews at `5/4 hp` for either caster; outward drowns the caster's low pirate only for either caster |
+
+**Baseline Two Sisters `npm run ai:bench` (12 matches per pairing):**
+
+| Pairing | T0/T1/draw/stall | Avg turns | Self-kills | Forfeits | Damage/turn T0/T1 |
+| --- | --- | --- | --- | --- | --- |
+| easy/easy | 7/4/1/0 | 12.2 | 2/0 | 0 | 8.6/8.2 |
+| easy/normal | 0/12/0/0 | 8.3 | 2/0 | 0 | 4.3/15.8 |
+| easy/hard | 0/12/0/0 | 6.4 | 3/0 | 0 | 5.8/19.1 |
+| normal/easy | 10/2/0/0 | 10.0 | 0/3 | 1 | 13.7/6.0 |
+| normal/normal | 6/6/0/0 | 7.7 | 0/0 | 0 | 17.9/6.7 |
+| normal/hard | 5/7/0/0 | 6.8 | 0/0 | 0 | 17.5/12.5 |
+| hard/easy | 11/1/0/0 | 6.4 | 0/0 | 0 | 20.7/5.7 |
+| hard/normal | 7/5/0/0 | 6.9 | 0/0 | 0 | 15.9/7.6 |
+| hard/hard | 6/6/0/0 | 5.3 | 1/0 | 0 | 21.3/11.8 |
+
+Post-change output adds `arena: two-sisters`, the explicit default notice and `Total: 108 games across 1 arena × 3 difficulties`; every deterministic outcome above is unchanged. Wall-clock `worst ms` is intentionally not compared because it varies with host load.
+
+**Falsification evidence:**
+
+- `feel bench uses the canonical benchmark arena`: removing `arena: rangeArena(props)` failed at `tests\arena.test.ts:46` with `AssertionError: expected { name: 'Two Sisters', …(6) } to deeply equal { name: 'Flat Benchmark', …(6) }`.
+- `AI doesn't crash on narrow arena`: replacing `width: sim.arena.width` with hardcoded `width: 1400` failed at `tests\arena.test.ts:56` with `AssertionError: expected 1400 to be 600`.
+- `Wave crest computes correctly for custom waterlines`: replacing the active waterline with `664` failed at `tests\arena.test.ts:76` with `AssertionError: expected 406 to be 142`.
+- `AI bench fails fast on unknown arena ID`: `npm run ai:bench -- --arenas=nonexistent` exits 1 with `Unknown arena ID: nonexistent. Available arenas: two-sisters`.
+
+**Code paths:** canonical flat/wave fixtures `src\game\arena.ts:49-120`; feel injection and derived floor surface `tools\feel.ts:29-61` (rectangle `y` is the top surface in this top-left coordinate system, so `y + height` would be the slab bottom); AI arena width `src\game\ai.ts:384`; wave crest `src\game\simulation.ts:433-435`; injectable headless matches `tests\helpers\match.ts:38-52`; arena-aware bench parsing/reporting `tools\ai-bench.ts:25-172`; falsification guards `tests\arena.test.ts:46-92`.
+
+### Phase 4B evidence — 2026-09-03
+
+**Extraction and routing:** `src\game\arenas.ts` is the sole production catalogue and contains only typed ID `two-sisters`. `getArena()` returns defensive copies of its template. The legacy `createArena()` factory delegates to the default catalogue entry. `MatchSetup.arenaId` defaults deterministically to `two-sisters`, survives `setupForRematch()` via the existing spread, and `ArenaScene.create()` resolves and injects that arena into `Simulation`.
+
+**Normalized data parity:** `preserves every normalized data field and array order` compares `getArena('two-sisters')` against the frozen pre-extraction geometry snapshot from Phase 4A. It proves exact equality for name, `1440 × 760` bounds, waterline `664`, all **13 terrain slabs**, all **4 spawns**, all **11 props**, coordinates/dimensions/kinds, and terrain style order `sand, rock, wood, rock, sand, rock, wood, rock, wood, wood, wood, rock, rock`. `returns independent arena data for each match` mutates one resolved copy and proves the catalogue and a second copy remain unchanged.
+
+**Deterministic gameplay parity:** `keeps deterministic gameplay identical through default and explicit catalogue routes` runs Normal vs Normal twice with seed `phase-4b-parity`: once through omitted/default arena behavior and once with explicit `getArena('two-sisters')`. Both produce the same complete deterministic result (including event log): team 1 wins on turn 23 after 4056 frames, no draw/stall/forfeits/refusals, self-damage `33.043927341847045 / 7.833022794294263`, final HP `0 / 16.20885735365527`. Only wall-clock decision timing is excluded.
+
+| Phase 4B gate | Result |
+| --- | --- |
+| `npm run typecheck` | **exit 0** |
+| `npm test` | **exit 0 — 281 tests / 18 files** |
+| `npm run feel` | **exit 0 — every Phase 4A figure unchanged** |
+| `npm run ai:bench -- --arenas=two-sisters` | **exit 0 — 108 games, 0 stalls; all nine outcome/turn/damage rows identical to Phase 4A** (wall-clock `worst ms` ignored) |
+| `npm run build:release` | **exit 0 — single-file release 1.44 MB** |
+| `npm run verify:release` | **19/19 PASS**, including arena start, two matches, rematch reconstruction and no console errors |
+| `npm run verify:ai` | **5/5 PASS**, Easy/Normal/Hard reach win screens with no console errors |
+| `git diff --check` | **exit 0** |
+| `git diff -- src/config/tuning.ts` | **empty — no tuning or weapon drift** |
+
+**Phase boundary:** Phase 4B is green. Phase 4C and Phase 4D were not started; no Powder Run, Crow's Perch, catalogue UI, or random rotation exists in this change.
+
+### Phase 4C.1 — Powder Run evidence — 2026-09-03
+
+**Geometry:** `powder-run` is an original mirrored **1200 × 760** arena with waterline `664`, one continuous 1120px low powder deck, two 300px elevated wooden lanes, two spawns per side, and six symmetric props. Each home magazine has one crate and two barrels at 80px spacing. Description: “Tight mirrored lanes where barrel chains reward precise timing.” The narrower bounds and continuous deck create close-range fights and a strong boulder corridor without walls that strand survivors or exhaust ordinary crate-placement space.
+
+**Table-driven validation (`tests\arena.test.ts`, run against every production arena):**
+
+| Check | Powder Run result |
+| --- | --- |
+| Bounds and thickness | PASS — all 3 slabs are inside `1200 × 760`; minimum thickness 30px; `Simulation`/`validateArena` accepts the arena |
+| Legal balanced spawns | PASS — 2 spawns per team, all above water, exact horizontal mirrors |
+| Stable footing | PASS — all 4 units settle alive; low-spawn footing margin 90px and high-spawn margin 150px, both above the 26px AI floor |
+| Props | PASS — all 6 start in bounds/above water with zero terrain or prop penetration |
+| Landing zones | PASS — each half has at least 500px of usable top surface (actual counted width exceeds 800px) |
+| Tidal Wave safety | PASS — crest y=406; each team has exactly 1 elevated safe unit and 1 low exposed unit |
+| Side/chain symmetry | PASS — spawns and home prop triplets are exact x-mirrors; each barrel pair is 80px apart |
+| Weapon geometry | PASS — Cherry/Dynamite have four chain targets; Boulder has a continuous 1120px roll lane; Crates have tested legal local space; Wave has two safe and two exposed units |
+
+**Match-completion matrix:** eight deterministic Powder Run matches cover both starting sides for Easy/Easy, Normal/Normal and Hard/Hard, plus Easy/Hard and Hard/Easy smoke pairings. Result: **8 games, 8 valid completions, 0 stalls, 0 draws, 0 forfeits, 0 refused actions**. The same seed is used for both starting-side runs at each mirror difficulty.
+
+**AI bench (`--arenas=two-sisters,powder-run`, 12 matches per pairing):**
+
+| Powder Run pairing | T0/T1/draw/stall | Avg turns | Self-kills | Forfeits | Damage/turn T0/T1 |
+| --- | --- | --- | --- | --- | --- |
+| easy/easy | 2/10/0/0 | 11.6 | 1/0 | 0 | 10.0/13.0 |
+| easy/normal | 0/11/1/0 | 11.3 | 5/0 | 0 | 3.2/17.0 |
+| easy/hard | 2/10/0/0 | 7.7 | 2/2 | 0 | 8.5/14.5 |
+| normal/easy | 11/1/0/0 | 9.2 | 0/2 | 0 | 14.8/4.9 |
+| normal/normal | 6/6/0/0 | 9.3 | 0/1 | 0 | 9.8/10.6 |
+| normal/hard | 4/8/0/0 | 8.0 | 0/0 | 0 | 11.1/11.9 |
+| hard/easy | 12/0/0/0 | 9.7 | 0/2 | 0 | 15.6/7.4 |
+| hard/normal | 10/2/0/0 | 10.9 | 2/1 | 3 | 16.2/8.1 |
+| hard/hard | 9/3/0/0 | 4.8 | 0/0 | 0 | 23.0/8.1 |
+
+Across **108 Powder Run games:** 107 decisive results, 1 draw, **0 stalls**, 3 forfeits and 0 refused actions. The three forfeits are legal partial crate-burst endings in two long Hard/Normal matches (`bench-hard-normal-6` and `-10`), not rejected/illegal actions; dedicated guards pin their `0/1` and `2/0` forfeit counts, empty refusal lists and valid completion, including the 51-turn `-10` match. Two Sisters’ nine deterministic rows remain exactly equal to the Phase 4A/4B baseline, including its existing single forfeit.
+
+**Fairness matrix:**
+
+| Area | Evidence / assessment |
+| --- | --- |
+| Opening safety | Exact mirrored low/high spawns. Each side begins with the same 90px low footing, 150px high footing, crate, and 80px barrel pair |
+| Footing reliability | Continuous deck removes stepping-stone lips; all four settled spawns exceed `AI.move.minFootingPx` |
+| Barrel risk/reward | Equal two-barrel magazines. A precise Cherry can start a chain; Dynamite can clear the cluster more reliably; attacking it risks nearby low-ground occupants on either side |
+| Cherry Bomb | Unlimited precision option on open deck and against barrels/crates |
+| Dynamite | Largest blast has a clear niche against the paired magazine or built cover |
+| Boulder | Strongest terrain identity here: 1120px uninterrupted shove/cover-clearing lane |
+| Crates | Broad deck and raised lanes provide legal cover/stack space; rare long AI matches can end a partial burst when many crates already occupy the line |
+| Tidal Wave | One safe and one exposed opening unit per team; low deck is uniformly caught, high lanes are uniformly safe |
+| Human uncertainty | Automation cannot establish whether the continuous lane feels sufficiently “tight,” whether barrel proximity is exciting rather than overly volatile, or whether Boulder dominates human play. The 12-game mirror samples also lean team 1 on Easy/Easy (10–2) and team 0 on Hard/Hard (9–3), despite exact geometry symmetry; larger samples and observed playtests must distinguish seed noise from a practical first-side/AI interaction before final arena sign-off |
+
+| Powder Run gate | Result |
+| --- | --- |
+| `npm run typecheck` | **exit 0** |
+| `npm test` | **exit 0 — 303 tests / 18 files** |
+| `npm run feel` | **exit 0 — Phase 4A figures unchanged** |
+| `npm run ai:bench -- --arenas=two-sisters,powder-run` | **exit 0 — 216 games, 0 stalls; per-arena rows emitted, no fallback** |
+| unknown ID probe | **exit 1** — `Unknown arena ID: nonexistent. Available arenas: two-sisters, powder-run` |
+| `npm run build:release` | **exit 0 — 1.44 MB single-file release** |
+| `npm run verify:release` | **19/19 PASS** |
+| `npm run verify:touch` | **78/78 PASS across 2 viewports** |
+| `npm run verify:ai` | **5/5 PASS** |
+| `git diff --check` | **exit 0** |
+| `git diff -- src/config/tuning.ts` | **empty — no tuning/weapon changes** |
+
+Browser suites exercise the unchanged default Two Sisters route because arena selection is deliberately deferred to Phase 4D; Powder Run itself is covered through direct catalogue injection in simulation and whole-match tests. **Powder Run sub-gate is green.**
+
+### Phase 4C.2 — Crow's Perch evidence — 2026-09-03
+
+**Geometry:** `crows-perch` is an original mirrored **1320 × 760** arena with waterline `664`, one continuous 1240px low deck, two 300px wave-safe wooden side lanes, and a neutral 180px summit at y=210. The summit is crate-free and requires a 170px horizontal / 180px vertical crossing from either side lane, making its height valuable but exposed. Each side has one low crate and a 50px-spaced barrel pair on its low approach; the barrels are far enough from opening units to avoid a first-shot chain kill but close enough for meaningful collateral. Description: “Climb exposed rigging for wave safety while powder controls the low crossing.”
+
+**Table-driven and focused validation (`tests\arena.test.ts`):**
+
+| Check | Crow's Perch result |
+| --- | --- |
+| Bounds, thickness and tunnel safety | PASS — all 4 slabs are inside `1320 × 760`; minimum thickness 30px; continuous deck has no enclosed pockets; `Simulation`/`validateArena` accepts the arena |
+| Legal balanced spawns | PASS — 2 spawns per team, all above water, exact horizontal mirrors |
+| Stable footing | PASS — all 4 units settle alive; low-spawn footing margin 100px and high-spawn margin 120px, both above the 26px AI floor |
+| Props and crate spaces | PASS — all 6 props begin in bounds and above water with zero terrain/prop/spawn penetration; legal crate placement is proven on both low routes |
+| Landing zones | PASS — each half has more than 1000px of counted usable top surface across the deck, side lane and half-summit |
+| Tidal Wave distribution | PASS — crest y=406; each team has exactly 1 elevated safe spawn and 1 low exposed spawn; the neutral summit is also wave-safe |
+| Symmetry and vertical routes | PASS — spawns, props and side lanes are exact x-mirrors; both summit crossings have the same 170px gap and 180px rise |
+| Weapon geometry | PASS — Cherry and Dynamite can exploit mirrored barrel chains; Boulder has a 1240px low roll lane; Crates have legal route/summit uses; Wave splits each opening crew 1 safe / 1 exposed |
+
+**Geometry iteration evidence:** the initial approach-shelf layout stalled one Easy/Easy benchmark seed; removing summit crates exposed three stalls, proving the central terrain rather than cover was the cause. Removing the two y=300 choke shelves retained the side lanes and summit while producing **0 stalls in 108 games**. The first open-route prop arrangement then showed a 12–0 Normal/Normal opener sweep; fully neutral chains inverted Hard/Hard to 0–12 because the opener spent turns on hazards with no collateral value. The final low-approach chains remove both sweeps: same-difficulty rows are `4/7/1`, `9/3/0`, and `7/5/0`.
+
+**Match-completion matrix:** six deterministic mirror matches cover Easy/Easy, Normal/Normal and Hard/Hard with each starting team, plus Easy/Hard and Hard/Easy smoke matches. Result: **8 games, 7 decisive completions, 1 declared draw, 0 stalls, 0 forfeits and 0 refused actions**. The draw is `crow-easy-mirror` with team 0 starting; it reaches the valid game-over state rather than the turn cap.
+
+**AI bench (`--arenas=two-sisters,powder-run,crows-perch`, 12 matches per pairing):**
+
+| Crow's Perch pairing | T0/T1/draw/stall | Avg turns | Self-kills | Forfeits | Damage/turn T0/T1 |
+| --- | --- | --- | --- | --- | --- |
+| easy/easy | 4/7/1/0 | 10.7 | 0/4 | 0 | 10.0/10.0 |
+| easy/normal | 0/12/0/0 | 12.3 | 1/0 | 0 | 4.8/9.7 |
+| easy/hard | 0/11/1/0 | 10.8 | 1/0 | 0 | 8.3/11.4 |
+| normal/easy | 12/0/0/0 | 9.6 | 0/2 | 2 | 12.5/7.1 |
+| normal/normal | 9/3/0/0 | 9.9 | 0/0 | 2 | 11.9/7.6 |
+| normal/hard | 4/8/0/0 | 8.9 | 1/0 | 3 | 14.5/10.9 |
+| hard/easy | 12/0/0/0 | 7.0 | 0/0 | 0 | 18.2/7.5 |
+| hard/normal | 11/1/0/0 | 6.9 | 0/0 | 0 | 20.5/8.0 |
+| hard/hard | 7/5/0/0 | 9.2 | 1/0 | 0 | 14.8/8.3 |
+
+Across **108 Crow's Perch games:** 106 decisive results, 2 draws, **0 stalls**, 7 forfeits and 0 refused actions. All seven forfeits are clean `nowhere left to put a crate` endings in three completed matches: `bench-normal-easy-6` (`2/0`), `bench-normal-normal-1` (`2/0`) and `bench-normal-hard-2` (`3/0`). Across all three arenas the bench completes **324 games with 0 stalls and 0 refused actions**. Every Two Sisters and Powder Run deterministic row remains exactly equal to its recorded Phase 4A–4C.1 baseline; only wall-clock `worst ms` varies.
+
+**Fairness matrix:**
+
+| Area | Evidence / assessment |
+| --- | --- |
+| Opening safety | Exact mirrored low/high spawns with equal 100px/120px footing; each crew starts with one wave-safe and one exposed unit |
+| High-ground risk/reward | Side lanes and summit avoid Wave, but the 170px summit gaps require a committed sling and the summit begins without crate cover; both approaches are identical |
+| Lane/footing reliability | The continuous low deck prevents trapped survivors and supports Boulder; removing the intermediate shelves eliminated all broad-bench stalls |
+| Barrel volatility | Equal 50px barrel pairs sit on low home approaches, outside immediate spawn-kill range but close enough for collateral and chain denial on either side |
+| Cherry Bomb | Unlimited precision fire can pick units on exposed lanes or start either barrel chain |
+| Dynamite | Bounce and larger blast reward attacks into the low approach or against player-built summit cover |
+| Boulder | The 1240px deck gives it a strong shove/rolling lane, while elevated targets limit it from solving every position |
+| Crates | Legal spaces exist on each low route and crates can make the exposed summit defensible at the cost of limited ammo; long Normal matches can exhaust a chosen local placement burst cleanly |
+| Tidal Wave | Each opening crew is split exactly 1 safe / 1 exposed, and climbing to the summit trades traversal exposure for reliable wave safety |
+| Human uncertainty | Automation cannot establish whether the summit leap feels rewarding, whether home-approach chains are too volatile, or whether Wave pressure produces enjoyable movement. Normal/Normal leans team 0 by 9–3 in this 12-seed sample despite exact geometry symmetry, but Easy/Easy and Hard/Hard do not show a systematic sweep; larger samples and human playtests should monitor practical first-side bias |
+
+| Crow's Perch / Phase 4C gate | Result |
+| --- | --- |
+| `npm run typecheck` | **exit 0** |
+| `npm test` | **exit 0 — 320 tests / 18 files** |
+| three-arena table validation | **PASS — Two Sisters, Powder Run and Crow's Perch** |
+| Crow's Perch match matrix | **8/8 valid game-over states; 0 stalls, 1 draw, 0 forfeits/refusals** |
+| `npm run feel` | **exit 0 — every Phase 4A figure unchanged** |
+| `npm run ai:bench -- --arenas=two-sisters,powder-run,crows-perch` | **exit 0 — 324 games, 0 stalls; all arena rows emitted, no fallback** |
+| unknown ID probe | **exit 1** — `Unknown arena ID: nonexistent. Available arenas: two-sisters, powder-run, crows-perch` |
+| `npm run build:release` | **exit 0 — 1.44 MB single-file release** |
+| `npm run verify:release` | **19/19 PASS** |
+| `npm run verify:touch` | **78/78 PASS across 2 viewports** |
+| `npm run verify:ai` | **5/5 PASS** |
+| `git diff --check` | **exit 0** |
+| `git diff -- src/config/tuning.ts` | **empty — no tuning/weapon changes** |
+
+Browser suites at the Phase 4C boundary exercised the unchanged default Two Sisters route because arena selection was deliberately deferred. **Crow's Perch and the full Phase 4C gate are green.**
+
+### Phase 4D — Arena selection and rotation evidence — 2026-09-03
+
+**UX and match-flow policy:**
+
+| Route | Behaviour |
+| --- | --- |
+| First visit | Two Sisters remains the deterministic compatibility default until the player chooses an arena |
+| Named menu option | Starts exactly Two Sisters, Powder Run or Crow's Perch and records that deliberate named intent |
+| Random menu option | Resolves from the match seed through a dedicated arena RNG stream |
+| Rematch | Keeps the exact current `arenaId` and selection intent; ordinary seed/starter rematch rules remain unchanged |
+| Next Arena | Switches intent to Random, advances the rotation, and excludes the arena just played |
+| New Match after implicit/default play | Returns to the menu with Random selected |
+| New Match after a deliberate named choice | Returns to the menu with that named arena still selected |
+
+`MatchSetup` now separates `arenaSelection` (player intent) from `arenaId` (the resolved arena actually played), with `arenaRotation` making explicit-seed rotations deterministic. The game-over summary prints the arena name. Scene diagnostics expose `arenaId`, `arenaName`, and `arenaSelection`, and the setup, simulation, summary, and diagnostics identities are asserted to agree in the release artifact.
+
+**Test-first falsification:** before implementation, `npx vitest run tests/seeding.test.ts tests/summary.test.ts` failed **5 tests**: `arenaSelection` was `undefined`; `resolveArenaSelection`, `menuSelectionAfterCompletedMatch`, and `setupForNextArena` did not exist; and the summary lacked `arenaId`/`arenaName`. After implementing the policy and propagation, those files pass **23/23**, and the full suite passes **324/324**.
+
+**Release arena-flow probe (`npm run verify:arenas`):**
+
+- The first implicit match used the Two Sisters compatibility default, and New Match then promoted the actual menu default to Random.
+- Named Crow's Perch started with setup, simulation, summary and diagnostics all reporting Crow's Perch.
+- New Match preserved the deliberate Crow's Perch choice.
+- Rematch retained Crow's Perch and its named intent.
+- Next Arena changed Crow's Perch to Powder Run for explicit seed `arena-flow`, recorded `arenaSelection: random`, and incremented rotation to 1.
+- New Match after that rotated match kept Random as the menu default; replay resolved deterministically to Crow's Perch at rotation 0.
+- **11/11 checks passed with no console errors.**
+
+| Session 4 gate, re-run after rebase and remediation | Result |
+| --- | --- |
+| `npm run typecheck` | **exit 0** |
+| `npm test` | **exit 0 — 352 tests / 19 files** |
+| `npm run feel` | **exit 0 — every Phase 4A figure unchanged** |
+| `npm run ai:bench:all` | **exit 0 — 324 games across 3 arenas, 0 stalls, 0 refusals**; fails closed, and runs in CI |
+| `npm run build:release` | **exit 0 — 1.44 MB single-file release, provenance over 31 production inputs** |
+| `npm run verify:release` | **21/21 PASS** |
+| `npm run verify:arenas` | **11/11 PASS** — provenance-gated, real game-over, condition waits, rotation asserted, control included |
+| `npm run verify:touch` | **78/78 PASS across 2 viewports** |
+| `npm run verify:ai` | **5/5 PASS** |
+| `git diff --check` | **exit 0** |
+| `git diff -- src/config/tuning.ts` | **empty — no tuning/weapon changes** |
+
+Browser: Microsoft Edge **152.0.4191.53**. **CI green** on Linux + bundled Chromium.
+
+**The pre-rebase figures this table used to carry are void.** It previously recorded `324 tests / 18 files`, a non-strict `ai:bench -- --arenas=all`, `verify:release 19/19` and `verify:arenas 9/9`. Those runs predate both the rebase onto merged Session 3 and the build-provenance gate, so they carry the DF-18 stale-artifact caveat and cannot be cited.
+
+**Durable decision:** [0009 — Arena catalogue and match selection](../decisions/0009-arena-catalogue-and-selection.md) records catalogue ownership, defensive copies, selection intent, seeded Random resolution, rematch retention and rotation semantics.
+
+**Human-playtest boundary:** automated evidence still cannot establish whether Powder Run's continuous lane feels sufficiently tight, whether its chains or Boulder dominate human play, whether Crow's Perch's summit leap feels rewarding, or whether Crow's 9–3 Normal/Normal sample indicates practical opener bias. These are playtest uncertainties, not automated gate failures.
+
+**Session 4 completion verdict:** the **objective** gate is met — AC3 and AC4 are proven, the architecture holds, and every validation command passes locally and in CI. **AC1 and AC2 are not met and are not claimed**: they are judgements about how the arenas play, and the structural proxies in `tests/arena.test.ts`, though real, are not the criterion. Session 4 is **not complete** until the standing playtest (DF-16) settles them or they are explicitly deferred by a product decision.
 </details>
 
 <details>
@@ -199,6 +468,8 @@ Nine guards, each shown failing against the code it targets, across four falsifi
 - [ ] Hard wins through better decisions, not privileged information or impossible aim.
 
 **Guardrails:** preserve the current search/predictor architecture and friendly-fire weighting. Keep AI search sliced across frames within the existing single-frame budget (`previewsPerTick = 90`, ceiling `12000`).
+
+**Blocking prerequisite — DF-19.** **Predictor parity must be swept across all three production arenas — Two Sisters, Powder Run and Crow's Perch — before this session's difficulty claims mean anything.** `tests\predictor-parity.test.ts` currently covers only the default Two Sisters (`:21-23`) and a synthetic fixture (`:137-158`). The AI aims through `previewSling()`, so every statement this session makes about whether Hard "wins through better decisions" assumes the predictor agrees with the simulation on the arena being played. On two of the three arenas that agreement is currently an argument from geometry — the terrain *is* static and axis-aligned — rather than a measurement. Session 4 was not the place to fix it (its remit was arena variety, and the review that found it graded it Moderate); Session 6 is, because Session 6 is the first session whose conclusions depend on it. Report the parity figure per arena as a number, and cite `tests\predictor-parity.test.ts` — never the Stage 0 gate.
 
 **Baseline warning:** at n=12 per pairing, Normal vs Hard is 12–12 across both orientations — indistinguishable. Damage-per-turn separates the tiers far more cleanly than win rate (Easy ≈ 4.3–8.6, Normal ≈ 13.7–17.9, Hard ≈ 15.9–21.3). Per the standing verification rule, this session must assert a population floor and report the margin as a number.
 </details>
@@ -270,6 +541,13 @@ Append one row per decision. Never rewrite history — supersede instead.
 | 2026-09-03 | 3 | Browser checks wait on conditions and settle in **frames**; `verify:release` now refuses to run against a stale artifact | Three of Session 3's new checks slept on the clock. Replacing them exposed a worse hole: a build that fails typecheck leaves the previous `PirateGame.html` in place, and the suite verified it and reported 21/21 PASS for code that did not compile (DF-18) | Superseded by the shared provenance gate below |
 | 2026-09-03 | 3 | **All three browser verifiers fail closed on a stale artifact, through one shared provenance module.** `build:release` stamps a SHA-256 fingerprint of every production input into the artifact; `verify:release`, `verify:touch` and `verify:ai` recompute it and refuse to launch a browser on any mismatch | The mtime check that first closed this covered one suite of three and relied on timestamps, which do not survive ZIP extraction, `git checkout`, clone, or filesystems that round to two seconds. Content hashing answers the actual question — were these the sources this artifact was built from — and one shared helper means the three suites cannot drift apart. Freshness is explicitly **not** proof the build succeeded; the pipeline still has to honour `build:release`'s exit code | — |
 | 2026-09-03 | 3 | **DF-17 is an accepted dormant seam, not a defect.** The simulation's PRNG stream stays, unread, reserved for Session 5 treasure spawning. No randomness was invented to justify it | Core combat is input-deterministic and that is load-bearing: the headless suite, the feel bench and the AI bench all depend on it, and a bug is reproducible from a turn log. The honest correction was to the *claims*, not the code — `README.md` and `ArenaScene` both said a seed reproduces a match, which is true only because the rules make no random decisions. Recorded as [ADR 0008](../decisions/0008-simulation-randomness.md), with a standing rule that "same seed, same hot-seat match" may never be cited as evidence of seeding, because it cannot fail | — |
+| 2026-09-03 | 4 | **Arena selection draws from a named forked stream**, `root.fork('arena').fork(\`rotation-N\`)`, not from a seed assembled by string concatenation | `createRng(\`${seed}:arena:${rotation}\`)` was deterministic, which is why every reproducibility test passed and none of them noticed. It bypasses `fork()` and the guarantee that comes with it — that adding a consumer never shifts an existing stream — and arena choice picks the gameplay geometry, so it is exactly what ADR 0008's rule is for. `tests/seeding.test.ts` now guards the call site across 20 seed/rotation pairs | — |
+| 2026-09-03 | 4 | **`npm run ai:bench:all` is the merge-gate AI command and runs in CI**; the plain `ai:bench` stays as a single-arena smoke run | AC3 says the AI completes matches on *all* arenas. The default bench covered Two Sisters only, CI never ran the bench at all, and the cross-arena matrix existed solely as a flag someone had to remember. Evidence that depends on memory is not evidence | — |
+| 2026-09-03 | 4 | **The AI bench fails closed on stalls, refused actions, and silently skipped arenas** | It used to print `stalls` and `REFUSED action(s)` and then exit 0, so a run containing a stalled match reported success and could be quoted as proof the AI completes matches. `--strict` additionally asserts every catalogue arena was actually benched, because `resolveBenchArenas` would otherwise warn and skip an arena that failed validation while the summary line still read as a clean sweep | — |
+| 2026-09-03 | 4 | **`verify:arenas` ends matches through the simulation, not through `scene.showGameOver()`** | The private call painted a victory overlay over a match that was still running, so every "after a completed match" assertion was made against a state no player can reach. It now drowns a crew through the simulation's own bodies and waits for the scene to raise its own overlay | — |
+| 2026-09-04 | 4 | **Session 4 merges with AC1 and AC2 open, by product decision** | The objective gate is proven — AC3 and AC4, the architecture, and every validation command including CI. The subjective gate was never exercised: no playtest was conducted, so whether the arenas are tactically different or fair to play is unknown rather than satisfied. Recorded as a decision rather than as completion so no later session reads the row as four green criteria. DF-16 stands, now across four consecutive sessions | — |
+| 2026-09-04 | 4 | **The design findings measured at merge time are deferred, not fixed**: DF-20 (Crow's Perch summit unnecessary and unreachable) and DF-21 (Two Sisters centre cover asymmetric, pre-existing) | Both are geometry changes — arena design rather than defect repair — and Session 4's remit was the *foundation*: catalogue, selection, rotation. Moving slabs to chase a finding raised at merge time is exactly the "while I was in there" the scope-lock rule exists to prevent, and DF-21 predates Milestone 2 entirely | — |
+| 2026-09-04 | 4 | **Three of four pre-playtest design hypotheses were measured and two were wrong**; the measurement itself was wrong twice before it was right | Measuring in the shipped artifact withdrew the "wreck clears the wave by 2 px" concern (it is 16.9 px — the wave tests body-centre y, not surface y) and confirmed two real findings, DF-20 and DF-21. The harness's own first two attempts read team 0 twice, then compared a low spawn against a high one, each producing a plausible-looking "side difference" that was an artefact. Recorded because it is the same failure mode the standing verification rule exists for, and because a playtest can make exactly these mistakes | — |
 
 ---
 
@@ -291,14 +569,17 @@ DF-01 to DF-11 were discovered during the baseline, which changed no product cod
 | DF-08 | No reduced-motion or shake-intensity option; camera shake fires unconditionally on wave start and on every explosion | `src\scenes\ArenaScene.ts` | Session 2 | P1 |
 | DF-09 | Audio context is resumed only inside `unlock()`. A context suspended by tab backgrounding is never resumed. Session 1 added a `visibilitychange` listener in `ArenaScene` for the drag; audio was deliberately left out of it | `src\audio\sfx.ts` | Session 7 | P2 |
 | DF-10 | No persistence layer of any kind (no `localStorage` / `sessionStorage` / IndexedDB); `lastSetup` is a module-scope variable, and Session 1's `taughtThisSession` coach flag is a second one. Deliberate for `file://`, but the mobile gate requires a storage abstraction | `src\scenes\MenuScene.ts`, `src\ui\onboarding.ts` | Session 7 | P2 |
-| DF-11 | **Feel bench is partly arena-coupled and partly not.** `tools\feel.ts:30` declares `const GROUND_TOP = 440`, duplicating the Two Sisters rock-ledge top at `src\game\arena.ts:54` and `:62` with **no shared symbol** binding them. The weapon, boulder-shove and barrel-chain benches build synthetic arenas from it (lines 39, 259; used at 52, 225, 286), but the **tidal-wave bench uses the real `createArena()`** (line 333). Adding arenas can therefore move some feel figures and not others, with nothing failing | `tools\feel.ts:30`, `:39`, `:259`, `:333`; `src\game\arena.ts:54`, `:62` | **Session 4** (resolve before adding arenas); **Session 2** (confirm which figures its gate covers) | P1 |
+| DF-11 | ~~**Feel bench is partly arena-coupled and partly not.**~~ **CLOSED (Session 4A)** — all feel simulations now use explicit benchmark fixtures; the canonical flat fixture owns the floor height and the wave fixture is a benchmark snapshot rather than the production arena. Output is byte-for-byte identical to the pre-change baseline, and removing the fixture injection fails its guard | `src\game\arena.ts` `benchmarkArena()`; `tools\feel.ts`; `tests\arena.test.ts` | Session 4 | P1 |
 | DF-12 | **`HUD.topBarHeight` and `HUD.bottomBarHeight` are full-width dead bands, and a pirate can stand behind either one.** `overHud()` treats every pixel above y=58 and below y=422 as interface, so a press there does nothing at all — which now also means such a pirate cannot be tapped to select. Verified arithmetically against the shipped geometry: the camera is bounded to `WORLD.height` 760 against a 540-tall view, so `scrollY` runs 0…220 and is `clamp(activeUnitY - 270, 0, 220)`. **Top band:** a pirate resting on the sand-island top (`arena.ts:53`, y=470 → centre ≈455) puts `scrollY` at 185, which places a mate in the crow's nest (`arena.ts:70`, y=250 → centre ≈235) at screen y=50 — inside the 58 px top strip. On a stepping stone (y=540 → centre ≈525) `scrollY` clamps to 220 and the nest pirate is at screen y=15. **Bottom band:** conversely, with the active pirate *in* the crow's nest `scrollY` is 0, so a mate on the rock ledge (y=440 → centre ≈425) sits at screen y=425 — under the weapon bar. Session 1 kept the action rail's pills inside the existing top band rather than adding a third region, precisely so as not to make this worse. The fix is per-element hit rects instead of two full-width strips, which is a layout change rather than an input one | `src\scenes\ArenaScene.ts` `overHud()`; `src\config\tuning.ts` `HUD.topBarHeight` / `bottomBarHeight`, `WORLD.height`; `src\game\arena.ts:53`, `:70` | Session 7 | P1 |
 | DF-13 | **Phaser calls `preventDefault()` on a non-cancelable `touchcancel`.** `TouchManager.onTouchCancel` runs `event.preventDefault()` whenever `capture` is set, which it is by default, so Chromium logs `Ignored attempt to cancel a touchcancel event with cancelable=false` on every interrupted touch — including every time a scroll steals a gesture on a real device. Harmless, but it is a console error in a project whose smoke tests assert there are none, so `verify-touch.mjs` carries an explicit one-message allow-list that reports the count rather than hiding it | `node_modules\phaser\dist\phaser.js` `TouchManager.onTouchCancel`; allow-list at `tools\verify-touch.mjs` `KNOWN_BENIGN` | Session 7 | P2 |
 | DF-14 | **`tools/verify-ai.mjs` and `tools/verify-release.mjs` still run at 1200×760 only.** Session 1 added a second viewport to the new touch suite but did not touch the two existing ones, so the AI path and the full five-weapon match are still unverified at phone-landscape sizes | `tools\verify-release.mjs:40`, `tools\verify-ai.mjs` | Session 7 | P2 |
 | DF-15 | **The instructions screen is still laid out at fixed pixel offsets for 960×540** and was only checked by eye at that size. Its two `inset()` boxes and the weapon table assume the full stage; the `wordWrap` width added in Session 1 for `TURN_RULE.sentence` is the only responsive measurement on the screen | `src\scenes\InstructionsScene.ts` | Session 7 | P2 |
 | DF-16 | **No playtest has been conducted, and automation cannot substitute.** `verify:touch` proves a finger *can* complete a turn; it cannot prove the coach's wording, timing or the mimed pull-back actually teach anybody. The roadmap requires at least three observed playtests after Sessions 1–3 | `docs\planning\MILESTONE-2-STATUS.md` § Playtest evidence | Sessions 1–3 (standing) | P1 |
 | DF-17 | **`Simulation` stores a PRNG stream it never draws from.** `this.rng = opts.rng` at `src\game\simulation.ts:227` is the only reference to it in the class; no simulation code path consumes randomness. **Resolved as an accepted dormant seam — see [ADR 0008](../decisions/0008-simulation-randomness.md).** The core rules are input-deterministic by design and stay that way; no randomness was invented to justify the stream. A seed reproduces the **AI** and the **presentation**, not hot-seat outcomes, and the overstated claims in `README.md` and `ArenaScene` were corrected. **Activation point: Session 5 treasure spawning**, the first simulation-owned random mechanic. Standing rule: no session may cite "same seed reproduces the same hot-seat match" as evidence that seeding works — that assertion cannot fail today | `src\game\simulation.ts:178`, `docs\decisions\0008-simulation-randomness.md` | Session 5 | P2 |
-| DF-18 | ~~**A failed build leaves the previous release artifact in place, and the browser suites verify it.**~~ **CLOSED (Session 3).** Found while falsifying a Session 3 guard: `build:release` exited non-zero on a `TS6133`, `PirateGame.html` was never rewritten, and `verify:release` reported **21/21 PASS** against the stale file for code that did not compile. All three verifiers now share one provenance gate (`tools\release-provenance.mjs`): `build:release` stamps a SHA-256 fingerprint of every production input into the artifact, and each verifier recomputes it and **refuses to launch a browser** on a mismatch, missing stamp, malformed stamp, or version change. Content hashes, not mtimes, because timestamps do not survive ZIP extraction or `git checkout`. Shown failing on all three verifiers, including a re-run of the original failed-build scenario | `tools\release-provenance.mjs`, `tools\build-release.mjs`, all three `tools\verify-*.mjs` | Session 3 | P1 |
+| DF-20 | **Crow's Perch's summit does not do the job the arena is named for.** The catalogue describes it as *"climb exposed rigging for wave safety"*, but measurement in the shipped artifact shows the **side platform each crew spawns beside is already wave-safe** (body centre rests at y 375.1 against a crest of 406 — a 30.9 px margin), and the centre perch is **not reachable in one sling from either spawn** (best case 105.2 px short, measured through the game's own `previewSling`). So the summit is simultaneously unnecessary and hard to reach, which makes the arena's stated identity decorative rather than load-bearing. Not a fairness defect — both sides are affected identically (0 px difference on every mirror pair) — and not a correctness defect. It is a **design** finding, and fixing it means moving geometry, which is a product decision rather than a bug fix | `src\game\arenas.ts:90-95` (side platforms y 390, centre perch y 210), `src\config\tuning.ts:611` (`crestHeightPx: 258`) | Session 5 or a dedicated arena-tuning pass | P2 |
+| DF-21 | **Two Sisters' centre cover is not mirrored.** The crate stack at x=640 is **three high** (top y 319); its mirror at x=800 is **two high** (top y 353). Team 0's side of the contested centre therefore has cover 34 px taller. Every other prop on the arena mirrors exactly. **Pre-existing since Milestone 1** — Session 4 moved the arena into the catalogue byte-for-byte, so this is not a Session 4 regression. Whether it produces a real opening advantage is unmeasured; it needs a same-seed side-swap playtest, which has not been performed | `src\game\arenas.ts:45-49` | Unassigned — needs a playtest before it is worth acting on | P3 |
+| DF-19 | **`tests/predictor-parity.test.ts` does not sweep the new arenas.** It runs against the default Two Sisters (`:21-23`) and a synthetic parity arena (`:137-158`). Powder Run and Crow's Perch terrain *is* static and axis-aligned, so predictor parity should hold — but "should hold" is an argument, not a measurement, and predictor parity is a protected foundation that a session adding arenas is exactly the wrong moment to stop measuring. A parity sweep over `ARENA_IDS` would close it. Recorded rather than fixed: Session 4's remit was arena variety, and the review that found this classified it Moderate, not blocking. **Registered as a blocking prerequisite of Session 6**, whose difficulty conclusions all rest on the AI aiming through a predictor that agrees with the simulation on the arena being played | `tests\predictor-parity.test.ts:21`, `:137` | Session 6 (blocking prerequisite) | P2 |
+| DF-18 | ~~**A failed build leaves the previous release artifact in place, and the browser suites verify it.**~~ **CLOSED (Session 3, extended in Session 4).** Found while falsifying a Session 3 guard: `build:release` exited non-zero on a `TS6133`, `PirateGame.html` was never rewritten, and `verify:release` reported **21/21 PASS** against the stale file for code that did not compile. All **four** verifiers now share one provenance gate (`tools\release-provenance.mjs`): `build:release` stamps a SHA-256 fingerprint of every production input into the artifact, and each verifier recomputes it and **refuses to launch a browser** on a mismatch, missing stamp, malformed stamp, or version change. Content hashes, not mtimes, because timestamps do not survive ZIP extraction or `git checkout`. Shown failing on all three original verifiers, including a re-run of the failed-build scenario; Session 4 added `verify:arenas`, which had shipped without the gate | `tools\release-provenance.mjs`, `tools\build-release.mjs`, all four `tools\verify-*.mjs` | Session 3 | P1 |
 
 **Audit-hygiene item (not product code):** the Stage 0 gate does **not** validate the shipped predictor. `tools\stage0\harness.mjs` never imports `src\core\ballistics.ts`; it restates gravity constants locally (lines 20–21, 37) and integrates its own inline predicted trajectory (lines 445–461), so its parity figure compares the harness to itself. This is documented in `docs\decisions\0005-predictor-resting-contact.md` (lines 153–157) and superseded by `tests\predictor-parity.test.ts`, which imports the real `predictTrajectory`. **No session may quote the Stage 0 figure as predictor parity — cite the parity test.** — *Owner: all sessions, standing.*
 
@@ -309,6 +590,8 @@ DF-01 to DF-11 were discovered during the baseline, which changed no product cod
 Automation proves correctness; it cannot prove delight. Per the roadmap, run **at least three short observed playtests after Sessions 1–3**, ideally including someone who has not read the design document. Do not explain the controls unless the player is completely blocked.
 
 **Status: none conducted.** No playtest has been run at any point in Milestone 2. Session 1 raised this as **DF-16**: `verify:touch` proves a finger *can* complete a turn, and cannot prove that the onboarding coach's wording, timing or mimed pull-back teach anybody anything.
+
+**Sessions 1–4 have all merged without it.** Session 2's satisfaction ratings, and Session 4's AC1 and AC2, were each deferred by product decision rather than met. That is four sessions of accumulated subjective debt against a milestone whose stated purpose is "a game people understand quickly, enjoy moment to moment, and want to replay" — none of which automation can observe. A playtest sheet for the Session 4 arenas was prepared and not used; it remains valid if the decision is revisited.
 
 ### Observation record
 
