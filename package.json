@@ -7,6 +7,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
+    "build:web": "tsc --noEmit && node tools/build-web.mjs",
     "build:release": "tsc --noEmit && node tools/build-release.mjs",
     "preview": "vite preview",
     "test": "vitest run",
@@ -19,11 +20,15 @@
     "ai:bench:all": "vite-node tools/ai-bench.ts -- --arenas=all --strict",
     "ai:matrix": "vite-node tools/ai-matrix.ts",
     "predictor:matrix": "vite-node tools/predictor-matrix.ts",
+    "falsify:mobile": "node tools/falsify-mobile.mjs",
     "dynamite:report": "vite-node tools/dynamite-report.ts",
     "verify:release": "node tools/verify-release.mjs",
+    "verify:release:phone": "node tools/verify-release.mjs --viewport=844x390",
     "verify:arenas": "node tools/verify-arenas.mjs",
     "verify:touch": "node tools/verify-touch.mjs",
-    "verify:ai": "node tools/verify-ai.mjs"
+    "verify:web": "node tools/verify-web-build.mjs",
+    "verify:ai": "node tools/verify-ai.mjs",
+    "verify:ai:phone": "node tools/verify-ai.mjs --viewport=844x390"
   },
   "dependencies": {
     "phaser": "4.2.1"

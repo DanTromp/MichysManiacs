@@ -16,7 +16,8 @@
 import Phaser from 'phaser';
 import { TURN_RULE, UNIT, VIEW, WEAPONS, WEAPON_ORDER } from '../config/tuning';
 import { sfx } from '../audio/sfx';
-import { hex, inset, makeButton, PALETTE, panel, textStyle, title } from '../ui/kit';
+import { hex, fitSceneToSafeArea, inset, makeButton, PALETTE, panel, textStyle, title } from '../ui/kit';
+import { fitMetrics, insetsToLogical, readCssInsets } from '../ui/safeArea';
 import { ensurePlaceholderArt, TEX } from '../render/art';
 
 export class InstructionsScene extends Phaser.Scene {
@@ -54,6 +55,40 @@ export class InstructionsScene extends Phaser.Scene {
 
     this.input.keyboard?.on('keydown-ESC', () => this.scene.start('menu'));
     this.input.keyboard?.on('keydown-ENTER', () => this.scene.start('menu'));
+    this.bindSafeArea();
+  }
+
+  /**
+   * Keep the whole page inside the safe area — DF-15.
+   *
+   * Every offset on this screen is pinned to 960x540 and always was. Under `Scale.FIT`
+   * nothing runs off the logical stage, so nothing is clipped by the CANVAS; what a notch
+   * or a home indicator can still cover is the part of the canvas underneath it, and the
+   * Back button sits 36 px from the bottom edge, which is exactly where an iPhone's home
+   * indicator lives. Scaling the composition into the visible rectangle costs nothing when
+   * there are no insets and is the difference between a reachable button and one behind a
+   * system gesture area when there are.
+   */
+  private bindSafeArea(): void {
+    const apply = (): void => {
+      const metrics = fitMetrics(
+        this.scale.parentSize.width || this.scale.displaySize.width,
+        this.scale.parentSize.height || this.scale.displaySize.height,
+        VIEW.width,
+        VIEW.height
+      );
+      fitSceneToSafeArea(
+        this,
+        insetsToLogical(readCssInsets(window), metrics),
+        VIEW.width,
+        VIEW.height
+      );
+    };
+    apply();
+    this.scale.on(Phaser.Scale.Events.RESIZE, apply);
+    this.events.once(Phaser.Scenes.Events.SHUTDOWN, () =>
+      this.scale.off(Phaser.Scale.Events.RESIZE, apply)
+    );
   }
 
   /** A worked example of the one gesture the whole game is built on. */

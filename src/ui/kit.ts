@@ -31,6 +31,8 @@
 
 import Phaser from 'phaser';
 import { HUD } from '../config/tuning';
+import { pointerGate } from '../input/pointerGate';
+import { targetRadius, targetSize } from './hudLayout';
 
 export const PALETTE = {
   ink: '#f6e7c8',
@@ -171,6 +173,45 @@ export interface Button {
 }
 
 /**
+ * Make sure a scene releases the pointer gate when a gesture genuinely ends.
+ *
+ * WHY THIS EXISTS. A button claims the gate on `pointerdown`, and the obvious place to give
+ * it back is the button's own `pointerup`. That is not enough: Phaser only emits
+ * `GAMEOBJECT_POINTER_UP` while the pointer is still over the object, so a finger that
+ * presses a button, slides off it and lifts somewhere else never reaches it. In `ArenaScene`
+ * the scene-level handler covers that; in the menu and the instructions screen nothing did,
+ * so the gate would stay held for ever and every subsequent touch would be refused — the
+ * game would look frozen while running perfectly.
+ *
+ * The tempting shortcut is to release on `pointerout`, which the first version did. That is
+ * wrong for the opposite reason: `pointerout` does not mean the finger was lifted, only that
+ * it left the button. Releasing there hands ownership away while the owning finger is still
+ * down, so a second finger could then claim a different button or start an arena gesture —
+ * exactly the "owner until it lets go" rule the gate exists to enforce.
+ *
+ * So: the visual pressed state is cleared on `pointerout`, and OWNERSHIP is released only on
+ * a real `pointerup` / `pointerupoutside`, at the scene level, where both are guaranteed to
+ * arrive. Releasing a gate you do not own is a no-op, so this cannot take a gesture from
+ * anybody.
+ */
+const gateReleaseBound = new WeakSet<Phaser.Scene>();
+
+function ensurePointerRelease(scene: Phaser.Scene): void {
+  if (gateReleaseBound.has(scene)) return;
+  gateReleaseBound.add(scene);
+  const release = (p: Phaser.Input.Pointer): void => pointerGate.release(p?.id ?? -1);
+  scene.input.on('pointerup', release);
+  scene.input.on('pointerupoutside', release);
+  scene.events.once(Phaser.Scenes.Events.SHUTDOWN, () => {
+    // Phaser reuses scene instances across `scene.restart()` and `scene.start()`, and tears
+    // the input listeners down with the scene — so the registration has to be forgotten
+    // here or the rebuilt scene would never re-register it.
+    gateReleaseBound.delete(scene);
+    pointerGate.reset();
+  });
+}
+
+/**
  * A clickable plaque. Everything the player can do with the mouse goes through this or
  * `makeIconButton`, so hover, press, disabled and selected states behave identically
  * everywhere.
@@ -188,6 +229,13 @@ export function makeButton(
   const accent = opts.accent ?? PALETTE.gold;
   const pad = opts.hitPadding ?? HUD.hitPaddingPx;
   const labelY = opts.labelOffsetY ?? 0;
+  /**
+   * The clickable extent. `hitPaddingPx` on every side, and then grown further if that
+   * still leaves the short axis under the touch rule — see `targetSize`. A 104x36 pill is
+   * 120x52 with padding alone, which is 34.7 CSS px on a 360-tall phone; inflated it is
+   * 120x66, which is 44. The ART does not change, so nothing moves on screen.
+   */
+  const target = targetSize(w, h, pad);
 
   const container = scene.add.container(x, y);
   const content = scene.add.container(0, 0);
@@ -249,31 +297,38 @@ export function makeButton(
   };
   redraw();
 
-  container.setSize(w + pad * 2, h + pad * 2);
-  setHitArea(container, w + pad * 2, h + pad * 2);
+  container.setSize(target.width, target.height);
+  setHitArea(container, target.width, target.height);
+  ensurePointerRelease(scene);
 
   container.on('pointerover', () => {
     hovered = true;
     redraw();
   });
   container.on('pointerout', () => {
+    // Visual state only. Ownership is NOT released here — see `ensurePointerRelease`.
     hovered = false;
     pressed = false;
     redraw();
   });
   container.on(
     'pointerdown',
-    (_p: Phaser.Input.Pointer, _x: number, _y: number, event: Phaser.Types.Input.EventData) => {
+    (p: Phaser.Input.Pointer, _x: number, _y: number, event: Phaser.Types.Input.EventData) => {
+      // A second finger while another pointer owns the interface is ignored outright —
+      // not swallowed, not queued. See `src/input/pointerGate.ts`.
+      if (pointerGate.isForeign(p.id)) return;
       // Stop the click also reaching the arena underneath and starting a slingshot drag.
       event?.stopPropagation?.();
       if (!enabled) return;
+      pointerGate.claim(p.id);
       pressed = true;
       redraw();
     }
   );
   container.on(
     'pointerup',
-    (_p: Phaser.Input.Pointer, _x: number, _y: number, event: Phaser.Types.Input.EventData) => {
+    (p: Phaser.Input.Pointer, _x: number, _y: number, event: Phaser.Types.Input.EventData) => {
+      if (pointerGate.isForeign(p.id)) return;
       const wasPressed = pressed;
       // Only swallow the release this button actually CLAIMED.
       //
@@ -287,6 +342,7 @@ export function makeButton(
       // a corner case.
       if (wasPressed) event?.stopPropagation?.();
       pressed = false;
+      pointerGate.release(p.id);
       redraw();
       // Fire on release over the button, so a mis-press can be slid off and cancelled.
       // `wasPressed` is what makes that safe: a release over a button that never received
@@ -339,11 +395,18 @@ export function makeIconButton(
   y: number,
   texture: string,
   onClick: () => void,
-  opts: { radius?: number; accent?: number; tooltip?: string } = {}
+  opts: { radius?: number; accent?: number; tooltip?: string; hitPadding?: number } = {}
 ): IconButton {
   const r = opts.radius ?? HUD.iconButton.radius;
   const accent = opts.accent ?? PALETTE.gold;
-  const pad = HUD.hitPaddingPx;
+  const pad = opts.hitPadding ?? HUD.hitPaddingPx;
+  /**
+   * The clickable radius, inflated to the touch rule. This is the control the rule bit
+   * hardest: at radius 17 plus 8 of padding the target was 50 logical px across, which is
+   * 33.3 CSS px on a 360-tall phone — three quarters of the minimum, on the two buttons
+   * that mute the game and open the pause menu.
+   */
+  const hitR = targetRadius(r, pad);
 
   const container = scene.add.container(x, y);
   const content = scene.add.container(0, 0);
@@ -382,40 +445,46 @@ export function makeIconButton(
   };
   redraw();
 
-  const size = (r + pad) * 2;
+  const size = hitR * 2;
   container.setSize(size, size);
   // Same origin-adjusted local space as `setHitArea`: the circle's centre sits at the
   // middle of the container's size, not at its position.
   container.setInteractive(
-    new Phaser.Geom.Circle(r + pad, r + pad, r + pad),
+    new Phaser.Geom.Circle(hitR, hitR, hitR),
     Phaser.Geom.Circle.Contains
   );
   setHandCursor(container);
+  ensurePointerRelease(scene);
   container.on('pointerover', () => {
     hovered = true;
     redraw();
   });
   container.on('pointerout', () => {
+    // Visual state only. Ownership is NOT released here — see `ensurePointerRelease`.
     hovered = false;
     pressed = false;
     redraw();
   });
   container.on(
     'pointerdown',
-    (_p: Phaser.Input.Pointer, _x: number, _y: number, event: Phaser.Types.Input.EventData) => {
+    (p: Phaser.Input.Pointer, _x: number, _y: number, event: Phaser.Types.Input.EventData) => {
+      if (pointerGate.isForeign(p.id)) return;
       event?.stopPropagation?.();
       if (!enabled) return;
+      pointerGate.claim(p.id);
       pressed = true;
       redraw();
     }
   );
   container.on(
     'pointerup',
-    (_p: Phaser.Input.Pointer, _x: number, _y: number, event: Phaser.Types.Input.EventData) => {
+    (p: Phaser.Input.Pointer, _x: number, _y: number, event: Phaser.Types.Input.EventData) => {
+      if (pointerGate.isForeign(p.id)) return;
       const wasPressed = pressed;
       // Only swallow the release this button claimed — see `makeButton` for why.
       if (wasPressed) event?.stopPropagation?.();
       pressed = false;
+      pointerGate.release(p.id);
       redraw();
       if (enabled && wasPressed) onClick();
     }
@@ -478,6 +547,37 @@ export function makePortrait(
 
   c.add([g, sprite, ring]);
   return c;
+}
+
+/**
+ * Fit a whole-stage composition inside the safe area.
+ *
+ * The menu and the instructions screen are static 960x540 compositions with no play field
+ * to protect, so the honest response to a notch is to shrink the whole picture into the
+ * rectangle that is actually visible rather than to move eleven elements individually. The
+ * camera viewport is set to the safe box and the zoom is whatever makes 960x540 fit inside
+ * it — which is 1 and a no-op on every device with no insets, i.e. all of them on desktop.
+ *
+ * The ARENA does not use this. There the play field wants every pixel of canvas, and it is
+ * only the HUD that has to move; `src/ui/hudLayout.ts` insets the controls and leaves the
+ * arena alone.
+ *
+ * Returns the zoom applied, so a caller can report it.
+ */
+export function fitSceneToSafeArea(
+  scene: Phaser.Scene,
+  insets: { top: number; right: number; bottom: number; left: number },
+  stageWidth: number,
+  stageHeight: number
+): number {
+  const width = Math.max(1, stageWidth - insets.left - insets.right);
+  const height = Math.max(1, stageHeight - insets.top - insets.bottom);
+  const cam = scene.cameras.main;
+  cam.setViewport(insets.left, insets.top, width, height);
+  const zoom = Math.min(width / stageWidth, height / stageHeight);
+  cam.setZoom(zoom);
+  cam.centerOn(stageWidth / 2, stageHeight / 2);
+  return zoom;
 }
 
 /** A horizontal rule with a diamond in the middle, for section breaks. */

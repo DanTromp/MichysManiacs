@@ -14,10 +14,12 @@ jobs:
   build:
     name: typecheck / test / release build / play it in a browser, alone and two-up
     runs-on: ubuntu-latest
-    # The two browser smoke tests play whole matches at the game's real 1/60 timestep, so
-    # most of this job is physics settling in real time. Bounded so a hung browser cannot
-    # sit here for hours.
-    timeout-minutes: 55
+    # The browser smoke tests play whole matches at the game's real 1/60 timestep, so most
+    # of this job is physics settling in real time. Session 7 added a third touch viewport,
+    # a phone-landscape run of the mouse and AI suites, and the bundled web target at seven
+    # viewports, so the ceiling went up with it. Bounded so a hung browser cannot sit here
+    # for hours.
+    timeout-minutes: 80
 
     steps:
       - uses: actions/checkout@v4
@@ -66,20 +68,42 @@ jobs:
       - name: Play the release from file:// in a real browser
         run: npm run verify:release
 
+      # DF-14: the mouse suite ran at 1200x760 and nothing else, so the full five-weapon
+      # match had never been played at a phone shape. Run twice rather than looped inside
+      # the verifier, so the desktop run stays comparable with every previous session's
+      # measured figures.
+      - name: Play the release at a phone-landscape viewport
+        run: npm run verify:release:phone
+
       # Arena selection, rematch and Random rotation, driven through the real menu and
       # game-over buttons. It shares the build-provenance gate with the other three, so a
       # stale artifact stops it before a browser is launched.
       - name: Check arena selection, rematch and rotation in a real browser
         run: npm run verify:arenas
 
-      # The same artifact, driven by a FINGER, at a desktop viewport and at a
-      # phone-landscape one. Nothing in this project dispatched a touch event before
-      # Milestone 2 Session 1, and no suite ran below 1200x760 -- so "it works on a phone"
-      # was an unmeasured claim rather than a weak one. This also covers the four ways a
-      # browser interrupts a drag: touchcancel, a release off-canvas, losing focus, and
-      # the tab being hidden. None of them may cost the player a move, a shot or ammo.
-      - name: Play the release with touch, at desktop and phone-landscape sizes
+      # The same artifact, driven by a FINGER, at three viewports: desktop, iPhone
+      # landscape, and 640x360 -- the smallest landscape shape the game claims to support
+      # and the one the 44 CSS px touch-target rule is calibrated against. Nothing in this
+      # project dispatched a touch event before Milestone 2 Session 1, and no suite ran
+      # below 1200x760, so "it works on a phone" was an unmeasured claim rather than a weak
+      # one. It also covers the four ways a browser interrupts a drag -- touchcancel, a
+      # release off-canvas, losing focus, the tab being hidden -- none of which may cost the
+      # player a move, a shot or ammo; and, since Session 7, multi-touch rejection, rapid
+      # re-touch, safe-area insets, backgrounding, scene restart and reduced motion.
+      - name: Play the release with touch, at three viewports
         run: npm run verify:touch
+
+      # THE SECOND BUILD TARGET. `npm run build` has always emitted ordinary bundled assets
+      # into dist/, and until Session 7 nothing in CI built them and no verifier loaded
+      # them -- a target in the sense that a command existed, not in the sense that anyone
+      # would notice if it broke. This builds it, checks its shape, serves it over HTTP and
+      # boots it at seven landscape viewports. It is the artifact a native wrapper would
+      # eventually load; no wrapper, packaging or signing is added by it.
+      - name: Build the bundled web target
+        run: npm run build:web
+
+      - name: Boot the bundled web target in a real browser at seven viewports
+        run: npm run verify:web
 
       # And the same artifact, against the computer, at every difficulty. This is the only
       # thing that covers the AI as the player meets it: the menu that selects it, the
@@ -91,12 +115,21 @@ jobs:
           AI_PACE: '14'
           AI_MAX_TURNS: '40'
 
+      # DF-14 again: the computer had never been played at a phone shape either.
+      - name: Play against the computer at a phone-landscape viewport
+        run: npm run verify:ai:phone
+        env:
+          AI_PACE: '14'
+          AI_MAX_TURNS: '40'
+
       - name: Upload the smoke-test screenshots
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: release-shots
-          path: release/shots/
+          path: |
+            release/shots/
+            dist/shots/
           if-no-files-found: warn
 
       - name: Upload the release artifact

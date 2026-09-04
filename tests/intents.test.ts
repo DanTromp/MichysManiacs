@@ -15,7 +15,7 @@ import { describe, expect, it, beforeEach } from 'vitest';
 import { Simulation } from '../src/game/simulation';
 import { PlayerIntents, type IntentHost, type PointerAt } from '../src/input/intents';
 import { createRng } from '../src/core/rng';
-import { INPUT, UNIT } from '../src/config/tuning';
+import { INPUT, TAP_SELECT_PADDING_PX, UNIT } from '../src/config/tuning';
 import { Matter } from './helpers/matter';
 
 /** A host that records rather than acts. `locked` is flipped by the tests that need it. */
@@ -157,7 +157,7 @@ describe('the player-intent boundary', () => {
       const mate = sim.units(team).find((u) => u.id !== sim.turn.activeUnitId)!;
       const before = sim.turn.activeUnitId;
       // Comfortably beyond the padded box, and by a stated distance.
-      const dx = UNIT.width / 2 + INPUT.tapSelectPaddingPx + 8;
+      const dx = UNIT.width / 2 + TAP_SELECT_PADDING_PX + 8;
       const p = { x: mate.body.position.x + dx, y: mate.body.position.y };
 
       intents.beginAim(at(p.x, p.y));

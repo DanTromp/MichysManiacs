@@ -136,9 +136,13 @@ Every session must run all of these and paste the results into its PR. A command
 | `npm run feel` | Tuning-derived feel figures unchanged (or changed deliberately) | exit 0 |
 | `npm run ai:bench` | AI is side-neutral, no stalls or forfeit spikes | exit 0, 12 matches per pairing |
 | `npm run build:release` | The single-file offline release still builds | exit 0, 1.42 MB |
+| `npm run build:web` | The bundled web target for a later native wrapper still builds | Added in Session 7; 2 files, 1.47 MB |
 | `npm run verify:release` | Real browser, real mouse, real `file://` — 16 checks | PASS |
-| `npm run verify:touch` | Real browser, real **touch**, at a desktop **and** a phone-landscape viewport — 37 checks each. Also the four ways a browser interrupts a drag | Added in Session 1; PASS, 74 checks |
+| `npm run verify:release:phone` | The same, at phone landscape (844×390) | Added in Session 7 (DF-14); PASS |
+| `npm run verify:touch` | Real browser, real **touch**, at a desktop viewport, a phone-landscape one, and the smallest supported shape (640×360). Also the four ways a browser interrupts a drag, multi-touch rejection, rapid re-touch, safe areas, backgrounding, scene restart and reduced motion | Added in Session 1; **PASS, 232 checks across 3 viewports** |
+| `npm run verify:web` | The bundled `dist/` target, served over HTTP, booted and tapped at 7 landscape viewports | Added in Session 7; PASS, 84 checks |
 | `npm run verify:ai` | Real browser vs the computer at all 3 difficulties — 5 checks | PASS |
+| `npm run verify:ai:phone` | The same, at phone landscape | Added in Session 7 (DF-14); PASS |
 
 Additional rules:
 

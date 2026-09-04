@@ -19,6 +19,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import fs from 'node:fs/promises';
 import { requireCurrentArtifact } from './release-provenance.mjs';
+import { describeViewport, isPhoneShaped, resolveViewport } from './viewport.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const file = path.join(repoRoot, 'release', 'PirateGame.html');
@@ -29,6 +30,9 @@ await fs.mkdir(shotDir, { recursive: true });
 // Fail closed before spending anything on a browser: if the artifact was not built from
 // these sources, nothing observed below would mean what it appears to mean (DF-18).
 await requireCurrentArtifact(repoRoot, file);
+
+/** DF-14: was 1200x760 and nothing else. See tools/viewport.mjs. */
+const VIEWPORT = resolveViewport();
 
 let browser;
 for (const channel of ['msedge', 'chrome', undefined]) {
@@ -42,7 +46,11 @@ for (const channel of ['msedge', 'chrome', undefined]) {
 }
 if (!browser) throw new Error('no usable browser found (tried msedge, chrome, bundled chromium)');
 
-const page = await browser.newPage({ viewport: { width: 1200, height: 760 } });
+const page = await browser.newPage({
+  viewport: { width: VIEWPORT.width, height: VIEWPORT.height },
+  hasTouch: isPhoneShaped(VIEWPORT),
+});
+console.log(`  viewport: ${describeViewport(VIEWPORT)}`);
 
 const errors = [];
 page.on('pageerror', (e) => errors.push(`pageerror: ${e.message}`));
@@ -56,7 +64,17 @@ console.log(`opening ${url}`);
 await page.goto(url);
 await page.waitForTimeout(2200);
 
-const shot = (name) => page.screenshot({ path: path.join(shotDir, `${name}.png`) });
+/**
+ * Screenshots are namespaced by VIEWPORT.
+ *
+ * CI runs this verifier twice — once at the desktop size and once at phone landscape —
+ * and the two runs used to write the same `release/shots/<name>.png` paths. The phone run
+ * goes second, so it silently overwrote every desktop screenshot before the artifact
+ * upload, and the desktop evidence the PR claimed to have was gone by the time anyone
+ * looked. Both runs now keep their own frames.
+ */
+const shot = (name) =>
+  page.screenshot({ path: path.join(shotDir, `${name}-${VIEWPORT.name}.png`) });
 
 // --- boot -------------------------------------------------------------------------
 const protocol = await page.evaluate(() => String(location.protocol));
@@ -76,6 +94,60 @@ async function toPage(vx, vy) {
 async function clickView(vx, vy) {
   const p = await toPage(vx, vy);
   await page.mouse.click(p.x, p.y);
+}
+
+/**
+ * Find a button by its LABEL rather than by a coordinate, and click it.
+ *
+ * Every menu and overlay click in this file used to be a literal pair of numbers, which is
+ * fine until a layout moves — and Session 7 moved every row in the menu and every row in
+ * the pause overlay to get the touch targets above 44 CSS px. A stale coordinate lands on
+ * empty canvas and the verifier reports that the game is broken, which is a false failure,
+ * and this project treats those as exactly as dangerous as a false pass.
+ *
+ * The label lives two containers down: `makeButton` wraps its graphics and text in a
+ * `content` container so hover and press motion can move them without dragging the hit area
+ * around underneath the cursor.
+ *
+ * Throws if the label is not on screen. A click that silently hits nothing is the failure
+ * mode this replaces.
+ */
+async function findLabel(scene, label) {
+  const found = await page.evaluate(
+    ([sceneKey, wanted]) => {
+      const target = window.__game.scene.getScene(sceneKey);
+      if (!target) return null;
+      const hasLabel = (obj, text) => {
+        if (!obj) return false;
+        if (obj.text === text) return true;
+        return Array.isArray(obj.list) && obj.list.some((child) => hasLabel(child, text));
+      };
+      const search = (list) => {
+        for (const child of list) {
+          if (child.type !== 'Container') continue;
+          if (child.input && hasLabel(child, wanted)) {
+            const matrix = child.getWorldTransformMatrix();
+            return { x: matrix.tx, y: matrix.ty };
+          }
+          if (Array.isArray(child.list)) {
+            const nested = search(child.list);
+            if (nested) return nested;
+          }
+        }
+        return null;
+      };
+      return search(target.children.list);
+    },
+    [scene, label]
+  );
+  if (!found) throw new Error(`no clickable button labelled "${label}" in scene "${scene}"`);
+  return found;
+}
+
+async function clickLabel(scene, label) {
+  const at = await findLabel(scene, label);
+  await clickView(at.x, at.y);
+  return at;
 }
 
 const sceneKey = () =>
@@ -137,18 +209,27 @@ console.log(`  scene after boot: ${await sceneKey()}`);
 await shot('01-menu');
 
 // --- instructions -----------------------------------------------------------------
-await clickView(480, 386); // "How to play"
+await clickLabel('menu', 'How to play');
 await page.waitForTimeout(700);
 const onInstructions = (await sceneKey()).includes('instructions');
 console.log(`  instructions screen reachable: ${onInstructions}`);
 await shot('02-instructions');
-await clickView(480, 504); // "Back to the menu"
+await clickLabel('instructions', 'Back to the menu');
 await page.waitForTimeout(600);
 
 // --- sound controls ---------------------------------------------------------------
-await clickView(386, 432); // mute toggle
+//
+// The menu's volume pair moved to the pause screen's Settings panel in Session 7 — at
+// 36x28 they were 29.3 CSS px on a 360-tall phone, two thirds of the touch rule, and
+// keeping them cost a row the five real choices needed. What is left here is the mute
+// icon, which is also the AudioContext unlock gesture.
+const soundIcon = await page.evaluate(() => {
+  const scene = window.__game.scene.getScene('menu');
+  return { x: scene.soundButton.container.x, y: scene.soundButton.container.y };
+});
+await clickView(soundIcon.x, soundIcon.y); // mute
 await page.waitForTimeout(200);
-await clickView(386, 432); // back on
+await clickView(soundIcon.x, soundIcon.y); // back on
 await page.waitForTimeout(200);
 const audioUnlocked = await page.evaluate(() => {
   const s = window.__game.scene.getScene('menu');
@@ -160,10 +241,10 @@ const audioUnlocked = await page.evaluate(() => {
 // so it has to be the mode where both crews are players; the menu now defaults to
 // vs Computer, and letting the AI take blue's turns here would mean the test and the AI
 // were fighting over the same turn. The computer is covered by tools/verify-ai.mjs.
-await clickView(480 + 236 / 2 + 6, 146); // "Hot seat"
+await clickLabel('menu', 'Hot seat');
 await page.waitForTimeout(300);
 await shot('01b-menu-hotseat');
-await clickView(480, 336); // "Play"
+await clickLabel('menu', 'Play');
 await page.waitForTimeout(1800);
 const inArena = (await sceneKey()).includes('arena');
 console.log(`  entered the arena: ${inArena}`);
@@ -235,7 +316,7 @@ const beforeRestartClick = await page.evaluate(() => {
   const scene = window.__game.scene.getScene('arena');
   return { turnNumber: scene.sim.turn.turnNumber, frame: scene.sim.frameCount };
 });
-await clickView(480, 243); // Restart match
+await clickLabel('arena', 'Restart match');
 await overlayReady('confirmRestart');
 const restartGuarded = await page.evaluate((before) => {
   const scene = window.__game.scene.getScene('arena');
@@ -245,7 +326,7 @@ const restartGuarded = await page.evaluate((before) => {
     scene.sim.frameCount === before.frame
   );
 }, beforeRestartClick);
-await clickView(480, 350); // No, go back
+await clickLabel('arena', 'No, go back');
 await overlayReady('pause');
 await page.keyboard.press('Escape');
 await waitFor(
@@ -753,7 +834,9 @@ console.log(
     medianDeadTime === null ? 'n/a' : `${medianDeadTime.toFixed(0)}ms`
   }, samples=${sortedDeadTimes.map((n) => n.toFixed(0)).join('/')}`
 );
-await clickView(480 - 92, 270 + 150 - 250 / 2 + 0); // approximate; keyboard is the sure path
+// The rematch is driven by the keyboard. The victory screen's buttons are laid out
+// relative to the panel and the click below was already documented as approximate; `r` is
+// the sure path and both routes reach the same intent.
 await page.keyboard.press('r');
 await page.waitForTimeout(1800);
 const restart = await page.evaluate(() => {
@@ -946,7 +1029,7 @@ const beforeMenuClick = await page.evaluate(() => ({
 }));
 await page.keyboard.press('Escape');
 await overlayReady('pause');
-await clickView(480, 355); // Main menu in pause overlay
+await clickLabel('arena', 'Main menu');
 await overlayReady('confirmMenu');
 const menuExitGuarded = await page.evaluate((before) => {
   const scene = window.__game.scene.getScene('arena');
@@ -957,7 +1040,7 @@ const menuExitGuarded = await page.evaluate((before) => {
     scene.sim.turn.turnNumber === before.turnNumber
   );
 }, beforeMenuClick);
-await clickView(480, 290); // Yes, abandon
+await clickLabel('arena', 'Yes, abandon');
 await waitFor('the menu scene to take over', () =>
   window.__game.scene
     .getScenes(true)
@@ -990,9 +1073,9 @@ async function bootIntoArena(query) {
     20000
   );
   await settleFrames();
-  await clickView(480 + 236 / 2 + 6, 194); // Hot seat
+  await clickLabel('menu', 'Hot seat');
   await settleFrames();
-  await clickView(480, 318); // Play
+  await clickLabel('menu', 'Play');
   await waitFor(
     `the arena after booting ${query || '(no query)'}`,
     () => {

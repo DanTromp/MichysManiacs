@@ -7,10 +7,12 @@
  * page origin is `null`. Procedural audio has nothing to fetch and nothing to inline.
  *
  * Browsers also refuse to start an AudioContext without a user gesture, so nothing here
- * makes a sound until `unlock()` is called — which the menu's Play button does.
+ * makes a sound until `unlock()` is called — which the menu's Play button does. A context
+ * that the browser SUSPENDS when the app is backgrounded is a different problem, and it is
+ * `resume()`'s (DF-09).
  */
 
-import { AUDIO } from '../config/tuning';
+import { settings } from '../config/settings';
 
 export type SfxName =
   | 'throw'
@@ -36,18 +38,26 @@ export class Sfx {
   private ctx: AudioContext | null = null;
   private master: GainNode | null = null;
   private noise: AudioBuffer | null = null;
-  private _volume: number = AUDIO.defaultVolume;
-  private _muted: boolean = AUDIO.startMuted;
 
+  /**
+   * Volume and mute live in `settings`, not here, so they survive a reload wherever
+   * storage works and fall back to memory on `file://` (DF-10). This class keeps no copy:
+   * two sources of truth for "is the sound off" is how a mute button ends up disagreeing
+   * with the mute state.
+   */
   get volume(): number {
-    return this._volume;
+    return settings.volume;
   }
   get muted(): boolean {
-    return this._muted;
+    return settings.muted;
   }
   /** True once a user gesture has let the AudioContext start. */
   get ready(): boolean {
     return this.ctx !== null && this.ctx.state === 'running';
+  }
+  /** For diagnostics and for the browser suite: `null` until the context exists. */
+  get contextState(): AudioContextState | null {
+    return this.ctx ? this.ctx.state : null;
   }
 
   /** Must be called from inside a user-gesture handler. Safe to call repeatedly. */
@@ -70,21 +80,66 @@ export class Sfx {
     this.applyGain();
   }
 
+  /**
+   * Bring the context back after the tab or the app was in the background — DF-09.
+   *
+   * The browser suspends an AudioContext when the page is hidden and does NOT resume it
+   * when the page comes back; that is the platform's job to start and the application's
+   * job to finish. Until now the only `resume()` in the codebase was inside `unlock()`,
+   * which only the MENU's buttons call — so a player who backgrounded the app mid-match
+   * and came back got a silent game with no error anywhere, and the only cure was to quit
+   * to the menu and press something. On a phone, backgrounding mid-match is not an edge
+   * case; it is what a phone is.
+   *
+   * Unlike `unlock()` this never CREATES a context. Construction still requires a user
+   * gesture, and calling it from a `visibilitychange` handler would either be refused or
+   * produce a permanently suspended context that then looks ready.
+   *
+   * ASYNCHRONOUS, and awaited by its caller where the answer matters. `resume()` reports
+   * failure through its returned PROMISE, so the first version of this — `void
+   * this.ctx.resume?.()` inside a `try` — could not catch the normal rejection path at
+   * all: it produced an unhandled rejection and returned `true` before the context was
+   * running. The state is re-read after the await, so the boolean means "audio is running
+   * now" rather than "nothing threw synchronously".
+   */
+  async resume(): Promise<boolean> {
+    const ctx = this.ctx;
+    if (!ctx) return false;
+    if (ctx.state === 'running') return true;
+    try {
+      await ctx.resume?.();
+    } catch {
+      return false;
+    }
+    // Read through a widened alias. The compiler narrowed `state` to "not running" at the
+    // early return above and carries that narrowing across the `await`, which is exactly
+    // the assumption this line exists to disprove — the whole point is that the state may
+    // have changed while we were suspended in it.
+    const state = (ctx as { state: AudioContextState }).state;
+    if (state !== 'running') return false;
+    this.applyGain();
+    return true;
+  }
+
   setVolume(v: number): void {
-    this._volume = Math.min(1, Math.max(0, v));
-    if (this._volume > 0) this._muted = false;
+    settings.update({ volume: Math.min(1, Math.max(0, v)) });
     this.applyGain();
   }
 
   toggleMute(): boolean {
-    this._muted = !this._muted;
+    const muted = !settings.muted;
+    settings.update({ muted });
     this.applyGain();
-    return this._muted;
+    return muted;
   }
 
   private applyGain(): void {
     if (!this.master || !this.ctx) return;
-    this.master.gain.setTargetAtTime(this._muted ? 0 : this._volume, this.ctx.currentTime, 0.01);
+    this.master.gain.setTargetAtTime(
+      settings.muted ? 0 : settings.volume,
+      this.ctx.currentTime,
+      0.01
+    );
   }
 
   /** One second of white noise, reused by every percussive effect. */
@@ -156,7 +211,13 @@ export class Sfx {
    * onto it, so a barrel chain sounds bigger than a cherry bomb without a second asset.
    */
   play(name: SfxName, intensity = 1): void {
-    if (!this.ctx || this._muted) return;
+    if (!this.ctx || settings.muted) return;
+    // A suspended context has a FROZEN `currentTime`, so every oscillator scheduled
+    // against it is queued at the same instant and fires as one blare when the context
+    // resumes. Dropping the effect is the correct behaviour for a game that was not on
+    // screen when it happened, and it is what stops a backgrounded match coming back as
+    // a wall of noise.
+    if (this.ctx.state !== 'running') return;
     const i = Math.min(2, Math.max(0.25, intensity));
 
     switch (name) {
