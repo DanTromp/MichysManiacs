@@ -17,13 +17,20 @@ npm install
 npm run dev            # http://localhost:5173
 ```
 
-Or build the thing you can actually give someone:
+Or build one of the two things you can actually give someone:
 
 ```
-npm run build:release  # -> release/PirateGame.html   (1.38 MB, no server needed)
+npm run build:release  # -> release/PirateGame.html   (1.48 MB, one file, no server needed)
+npm run build:web      # -> dist/                     (ordinary bundled assets, needs serving)
 ```
 
-Copy `PirateGame.html` anywhere and double-click it.
+Copy `PirateGame.html` anywhere and double-click it. That is the supported desktop
+release, and it is one file on purpose: opened from `file://` there is nothing to fetch.
+
+`dist/` is the same game as an ordinary ES-module bundle with relative paths — the shape a
+native mobile wrapper would eventually load. It needs to be *served*, because a module
+script is CORS-blocked at a `null` origin; that is exactly why the single-file build
+exists. **No wrapper, packaging or signing lives in this repository.**
 
 ### Two ways to play
 
@@ -156,12 +163,17 @@ so the whole game logic runs headlessly under vitest.
 | `npm run spike` | re-run the physics gate and print the measured numbers |
 | `npm run feel` | measure the slingshot curve AND every weapon: carry, bounces, shove, chains |
 | `npm run ai:bench` | play whole matches at every difficulty pairing and report who wins |
-| `npm run build:release` | build and validate `release/PirateGame.html` |
+| `npm run build:release` | build and validate `release/PirateGame.html` — the single-file desktop release |
+| `npm run build:web` | build and validate `dist/` — ordinary bundled assets, for a later native wrapper |
 | `npm run verify:release` | open the built file from `file://` in a real browser and play a whole hot-seat match |
-| `npm run verify:touch` | the same file, driven by a **finger**, at a desktop viewport and a phone-landscape one |
+| `npm run verify:release:phone` | the same, at a phone-landscape viewport (844×390) |
+| `npm run verify:touch` | the same file, driven by a **finger**, at three viewports: desktop, 844×390, and 640×360 |
+| `npm run verify:web` | serve `dist/` over HTTP and boot it at seven landscape viewports |
 | `npm run verify:ai` | the same, but against the computer at all three difficulties |
+| `npm run verify:ai:phone` | the same, at a phone-landscape viewport |
+| `npm run falsify:mobile` | mutate the mobile guards one at a time and check each one notices |
 
-The three `verify:` scripts are the only things in the project that exercise **input** —
+The `verify:` scripts are the only things in the project that exercise **input** —
 hit areas, drag release, the turn rules as the player actually drives them, and the lock
 that stops you acting during the computer's turn. `npm test` runs the simulation headlessly
 and never renders anything, so it cannot see those defects: both of the input bugs found in
@@ -173,6 +185,7 @@ devDependency for that reason; `npm ci` is enough to run them locally:
 npx playwright install chromium   # once
 npm run verify:release
 npm run verify:touch
+npm run verify:web
 npm run verify:ai
 ```
 
@@ -184,6 +197,18 @@ the four ways a browser really does (a cancelled touch, a release off-canvas, lo
 focus, the tab being hidden) and checks that none of them costs a move, a shot or a piece
 of ammunition. `TOUCH_OFF=1` disables touch emulation, which is how the suite is shown to
 depend on touch actually being delivered.
+
+It additionally dispatches **two simultaneous touch points** and requires the second to be
+ignored without disturbing the first, measures every HUD hit area in **CSS pixels** at each
+viewport against a 44 px rule, and checks that backgrounding the app pauses the match
+without spending anything. The smallest viewport, 640×360, is the shape the whole
+touch-target rule is calibrated against: `Phaser.Scale.FIT` scales the 960×540 stage by
+0.6667 there, so a control needs 66 *logical* pixels to be 44 *CSS* pixels under a thumb.
+Confusing those two units is how a "90×58 button" turns out to be 65×42.
+
+**Nothing here has run on a physical phone.** Device emulation reproduces CSS pixels,
+device pixel ratio and touch events; it reproduces nothing about GPU fill rate or thermal
+behaviour.
 
 `npm run ai:bench` is the AI's measurement bench. It drives the *same* `AiDriver` the game
 does, with the pauses skipped, so what it reports is what ships. Over 12 matches per pairing,
