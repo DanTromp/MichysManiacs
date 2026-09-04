@@ -1,8 +1,25 @@
 # Milestone 2 — Status
 
+**Milestone status: COMPLETE — NOT READY.**
 **Last updated:** 4 September 2026
 **Baseline commit:** `feebe57` (= `origin/main` at the time of the baseline; the planning docs landed as `fdf5c39`)
 **Companion documents:** [`MILESTONE-2-EXECUTION-CONTRACT.md`](./MILESTONE-2-EXECUTION-CONTRACT.md) · [`MILESTONE-2-BASELINE.md`](./MILESTONE-2-BASELINE.md)
+
+All seven sessions are Complete. The milestone is **not Ready**, and the distinction is deliberate:
+
+- **DF-28 is blocked.** No physical mobile device has ever run this game. Chromium
+  emulation cannot establish physical-device performance, thermal behaviour, memory
+  pressure, real browser-chrome behaviour, or genuine touch feel. Session 7's eleventh
+  gate criterion is recorded as **Blocked — not Passed, and not Failed.**
+- **No structured human playtest was performed anywhere in Milestone 2.** DF-16 was closed
+  by explicit product-owner authority, not by measurement.
+- **First-time human comprehension remains unvalidated.** The automated interaction path is
+  proven; that is a different claim.
+- **Powder Run carries a measured 32.5-point mirror-side bias**, and arena, AI, predictor
+  and subjective gameplay questions remain deferred (DF-20, DF-25, DF-26, DF-29 – DF-31).
+
+**Physical-device playtesting is the next separate activity required to move Milestone 2
+from Not Ready to Ready.** Nothing in the codebase blocks it.
 
 This is the living tracker for Milestone 2. **Each session updates its own row and appends to the Decision Log and Deferred Findings before opening its PR.**
 
@@ -95,8 +112,10 @@ Status values: **Pending** · **In progress** · **Blocked** · **In review** ·
 
 **Player outcome:** A first-time player can start a match and complete a valid move-and-attack turn without reading the instructions page or using a keyboard.
 
+> **Evidence boundary on that outcome, recorded 4 September 2026.** **Automated interaction path proven; first-time human comprehension remains unvalidated.** `verify:touch` proves the interaction path *functions* — a whole turn completed by finger alone, at three viewports, with zero keyboard events. It does not prove that a new human player *understands* the controls without guidance, because the instrument already knows which pixel to touch. Nothing in this milestone has measured comprehension.
+
 **Acceptance criteria**
-- [x] A new player can complete the first turn using pointer/touch only. — `verify:touch` plays a whole turn (tap a mate → touch drag to sling → tap Cherry Bomb → touch drag to throw) with zero keyboard events, at both viewports.
+- [x] A new player can complete the first turn using pointer/touch only. — **The interaction path is proven, not the comprehension.** `verify:touch` plays a whole turn (tap a mate → touch drag to sling → tap Cherry Bomb → touch drag to throw) with zero keyboard events, now at three viewports. It demonstrates the path is reachable and costs nothing; it cannot demonstrate that an unguided human finds it.
 - [x] Every essential keyboard action has an on-screen equivalent. — Tab → tap the mate; Space → the Cancel pill and tapping the armed weapon again; Enter → End turn; Escape → Cancel then the Menu icon; 1–5 → the weapon bar; M → the sound icon; R → Rematch. The hint line now reads "shortcuts:", because that is what they are.
 - [x] Selected unit, available move, selected weapon, and attack consequence are visible without reading a paragraph. — the two-step action rail (`1 MOVE (optional) → 2 ATTACK`, available/active/spent) replaced the "…move: ready" sentence.
 - [x] Cancelling never spends movement, ammo, or the turn. — asserted at both viewports for all four interruption paths, and again headlessly in `tests/intents.test.ts`.
@@ -130,7 +149,7 @@ The scope-lock rule says a discovered defect goes in Deferred Findings, not in t
 - [ ] Direct hit, splash hit, shove, crate break, barrel chain, wave hit, landing and drowning are distinguishable **with sound off and with sound on**.
 - [ ] The camera shows the important consequence and never strands the player away from the next active pirate.
 - [ ] Effects remain smooth during the largest legal barrel chain.
-- [ ] Deterministic simulation tests and feel-bench numbers remain unchanged.
+- [x] Deterministic simulation tests and feel-bench numbers remain unchanged. — **Met by existing evidence, ticked 4 September 2026 during the Session 7 close-out.** This is the one criterion on this list that is objectively measurable, and it has been continuously measured ever since: `npm run feel` has exited 0 at every session gate, and the deterministic suites have stayed green through Sessions 2–7 (250 → **571 tests / 24 files**). Session 7 changed presentation only and re-confirmed both — `feel` exit 0, `ai:bench:all` 324 games with 0 stalls and 0 refusals, and no weapon, blast, physics or AI value touched in `src/config/tuning.ts`. Ticked on that record; **no re-interpretation of the three subjective criteria above was performed.**
 - [x] ~~A small playtest rates sling, explosion and shove satisfaction separately on a five-point scale; each averages **at least 4** before moving on.~~ **Satisfied by product-owner sign-off on 4 September 2026, NOT by measurement.** The product owner played the game and judged the subjective gate acceptable. No structured playtest was run, no observation record was taken, and **the three satisfaction ratings were never scored** — so the "each averages at least 4" threshold is unevidenced rather than met. Recorded this way at the product owner's explicit request, so the distinction survives in the ledger.
 
 **Guardrails:** presentation may consume simulation events but must not change damage, trajectories, settling, or gameplay RNG. Camera shake and flashes need reduced-motion/intensity settings (none exist today). Avoid long non-interactive animations.
@@ -540,7 +559,7 @@ The mobile version is a **native wrapper around the existing Phaser game**, not 
 - [x] Text remains readable without depending on the desktop keyboard-hint line. — The hint line is not drawn at all on a touch device. Every entry on it was an accelerator for an on-screen control, so on touch it was a list of things the player cannot do, rendered at 7.3 CSS px.
 - [x] Pointer cancellation, app backgrounding, interruption and audio suspension are handled. — The four Session 1 interruption paths still pass; backgrounding now pauses explicitly and resumes the AudioContext (DF-09); `pagehide` added.
 - [x] Pause/resume behaviour is explicit and tested. — Backgrounding auto-pauses, the simulation freezes (measured: **0 frames while paused against 30+ while running**), and the match does **not** resume by itself.
-- [x] Settings have a storage abstraction — memory fallback for `file://`, persistent storage for app builds. — `src/platform/storage.ts`, chosen by **probing** rather than by sniffing the protocol. Both branches exercised in a real browser.
+- [x] Settings have a storage abstraction — memory fallback where storage is unavailable, persistent storage where it is. — `src/platform/storage.ts`, chosen by **probing** rather than by sniffing the protocol. Both branches exercised in a real browser. Note the gate's original wording said "memory fallback for `file://`": that turned out to be wrong about the platform, not just about the code — a current Chromium gives `file://` pages working storage, so the release persists there and falls back only where storage is genuinely blocked.
 - [x] Build tooling emits **two** targets. — `npm run build:release` (unchanged, 1.48 MB single file) and `npm run build:web` (`dist/`, 2 files, 1.47 MB), each with its own verifier.
 - [x] Touch smoke tests cover tap, drag, cancel, rapid re-touch, multi-touch rejection, and release over HUD. — All six, plus safe-area layout, backgrounding, scene restart and reduced motion.
 - [ ] **Performance measured on a mid-range Android device during the worst barrel chain and Tidal Wave.** — **BLOCKED. No physical device was available.** Every figure in this session is Chromium device-emulation on a desktop machine, which reproduces layout and input faithfully and says **nothing** about GPU fill rate, thermal throttling or memory pressure on real hardware. This criterion is not met and must not be recorded as met.
@@ -765,6 +784,10 @@ Append one row per decision. Never rewrite history — supersede instead.
 | 2026-09-04 | 7 | **CDP's `touchEnd` takes the points being RELEASED, and the harness had it backwards** | `Input.dispatchTouchEvent` documents `touchPoints` as "active touch points on the touch device", which reads as "the ones that remain" — and the single-finger helper passes `[]`, which is consistent with either reading. Passing the remaining point to lift the second finger produced `pointerup ids: [1]`: it lifted the finger the check existed to protect, ended its drag, committed the move, and reported the game as broken. The reading is now asserted by its own check rather than remembered in a comment. Recorded because a multi-touch instrument that lifts the wrong finger produces a **false failure**, which Session 6 established is exactly as dangerous as a false pass | — |
 | 2026-09-04 | 7 | **DF-13's guard re-registers the DOM listener instead of wrapping the method, and the first version shipped inert** | `TouchManager.onTouchCancel` is a closure assigned inside `startListeners()` and handed straight to `addEventListener`, so reassigning the property afterwards leaves the DOM holding the original and reassigning it beforehand is overwritten. The first attempt did the former and also ran synchronously after `new Phaser.Game()`, before `game.input.touch` exists — two independent reasons for a fix to ship doing nothing. The second attempt threw `TypeError: Illegal invocation` on every viewport, because its Proxy passed itself as the receiver to native `TouchEvent` accessors. Both were caught by the browser suite's `no console errors` check, which is the argument for having removed the allow-list rather than kept it | — |
 | 2026-09-04 | 7 | **The mobile performance criterion is BLOCKED, not met, and the milestone says so** | No physical device ran this build. Device emulation reproduces CSS pixels, DPR, viewport shape and touch events; it reproduces nothing about GPU fill rate, thermal throttling or memory pressure. Ten of the eleven gate criteria are met by measurement and the eleventh is explicitly unticked and recorded as DF-28. This is the one place a mobile-readiness session could most easily have claimed something it had not measured | DF-28 |
+| 2026-09-04 | 7 | **Milestone 2 is classified COMPLETE — NOT READY, and the two words carry different weights** | All seven sessions are done and every automated gate is green. "Ready" additionally requires things no instrument in this repository can supply: a physical device (DF-28), a structured human playtest, and evidence that a first-time player *understands* the controls. Recording it as Complete alone would have let the milestone read as shippable; recording it as incomplete would have misdescribed seven sessions of finished, measured work. The header now states the classification and the four reasons it is not Ready, so no reader has to reconstruct them from the session rows | DF-16, DF-20, DF-28 |
+| 2026-09-04 | 7 | **Session 2's deterministic/feel-bench criterion was ticked on existing evidence; the three subjective ones were not** | The row had sat unticked since Session 2 while being continuously satisfied — `feel` has exited 0 at every session gate and the deterministic suites have been green from 250 tests to 571. An objectively measurable criterion left unticked is a ledger that under-reports itself, which erodes trust in the ticks that *are* meaningful. The three criteria above it — effect distinguishability, camera framing, chain smoothness — remain unticked and were not re-interpreted, because they are perceptual and nobody has watched a person judge them | — |
+| 2026-09-04 | 7 | **"A new player can complete the first turn" is restated as an INTERACTION-PATH claim, not a comprehension claim** | `verify:touch` completes a whole turn by finger alone at three viewports, which proves the path functions, is reachable, and costs the player nothing. It cannot prove a human understands the controls unguided, because the instrument already knows which pixel to touch. The wording everywhere is now *"automated interaction path proven; first-time human comprehension remains unvalidated"*. This is the single easiest false claim to make in this project, and Session 1's outcome sentence was one sentence away from making it | DF-16 |
+| 2026-09-04 | 7 | **PR #14 merged on explicit product-owner instruction, against the contract's §9 git rules** | The same exception, and the same reasoning, as Session 5's PR #11 and Session 6's PR #13: the rules say *"Never push to `main`. Never merge."* and exist so a session cannot land its own work unreviewed. Here the work **was** independently reviewed — an automated reviewer raised 14 comments, of which three identified guards that reported PASS while measuring nothing (the safe-area check, the rapid-retouch check and the frozen-frame comparison), one found a real unhandled-rejection bug in `Sfx.resume()`, one found a pointer-gate ownership leak, and one found the phone run silently overwriting the desktop screenshots. All 14 were fixed, re-verified and resolved before the merge was requested. Recorded rather than left implicit, so a later session finding a broken rule in the history can see who authorised it. **The exception is this instruction, on this PR, and does not generalise** | — |
 
 ---
 
@@ -879,7 +902,7 @@ The last two are the true Milestone 2 measurements.
 
 | Criterion | Status |
 | --- | --- |
-| A first-time player completes a turn without external instruction | Not started |
+| A first-time player completes a turn without external instruction | **Automated interaction path proven; first-time human comprehension remains unvalidated.** `verify:touch` completes a whole turn by finger alone at three viewports — the path functions and costs nothing. No human has been observed attempting it unguided |
 | The game can be fully played with touch/pointer controls | **Green at Session 7** — a whole turn by finger alone at three viewports (1200×760, 844×390, 640×360), 223 checks, 0 failing |
 | Sling, explosions and shoves each average ≥ 4/5 for satisfaction | Not measured |
 | Most test matches produce at least one memorable event | Not measured |
