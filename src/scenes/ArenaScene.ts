@@ -48,6 +48,7 @@ import { Simulation, type Entity, type SimEvent } from '../game/simulation';
 import { TREASURE_SPRITE } from '../game/treasure';
 import { AiBrain, AiDriver } from '../game/ai';
 import { type Rng } from '../core/rng';
+import { firstBlockingBox, surfaceBelow, type Rect } from '../core/ballistics';
 import type { MatterNamespace, Vec2 } from '../core/matter';
 import { ensurePlaceholderArt, preloadArt, spriteSize, TEX } from '../render/art';
 import { sfx, type SfxName } from '../audio/sfx';
@@ -1441,8 +1442,64 @@ export class ArenaScene extends Phaser.Scene {
     }
 
     // Predicted arc.
+    //
+    // DF-22. `predictTrajectory` knows only static terrain, so the arc and the marker run
+    // straight through the barrel the pirate is about to bounce off. Measured on Powder
+    // Run: a 13.3px drag from x=300 draws a landing at x=344.4 and delivers x=315.5. The
+    // AI has post-processed its shots for exactly this since Stage 4; the player was still
+    // being shown the uncorrected line. Same function, same arithmetic, one place.
+    const solids: Rect[] = this.sim.liveEntities
+      .filter(
+        (e) =>
+          e.id !== unit.id &&
+          (e.kind === 'unit' || e.kind === 'crate' || e.kind === 'barrel')
+      )
+      .map((e) => ({
+        x: e.body.bounds.min.x,
+        y: e.body.bounds.min.y,
+        width: e.body.bounds.max.x - e.body.bounds.min.x,
+        height: e.body.bounds.max.y - e.body.bounds.min.y,
+      }));
+    const aimWeapon = weaponOf(weaponId);
+    const thrownAim = aimWeapon.kind === 'thrown' ? aimWeapon : null;
+    const half =
+      throwing && thrownAim
+        ? { x: thrownAim.radius, y: thrownAim.radius }
+        : { x: UNIT.width / 2, y: UNIT.height / 2 };
+    const graceFrames = throwing && thrownAim ? thrownAim.ownerGraceFrames : 0;
+    const block = firstBlockingBox(trajectory, solids, half, graceFrames);
+    const terrainFirst =
+      block !== null && trajectory.impactFrame >= 0 && trajectory.impactFrame < block.frame;
+    /**
+     * Where the aim line honestly ends, and what the marker should be drawn on.
+     *
+     * A thrown weapon detonates ON the body it strikes, so the marker belongs at the
+     * contact point. A slung PIRATE does not stop in mid-air against a crate — he drops to
+     * the deck beside it — so his marker is projected down onto the first slab beneath the
+     * contact. Both match what the simulation then delivers.
+     */
+    const stopAt = block && !terrainFirst ? block.at : null;
+    let marker: Vec2 | null = trajectory.impact;
+    let markerIsWater = trajectory.impactKind === 'water';
+    if (stopAt) {
+      if (throwing) {
+        marker = stopAt;
+        markerIsWater = false;
+      } else {
+    const surface = surfaceBelow(
+      [...this.sim.terrainRects, ...solids],
+      stopAt.x,
+      stopAt.y,
+      UNIT.width / 2
+    );
+        marker = surface === null ? null : { x: stopAt.x, y: surface - UNIT.height / 2 };
+        markerIsWater = surface === null;
+      }
+    }
+
     const points = trajectory.points;
-    for (let i = AIM.dotEveryFrames; i < points.length; i += AIM.dotEveryFrames) {
+    const lastDot = stopAt ? block!.frame : points.length;
+    for (let i = AIM.dotEveryFrames; i < lastDot; i += AIM.dotEveryFrames) {
       const t = i / points.length;
       const alpha = Phaser.Math.Linear(AIM.dotAlphaStart, AIM.dotAlphaEnd, t);
       g.fillStyle(throwing ? WEAPONS[weaponId].tint : 0xfff2c8, alpha);
@@ -1459,17 +1516,12 @@ export class ArenaScene extends Phaser.Scene {
     );
 
     // Impact marker, plus the blast footprint when throwing something explosive.
-    if (trajectory.impact) {
-      const isWater = trajectory.impactKind === 'water';
+    if (marker) {
+      const isWater = markerIsWater;
       const color = isWater ? 0x6fd3f0 : 0xffd166;
       g.lineStyle(2, color, 0.9);
-      g.strokeCircle(trajectory.impact.x, trajectory.impact.y, AIM.impactMarkerRadius);
-      g.lineBetween(
-        trajectory.impact.x - 13,
-        trajectory.impact.y,
-        trajectory.impact.x + 13,
-        trajectory.impact.y
-      );
+      g.strokeCircle(marker.x, marker.y, AIM.impactMarkerRadius);
+      g.lineBetween(marker.x - 13, marker.y, marker.x + 13, marker.y);
 
       if (throwing && !isWater) {
         const thrown = weaponOf(weaponId);
@@ -1478,25 +1530,20 @@ export class ArenaScene extends Phaser.Scene {
           // bounce on from there. Promising a blast circle at that exact spot would be a
           // lie, and the dashes are what say "about here".
           const dashed = thrown.detonate !== 'impact';
-          this.circle(g, trajectory.impact, thrown.blast.radius, thrown.tint, dashed);
+          this.circle(g, marker, thrown.blast.radius, thrown.tint, dashed);
         }
         if (thrown.kind === 'thrown' && thrown.shove) {
           g.lineStyle(1.5, thrown.tint, 0.45);
           const dir = Math.cos(solution.angleRad) >= 0 ? 1 : -1;
-          g.lineBetween(
-            trajectory.impact.x,
-            trajectory.impact.y,
-            trajectory.impact.x + dir * 150,
-            trajectory.impact.y
-          );
+          g.lineBetween(marker.x, marker.y, marker.x + dir * 150, marker.y);
           g.fillStyle(thrown.tint, 0.55);
           g.fillTriangle(
-            trajectory.impact.x + dir * 160,
-            trajectory.impact.y,
-            trajectory.impact.x + dir * 146,
-            trajectory.impact.y - 6,
-            trajectory.impact.x + dir * 146,
-            trajectory.impact.y + 6
+            marker.x + dir * 160,
+            marker.y,
+            marker.x + dir * 146,
+            marker.y - 6,
+            marker.x + dir * 146,
+            marker.y + 6
           );
         }
       }
@@ -2026,7 +2073,12 @@ export class ArenaScene extends Phaser.Scene {
     this.actionRail.setVisible(true);
 
     if (cpu) {
-      this.hudText.setText(this.ai?.reason ? `the computer is ${this.ai.reason}` : 'the computer is taking its turn');
+      // The INTENT, never the reason: `reason` carries the scorer's own numbers, and putting
+      // them on screen hands the player the search's internals instead of the computer's
+      // plan. See `AiAction.intent`.
+      this.hudText.setText(
+        this.ai?.intent ? `the computer is ${this.ai.intent}` : 'the computer is taking its turn'
+      );
       this.hudText.setColor(hex(TEAMS[CPU_TEAM]!.color));
       this.hintText.setText('sit tight \u00b7  [m] mute  \u00b7  [esc] main menu');
       return;

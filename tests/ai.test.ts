@@ -1207,8 +1207,13 @@ describe('difficulty actually means something', () => {
         const action = brain(difficulty, `${difficulty}-${seed}`).planMove(sim);
         if (!action?.drag) continue;
         planned++;
-        const impact = sim.previewSling('move', action.drag)!.trajectory.impact!;
-        expect(footing(impact), `${difficulty}/${seed}`).toBeGreaterThanOrEqual(
+        // The landing the AI actually chose, not the raw `trajectory.impact`. Since the
+        // DF-22 correction those differ whenever a crate, barrel or pirate stands on the
+        // flight path: the raw impact is a place the pirate never reaches, so asserting on
+        // it would be asserting about a landing the AI did not pick.
+        const landing = action.landing;
+        expect(landing, `${difficulty}/${seed} planned a move with no landing`).toBeDefined();
+        expect(footing(landing!), `${difficulty}/${seed}`).toBeGreaterThanOrEqual(
           AI.move.minFootingPx - 1
         );
       }

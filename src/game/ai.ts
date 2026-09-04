@@ -53,9 +53,10 @@ import {
 } from '../config/tuning';
 import type { Vec2 } from '../core/matter';
 import type { Rect, Trajectory } from '../core/ballistics';
+import { firstBlockingBox, segmentBlocked, surfaceBelow } from '../core/ballistics';
 import type { Rng } from '../core/rng';
 import { blastDamage, blastDamagePoint, shoveDamage, type BlastSpec } from './combat';
-import { expectedTreasureValue, treasureWouldCollect } from './treasure';
+import { expectedTreasureValue, treasureCapFor, treasureWouldCollect } from './treasure';
 import type { Entity, Simulation, TreasureState } from './simulation';
 
 // ------------------------------------------------------------------------------- types
@@ -70,9 +71,34 @@ export interface AiAction {
   weapon?: WeaponId;
   /** `place` only. */
   at?: Vec2;
+  /**
+   * `move` only: where the AI believes the pirate will come to rest.
+   *
+   * This is the DF-22-corrected landing, not `trajectory.impact` — the two differ whenever
+   * a crate, barrel or pirate stands on the flight path. Exposed because it is the
+   * position every movement guard should be asserting against: a test that reads the raw
+   * predicted impact is asserting about a place the AI did not choose.
+   */
+  landing?: Vec2;
   score: number;
-  /** One line, for the HUD and for the tests to read back. */
+  /**
+   * One line with the numbers in it, for the match log, the bench and the tests.
+   *
+   * NOT for the HUD. It reads `repositioning (-12.8 -> 28.0)` and
+   * `Cherry Bomb: 11.2 to them, 0.0 to us` — those are the scorer's own internals, and
+   * putting them on screen tells the player what the computer PREDICTS rather than what it
+   * is trying to do. See `intent`.
+   */
   reason: string;
+  /**
+   * The same decision as a short phrase a person would use, with no numbers in it.
+   *
+   * This is what the HUD shows. The requirement is a *telegraph* — enough for the player to
+   * read the computer's plan and form an opinion about whether it is a good one — without
+   * handing over the search's arithmetic, and without adding a pause to the turn: it is a
+   * caption on a decision that has already been made.
+   */
+  intent: string;
 }
 
 /** What a candidate shot is predicted to do. Exported so tests can inspect the reasoning. */
@@ -163,6 +189,59 @@ function trajectoryLeavesGround(traj: Trajectory, minRisePx: number): boolean {
   let rise = 0;
   for (const p of pts) rise = Math.max(rise, start.y - p.y);
   return rise >= minRisePx;
+}
+
+/** The AABB of an entity, as the predictor's geometry helpers want it. */
+function entityRect(e: Entity): Rect {
+  const b = e.body.bounds;
+  return { x: b.min.x, y: b.min.y, width: b.max.x - b.min.x, height: b.max.y - b.min.y };
+}
+
+/**
+ * WHERE A SLUNG PIRATE ACTUALLY ENDS UP — the AI half of the DF-22 correction.
+ *
+ * `previewSling('move', ...)` returns the landing of a body that meets nothing but static
+ * terrain. `AiBrain.evaluateThrow` has always post-processed that for SHOTS, walking the
+ * returned trajectory for the first pirate, crate or barrel on it (`firstBodyHit`). The
+ * move search never did, so the computer routinely planned a landing on the far side of a
+ * barrel and delivered itself to the near side of it — a move spent, no ground gained, and
+ * the same decision available again next turn.
+ *
+ * Measured on Powder Run (`tools/predictor-matrix.ts`): a 13.3px drag from x=300 predicts
+ * x=344.4 and delivers x=315.5, stopped by the barrel at x=330. The same drag from x=500,
+ * where the deck is clear, predicts 544.4 and delivers 547.5.
+ *
+ * The model for "and then what" is the cheapest one that matches the measurement: he does
+ * not hang in the air against the crate, he drops to the deck beside it. So the landing is
+ * the block point projected down onto the first slab beneath it. Where there is no slab
+ * beneath it — he was flung into a barrel over open water — there is no landing at all, and
+ * the caller must treat that as the drowning it is.
+ */
+function deliveredMoveLanding(
+  traj: Trajectory,
+  self: Entity,
+  solids: readonly Entity[],
+  terrain: readonly Rect[]
+): { at: Vec2; blocked: boolean } | null {
+  const boxes = solids.filter((e) => e.id !== self.id).map(entityRect);
+  const block = firstBlockingBox(traj, boxes, { x: UNIT.width / 2, y: UNIT.height / 2 });
+  if (!block) {
+    return traj.impact ? { at: traj.impact, blocked: false } : null;
+  }
+  // If the predictor's own terrain contact happens FIRST, terrain wins: he lands before he
+  // ever reaches the body.
+  if (traj.impactFrame >= 0 && traj.impactFrame < block.frame && traj.impact) {
+    return { at: traj.impact, blocked: false };
+  }
+  // Where does he settle? On top of whatever is beneath the contact point — and the crates
+  // and barrels are part of "beneath". Measured over 12 planned moves on the three real
+  // arenas: dropping only to TERRAIN put the predicted landing 33.8px from where the pirate
+  // really stopped, against 22.3px for the uncorrected line, because a pirate slung onto a
+  // crate stack ends up standing on it and this model had him on the sand beside it.
+  // Including the boxes takes it to well inside a pirate's own width.
+  const surface = surfaceBelow([...terrain, ...boxes], block.at.x, block.at.y, UNIT.width / 2);
+  if (surface === null) return null;
+  return { at: { x: block.at.x, y: surface - UNIT.height / 2 }, blocked: true };
 }
 
 // --------------------------------------------------------------------------- geometry
@@ -359,6 +438,18 @@ export class AiBrain {
    */
   private treasureAttempts = new Map<string, number>();
 
+  /**
+   * Consecutive turns this crew has taken with nothing worth shooting at.
+   *
+   * The AI's second and last piece of cross-turn memory, and the same shape as the first:
+   * a small bounded counter that exists to stop it repeating a decision that is not
+   * working. It is not privileged information — it is the crew's own recent history, which
+   * is exactly what a human remembers when he notices he has missed four turns running.
+   *
+   * Read by `scoreLanding` through `impatient`, and reset the moment a real shot appears.
+   */
+  private staleTurns = 0;
+
   constructor(
     readonly difficulty: Difficulty,
     private readonly rng: Rng
@@ -425,6 +516,35 @@ export class AiBrain {
   /** How many times this crew has already gone for this chest without getting it. */
   attemptsAt(chest: TreasureState): number {
     return this.treasureAttempts.get(AiBrain.treasureKey(chest)) ?? 0;
+  }
+
+  /**
+   * Record how this turn went. Called once per turn by the driver.
+   *
+   * `worthwhile` is simply whether the search found a shot above `AI.score.worthTakingShot`
+   * — the same test `weaponAction` uses to decide between "Cherry Bomb: 12.4 to them" and
+   * "Cherry Bomb, for want of anything better".
+   */
+  noteTurnQuality(worthwhile: boolean): void {
+    this.staleTurns = worthwhile ? 0 : this.staleTurns + 1;
+  }
+
+  /** True once this crew has spent `AI.move.patienceTurns` turns achieving nothing. */
+  get impatient(): boolean {
+    return this.staleTurns >= AI.move.patienceTurns;
+  }
+
+  /**
+   * True once the crew has been getting nowhere long enough that repeating the turn is
+   * worse than taking a slightly poorer position. See `AI.move.deadlockTurns`.
+   */
+  get deadlocked(): boolean {
+    return this.staleTurns >= AI.move.deadlockTurns;
+  }
+
+  /** Consecutive dead turns. Exposed so the tests can pin the counter, not just its effect. */
+  get deadTurns(): number {
+    return this.staleTurns;
   }
 
   private board(sim: Simulation): Board | null {
@@ -1072,6 +1192,7 @@ export class AiBrain {
       kind: 'wave',
       score,
       reason: `tidal wave: ${enemyDeaths} enemy drowned on the low ground, ${ownDeaths} of ours`,
+      intent: 'calling up the tide',
     };
   }
 
@@ -1102,6 +1223,7 @@ export class AiBrain {
       at: spot,
       score: AI.score.worthTakingShot,
       reason: 'building cover',
+      intent: 'building cover',
     };
   }
 
@@ -1153,13 +1275,30 @@ export class AiBrain {
     let score = 0;
     if (board.target) {
       const d = dist(at, board.target.body.position);
-      score -= Math.abs(d - m.idealRangePx) * m.rangeMiss;
-      score += (dist(board.self.body.position, board.target.body.position) - d) * m.approach;
+      // The preferred stand-off band — unless this crew has spent several turns achieving
+      // nothing, in which case it stops respecting the band and comes forward. See
+      // `AI.move.patienceTurns`.
+      const ideal = this.impatient ? m.impatientRangePx : m.idealRangePx;
+      score -= Math.abs(d - ideal) * m.rangeMiss;
+      // Progress TOWARDS THE BAND, not towards the enemy. See `AI.move.approach`: crediting
+      // raw distance closed made retreating arithmetically impossible, which is how two
+      // pirates ended up 31px apart on a mast, unable to fire without killing themselves
+      // and unable to walk away.
+      const d0 = dist(board.self.body.position, board.target.body.position);
+      score += (Math.abs(d0 - ideal) - Math.abs(d - ideal)) * m.approach;
     }
 
     // High ground is safety: the tidal wave has a fixed crest and everything under it dies.
     const crest = board.waterLine - WEAPONS.tidalWave.crestHeightPx;
     if (at.y < crest) score += (crest - at.y) * m.highGround;
+
+    // ...but not if the high ground is the roof the enemy is sheltering under. DF-23: the
+    // computer stood on a platform with the enemy directly beneath it and every shot it
+    // could find hit its own deck. A straight line is not a trajectory — a lob over a wall
+    // is a real shot — so this is a penalty, not a filter.
+    if (board.target && segmentBlocked(at, board.target.body.position, board.terrain)) {
+      score -= m.blockedLinePenalty;
+    }
 
     // How close to falling off is he? A landing 10px from the end of a stepping stone is
     // not a position, it is an accident waiting for the next explosion.
@@ -1292,7 +1431,12 @@ export class AiBrain {
     // simply reintroduces them.
     if (!p || p.solution.inDeadZone) return drag;
     if (p.trajectory.impactKind !== 'terrain' || !p.trajectory.impact) return drag;
-    if (footing(board, p.trajectory.impact) < AI.move.minFootingPx) return drag;
+    // Same DF-22 correction the search applies. Without it the shake can nudge a good
+    // landing into one that is really the near face of a barrel.
+    const solids = [...board.foes, ...board.allies, ...board.props];
+    const landed = deliveredMoveLanding(p.trajectory, board.self, solids, board.terrain);
+    if (!landed) return drag;
+    if (footing(board, landed.at) < AI.move.minFootingPx) return drag;
     return noisy;
   }
 
@@ -1361,6 +1505,48 @@ export class AiBrain {
     opts: { foeShiftPx?: number; selfShiftPx?: number } = {}
   ): { foe: number; self: number; foeKills: number; selfKills: number; props: number } {
     return this.blastOutcome(board, origin, spec, originRadius, opts);
+  }
+
+  /**
+   * WHAT ONE ROUND OF A FINITE WEAPON COSTS, HERE, NOW — DF-24.
+   *
+   * Exported through `AiBrain.priceOfRound` so `tests/ai.test.ts` can pin each factor in
+   * isolation. Everything it reads is public: the crew's own inventory, which the HUD shows
+   * the player, the published reward caps, and the outcome the scorer has just predicted.
+   *
+   * @see AI.ammo for what each factor is for and the measurement that produced it.
+   */
+  ammoCostFor(team: number, weapon: WeaponId, stock: number, outcome: ShotOutcome): number {
+    if (weaponOf(weapon).ammo === Infinity) return 0;
+    void team;
+    const cfg = AI.ammo;
+
+    // 1. Remaining stock. A crew down to its last round prices it dearly; a topped-up crew
+    //    prices it cheaply. Guarded at 1 because a stock of 0 cannot be spent at all — the
+    //    simulation refuses the throw long before this is reached.
+    let scale = cfg.referenceStock / Math.max(1, stock);
+    scale = Math.min(cfg.maxScarcity, Math.max(cfg.minScarcity, scale));
+
+    // 2. Cap headroom. At the cap there is nothing left to save FOR: a chest cannot top
+    //    this weapon up any further, so holding the round has stopped buying anything.
+    const cap = treasureCapFor(weapon);
+    if (cap !== null && stock >= cap) scale *= cfg.atCapScale;
+
+    // 3 & 4 & 5. Tactical opportunity, weapon utility and waste risk, all read off the
+    //    outcome the scorer has already predicted rather than from a per-weapon constant.
+    if (outcome.foeKills > 0 && outcome.selfKills === 0) {
+      scale *= cfg.killScale;
+    } else {
+      const worth = Math.min(1, Math.max(0, outcome.foeDamage) / cfg.worthwhileDamage);
+      scale *= 1 + (1 - worth) * (cfg.maxWasteScale - 1);
+    }
+
+    return AI.score.ammoCost * scale;
+  }
+
+  /** @internal — the DF-24 pricing, for `tests/ai.test.ts`. */
+  priceOfRound(team: number, weapon: WeaponId, stock: number, outcome: ShotOutcome): number {
+    return this.ammoCostFor(team, weapon, stock, outcome);
   }
 
   /** @internal */
@@ -1680,7 +1866,23 @@ export class AiTurnPlanner {
       this.stage = 'done';
       return;
     }
-    this.moveGrid = this.brain.moveGrid();
+    /**
+     * The move grid is deliberately coarser than the shot grid — a landing spot is a
+     * blunter thing than a shot — EXCEPT when the crew has run out of patience.
+     *
+     * Reproduced on `two-sisters` / `bench-easy-easy-4`: the last two pirates ended up
+     * marooned on the two stepping stones, 411px apart with the wreck's pillar between
+     * them, and neither could see a way off. Easy's move grid is 5 drag lengths by 6
+     * elevations per side — 60 candidates — and on a 84px stone surrounded by open water
+     * not one of them landed on anything. Both crews sat there to the 80-turn cap.
+     *
+     * So after `AI.move.patienceTurns` dead turns the move search borrows the SHOT grid's
+     * resolution for one turn. It is the same search over the same space, sampled more
+     * finely; it costs previews only in the case that was already going nowhere, and it
+     * does not touch the difficulty ladder in ordinary play, because an unstuck crew never
+     * reaches it. The hard `AI.search.maxPreviews` ceiling still bounds it.
+     */
+    this.moveGrid = this.brain.impatient ? this.brain.coarseGrid() : this.brain.moveGrid();
     this.moveCursor = 0;
     this.stage = 'moves';
   }
@@ -1699,32 +1901,60 @@ export class AiTurnPlanner {
     // No landing at all means he is still airborne when the preview runs out. There is
     // nothing to score, and flinging a pirate blind is how pirates drown.
     if (!traj.impact || traj.impactKind === 'water') return;
+    const board = this.board!;
+    // DF-22. The predictor sees only static terrain, so a landing on the far side of a
+    // barrel reads as reachable. `deliveredMoveLanding` walks the same trajectory for the
+    // first solid body on it — the identical post-processing `evaluateThrow` has always
+    // applied to shots — and returns where he really ends up. A block over open water
+    // returns null and the candidate is dropped.
+    const solids = [...board.foes, ...board.allies, ...board.props];
+    const landed = deliveredMoveLanding(traj, board.self, solids, board.terrain);
+    if (!landed) return;
     // A hard floor on footing, not merely a penalty. The graded edge penalty is worth at
     // most `edgePenalty`, and closing 400px of distance is worth 36 on the approach term
     // alone — so a landing on the very lip of a stepping stone can out-score a safe one
     // and the pirate slides off on the next frame. Benched: the computer drowned its own
     // last pirate mid-reposition, which ended the match.
-    if (footing(this.board!, traj.impact) < AI.move.minFootingPx) return;
+    //
+    // Relaxed only for a crew that has been getting nowhere for `deadlockTurns` — see
+    // `AI.move.deadlockFootingPx` for the pirate this marooned on a stepping stone.
+    const floor = this.brain.deadlocked ? AI.move.deadlockFootingPx : AI.move.minFootingPx;
+    if (footing(board, landed.at) < floor) return;
     // Only the treasure term consults this; ordinary repositioning is scored exactly as
     // before. See `AiBrain.treasureBonus` for the stall it prevents.
+    //
+    // Note what is NOT gated here. A blocked path is no longer a reason to refuse treasure
+    // credit, because the landing above is now the place he really ends up — crediting the
+    // chest at a corrected position is honest, and zeroing it as well would price the same
+    // correction twice. Measured: gating on `blocked` too took Powder Run from chests
+    // collected in 3 of 8 benched matches to 0 of 8.
     const reachable = trajectoryLeavesGround(traj, TREASURE.ai.minAirbornePx);
-    const score = this.brain.scoreLanding(this.board!, traj.impact, { reachable });
+    const score = this.brain.scoreLanding(board, landed.at, { reachable });
     if (!this.bestMove || score > this.bestMove.score) {
-      this.bestMove = { drag, score, landing: traj.impact };
+      this.bestMove = { drag, score, landing: landed.at };
     }
   }
 
   /** The best throw found, with the finite-ammo tie-break applied. */
   private bestThrow(): { weapon: WeaponId; drag: Vec2; score: number; outcome: ShotOutcome } | null {
     let best: { weapon: WeaponId; drag: Vec2; score: number; outcome: ShotOutcome } | null = null;
+    const board = this.board;
     for (const weapon of this.topPerWeapon.keys()) {
       const candidate = this.bestFor(weapon);
       if (!candidate) continue;
       // Spending a finite weapon costs something the cherry bomb does not, so two
       // otherwise-equal shots break in favour of the infinite one. Without this the AI
       // empties its dynamite into chip damage in the opening turns.
-      const score =
-        candidate.outcome.score - (weaponOf(weapon).ammo === Infinity ? 0 : AI.score.ammoCost);
+      //
+      // DF-24: the cost is no longer flat. It responds to how many rounds are left, to
+      // whether a chest could top them up, and to what this particular shot achieves — so
+      // a crew that has just collected prices its dynamite cheaply, and the round that
+      // finishes somebody is priced at a fraction of the round that chips him.
+      const stock = board ? this.sim.ammoFor(board.team, weapon) : 0;
+      const cost = board
+        ? this.brain.priceOfRound(board.team, weapon, stock, candidate.outcome)
+        : AI.score.ammoCost;
+      const score = candidate.outcome.score - cost;
       if (!best || score > best.score) {
         best = { weapon, drag: candidate.drag, score, outcome: candidate.outcome };
       }
@@ -1737,7 +1967,22 @@ export class AiTurnPlanner {
     const board = this.board;
     if (!board || !this.bestMove) return null;
     const stay = this.brain.scoreLanding(board, board.self.body.position);
-    if (this.bestMove.score < stay + AI.move.minGain) return null;
+    /**
+     * How much better a landing has to be before it is worth the risk of moving.
+     *
+     * Normally `minGain`. But when the search has already established that there is
+     * nothing worth shooting at from here — or when the crew has spent several turns
+     * achieving nothing — "the risk of moving" is being weighed against a position measured
+     * to be worth nothing, and the bar drops. See `AI.move.minGainWhenStuck`.
+     */
+    const stuck = (this.bestThrow()?.score ?? -Infinity) < AI.score.worthTakingShot;
+    // Deadlocked: take the best legal landing whatever it scores. See `AI.move.deadlockTurns`.
+    const bar = this.brain.deadlocked
+      ? -Infinity
+      : stuck || this.brain.impatient
+        ? AI.move.minGainWhenStuck
+        : AI.move.minGain;
+    if (this.bestMove.score < stay + bar) return null;
     // Name the chest when the chosen landing actually claims it. The bench counts treasure
     // attempts off this string, and a player watching the log deserves to know why the
     // computer just crossed the map.
@@ -1745,13 +1990,30 @@ export class AiTurnPlanner {
       board.treasure !== null &&
       this.bestMove.landing !== null &&
       treasureWouldCollect(this.bestMove.landing, board.treasure);
+    // The intention cue, with no numbers in it. Four phrases, chosen from what the AI has
+    // in fact just decided rather than from a mood: is it going for the chest, is it
+    // backing out of a blast it cannot survive, is it coming forward because nothing has
+    // worked, or is it simply repositioning?
+    const target = board.target;
+    const before = target ? dist(board.self.body.position, target.body.position) : 0;
+    const after =
+      target && this.bestMove.landing ? dist(this.bestMove.landing, target.body.position) : before;
+    const intent = seeking
+      ? 'going for the treasure'
+      : this.brain.impatient && after < before
+        ? 'losing patience and closing in'
+        : after > before + 20
+          ? 'backing out of range'
+          : 'looking for a better spot';
     return {
       kind: 'move',
       drag: this.brain.shakeMove(this.sim, board, this.bestMove.drag),
+      landing: this.bestMove.landing ?? undefined,
       score: this.bestMove.score,
       reason:
         `repositioning${seeking ? ' for treasure' : ''} ` +
         `(${stay.toFixed(1)} -> ${this.bestMove.score.toFixed(1)})`,
+      intent,
     };
   }
 
@@ -1759,7 +2021,12 @@ export class AiTurnPlanner {
   get weaponAction(): AiAction {
     const board = this.board;
     if (!board || !this.sim.turn.canFire()) {
-      return { kind: 'endTurn', score: 0, reason: 'nothing legal left to do' };
+      return {
+        kind: 'endTurn',
+        score: 0,
+        reason: 'nothing legal left to do',
+        intent: 'out of ideas',
+      };
     }
 
     const wave = this.brain.waveAction(this.sim, board);
@@ -1769,21 +2036,28 @@ export class AiTurnPlanner {
 
     const throwAction = (
       pick: { weapon: WeaponId; drag: Vec2; score: number; outcome: ShotOutcome },
-      why: string
+      why: string,
+      intent: string
     ): AiAction => ({
       kind: 'throw',
       weapon: pick.weapon,
       drag: this.brain.shakeThrow(this.sim, board, pick.weapon, pick.drag),
       score: pick.score,
       reason: why,
+      intent,
     });
 
     if (shot && shot.score >= AI.score.worthTakingShot) {
+      const name = WEAPONS[shot.weapon].name;
       return throwAction(
         shot,
-        `${WEAPONS[shot.weapon].name}: ${shot.outcome.foeDamage.toFixed(1)} to them, ` +
+        `${name}: ${shot.outcome.foeDamage.toFixed(1)} to them, ` +
           `${shot.outcome.selfDamage.toFixed(1)} to us` +
-          (shot.outcome.foeKills > 0 ? `, ${shot.outcome.foeKills} kill(s)` : '')
+          (shot.outcome.foeKills > 0 ? `, ${shot.outcome.foeKills} kill(s)` : ''),
+        // The cue names the WEAPON and the ambition, never the predicted number. "going for
+        // the kill" is the one piece of intent worth showing plainly: it is what makes a
+        // player move his wounded pirate, and he can see the health bars himself.
+        shot.outcome.foeKills > 0 ? `going for the kill with the ${name}` : `lining up the ${name}`
       );
     }
 
@@ -1795,14 +2069,32 @@ export class AiTurnPlanner {
     // there is one: a shot the AI has already judged worthless is not worth a stick of
     // dynamite, and it was benched throwing exactly that away turn after turn.
     const free = this.freeThrow();
-    if (free) return throwAction(free, `${WEAPONS[free.weapon].name}, for want of anything better`);
-    if (shot) return throwAction(shot, `${WEAPONS[shot.weapon].name}, for want of anything better`);
+    if (free) {
+      return throwAction(
+        free,
+        `${WEAPONS[free.weapon].name}, for want of anything better`,
+        `taking a hopeful ${WEAPONS[free.weapon].name}`
+      );
+    }
+    if (shot) {
+      return throwAction(
+        shot,
+        `${WEAPONS[shot.weapon].name}, for want of anything better`,
+        `taking a hopeful ${WEAPONS[shot.weapon].name}`
+      );
+    }
 
     return {
       kind: 'endTurn',
       score: 0,
       reason: this.sim.turn.inBurst ? 'nowhere left to put a crate' : 'no shot available',
+      intent: this.sim.turn.inBurst ? 'done stacking crates' : 'out of ideas',
     };
+  }
+
+  /** True when the search found a shot worth taking on its own terms. Only after `done`. */
+  get hasWorthwhileShot(): boolean {
+    return (this.bestThrow()?.score ?? -Infinity) >= AI.score.worthTakingShot;
   }
 
   /** The best candidate among weapons that cost nothing to fire. */
@@ -1858,8 +2150,11 @@ export class AiDriver {
   private telegraphed: AiTelegraph | null = null;
   private turnSeen = -1;
   private movePlanned = false;
+  /** Whether this turn's outcome has been recorded against the brain's patience counter. */
+  private qualityNoted = false;
   private attempts = 0;
   private lastReason = '';
+  private lastIntent = '';
 
   /**
    * Hard ceiling on actions attempted in one turn. The turn machine grants one move plus
@@ -1888,6 +2183,17 @@ export class AiDriver {
     return this.lastReason;
   }
 
+  /**
+   * The last decision as a short phrase, with no numbers in it. THIS is what the HUD shows.
+   *
+   * `reason` carries the scorer's own figures — `repositioning (-12.8 -> 28.0)` — and those
+   * were being printed on screen, which tells the player what the computer *predicts*
+   * rather than what it is trying to do, and hands over internal scores for free.
+   */
+  get intent(): string {
+    return this.lastIntent;
+  }
+
   /** True when the computer holds the turn and the human must not be able to interfere. */
   get inControl(): boolean {
     return this.sim.turn.team === this.team && this.sim.turn.phase !== 'gameOver';
@@ -1907,6 +2213,7 @@ export class AiDriver {
     if (turn.turnNumber !== this.turnSeen) {
       this.turnSeen = turn.turnNumber;
       this.movePlanned = false;
+      this.qualityNoted = false;
       this.attempts = 0;
       this.state = 'idle';
       this.pending = null;
@@ -1963,6 +2270,7 @@ export class AiDriver {
     this.planner = null;
     if (this.attempts++ >= AiDriver.MAX_ATTEMPTS) {
       this.lastReason = 'out of patience';
+      this.lastIntent = 'out of ideas';
       return this.forfeit();
     }
     if (!planner) return this.forfeit();
@@ -1972,6 +2280,7 @@ export class AiDriver {
       const move = planner.moveAction;
       if (move?.drag) {
         this.lastReason = move.reason;
+        this.lastIntent = move.intent;
         this.pending = move;
         this.telegraphed = { mode: 'move', drag: move.drag, weapon: 'cherryBomb' };
         this.state = 'aiming';
@@ -1984,8 +2293,18 @@ export class AiDriver {
 
     if (!turn.canFire()) return this.forfeit();
 
+    // Record how the turn went, once, against the brain's patience counter — see
+    // `AiBrain.noteTurnQuality`. This is the plan the turn will actually be judged on: it
+    // is read AFTER any move has landed, so a crew that repositioned into a good shot is
+    // credited with a live turn rather than a dead one.
+    if (!this.qualityNoted) {
+      this.qualityNoted = true;
+      this.brain.noteTurnQuality(planner.hasWorthwhileShot);
+    }
+
     const action = planner.weaponAction;
     this.lastReason = action.reason;
+    this.lastIntent = action.intent;
 
     switch (action.kind) {
       case 'throw':
@@ -2021,6 +2340,13 @@ export class AiDriver {
     this.state = 'watching';
     this.pending = null;
     this.telegraphed = null;
+    // A forfeited turn is a dead turn by definition, and the patience counter must see it
+    // — otherwise a crew that can find nothing at all is the one crew that never grows
+    // impatient, which is exactly backwards.
+    if (!this.qualityNoted) {
+      this.qualityNoted = true;
+      this.brain.noteTurnQuality(false);
+    }
     try {
       this.sim.endTurnEarly();
     } catch {

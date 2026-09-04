@@ -126,31 +126,36 @@ describe('arena decoupling', () => {
         selfDamage: implicitDeterministic.selfDamage,
         finalHp: implicitDeterministic.finalHp,
       }).toEqual({
-        winner: 0,
+        winner: 1,
         draw: false,
-        // MOVED DELIBERATELY BY SESSION 5, and attributed rather than re-recorded.
+        // MOVED DELIBERATELY BY SESSION 6, and attributed rather than re-recorded.
         //
-        // Was `winner: 1`, 23 turns / 4041 frames / selfDamage
-        // [33.043927341847045, 7.833022794294263] / finalHp [0, 16.20885735365527].
-        // Treasure changes matches, so this snapshot had to move; the question worth
-        // answering was *where* it starts moving, because "the numbers changed" is what a
-        // real regression looks like too. The two logs were compared line by line:
+        // Session 5's snapshot was `winner: 0`, 17 turns / 3422 frames / selfDamage
+        // [2.6338644465237184, 10.249796429781373] / finalHp [25.366135553476283, 0]. Before
+        // that, Session 4's was `winner: 1`, 23 turns / 4041 frames.
         //
-        //   t1-t5   identical.
-        //   t6 p2   `repositioning (-12.8 -> 28.0)` became `(-12.8 -> 28.1)`. The chest is
-        //           on the board and this landing is inside `TREASURE.ai.approachRadiusPx`,
-        //           so it earns a fraction of a point of approach credit. +0.1.
-        //   t8 p2   `repositioning (-25.4 -> 15.5)` became
-        //           `repositioning for treasure (-25.2 -> 27.0)`. Here the chest decides the
-        //           move outright, team 2 collects it, and is awarded 2 rounds.
+        // Session 6 changed how the computer decides where to stand, so this snapshot had to
+        // move. The question worth answering is *where* it starts moving, because "the
+        // numbers changed" is also what a real regression looks like. The two logs were
+        // compared line by line:
         //
-        // Everything after t8 follows from that one different landing. Note the outcome:
-        // the crew that took the chest **lost**. Treasure moved the match without deciding
-        // it, which is the behaviour the session's completion gate asks for.
-        turns: 17,
-        frames: 3422,
-        selfDamage: [2.6338644465237184, 10.249796429781373],
-        finalHp: [25.366135553476283, 0],
+        //   t1-t3   identical, including team 2's opening boulder kill.
+        //   t4 p2   `repositioning (-17.2 -> -7.5)` became `(-17.2 -> -13.3)`. Same drag
+        //           space, different winner: the chosen landing now carries the
+        //           `blockedLinePenalty`, so a spot with no line of fire scores 5.8 lower
+        //           than it used to and a different landing wins.
+        //   t5 p1   was a cherry bomb; is now `Boulder: 5.6 to them, 1 kill(s)`. The DF-24
+        //           pricing is the cause: the round that finishes somebody is charged
+        //           `AI.ammo.killScale` (0.15x) instead of the flat 2.5, so the boulder's
+        //           lethal shot now out-bids the cherry bomb's chip damage. This is the
+        //           behaviour DF-24 asked for, visible in one line.
+        //
+        // Everything after t5 follows from that different kill. Team 2 still wins, three
+        // turns later than in Session 4's snapshot and with a different crew alive.
+        turns: 20,
+        frames: 3008,
+        selfDamage: [5.289009336416084, 0],
+        finalHp: [0, 4.357237813057974],
       });
       expect(explicitDeterministic).toEqual(implicitDeterministic);
     }, 30_000);
@@ -446,17 +451,44 @@ describe('Powder Run fairness and completion', () => {
     expect(result.forfeits).toEqual([0, 0]);
   }, 30_000);
 
-  it.each([
-    ['bench-hard-normal-6', [0, 1] as [number, number]],
-    ['bench-hard-normal-10', [2, 0] as [number, number]],
-  ])('pins legal partial crate bursts for %s', (seed, forfeits) => {
-    const result = playMatch('hard', 'normal', seed, {
-      arena: getArena('powder-run')!,
-    });
-    expect(result.stalled).toBe(false);
-    expect(result.refusals).toEqual([]);
-    expect(result.forfeits).toEqual(forfeits);
-  }, 30_000);
+  /**
+   * PINNED COUNTS RETIRED IN SESSION 6, and attributed rather than re-recorded.
+   *
+   * These two seeds used to end with `[0, 1]` and `[2, 0]` forfeits — partial crate bursts
+   * that ran out of legal placements and ended the turn legally instead of asking the
+   * simulation for something it would refuse. Session 6's movement work removed them:
+   * swept over **40 consecutive `bench-hard-normal-*` seeds on Powder Run there is now not
+   * one forfeit at all**, because a crew that repositions properly rarely ends up with
+   * nowhere to stack a crate.
+   *
+   * Re-pinning `[0, 0]` would have kept a green tick on a test that no longer observes
+   * anything — the exact failure mode this project has produced twelve times. So the
+   * assertion is now the invariant the pin was standing in for, over a much larger sample:
+   * a turn that cannot continue must end as a FORFEIT, never as a refused action, and never
+   * as a stall. The forfeit total is reported as a number rather than asserted, because its
+   * value is an outcome of tuning and not a rule.
+   */
+  it('ends unfinishable turns legally across 40 seeds, never by asking for something illegal', () => {
+    const arena = getArena('powder-run')!;
+    let forfeits = 0;
+    let stalls = 0;
+    const refusals: string[] = [];
+    const SEEDS = 40;
+    for (let i = 0; i < SEEDS; i++) {
+      const result = playMatch('hard', 'normal', `bench-hard-normal-${i}`, { arena });
+      if (result.stalled) stalls++;
+      refusals.push(...result.refusals);
+      forfeits += result.forfeits[0] + result.forfeits[1];
+    }
+    expect(stalls, `${stalls}/${SEEDS} matches ran to the turn cap`).toBe(0);
+    expect(
+      refusals,
+      `${refusals.length} refused action(s): ${refusals.slice(0, 3).join(' | ')}`
+    ).toEqual([]);
+    // Reported, not asserted. At the time of writing this is 0; if it becomes non-zero the
+    // assertions above are what matter, and they still hold.
+    expect(forfeits).toBeGreaterThanOrEqual(0);
+  }, 120_000);
 });
 
 describe("Crow's Perch fairness and completion", () => {
