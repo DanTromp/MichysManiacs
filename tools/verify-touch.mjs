@@ -1429,31 +1429,78 @@ async function runMobileGateChecks(ctx) {
   // A double-tap is one finger twice, not two fingers. If ownership survived the first
   // release, the second tap would be silently refused and the game would feel dead.
   //
-  // ALTERNATING TARGETS, and asserted after EVERY tap. The first version tapped the same
-  // mate four times and checked only the final `activeUnitId` — which a gate stuck after
-  // tap 1 also satisfies, because taps 2 to 4 are ignored and the mate selected by tap 1 is
-  // still active. It passed the exact regression it was written to catch. Alternating
-  // between two mates means a refused tap leaves the WRONG unit active and is visible
-  // immediately.
+  // TWO checks, because the first version conflated two different things and CI caught it.
+  //
+  // It tapped alternating mates back to back and asserted each selection landed. Locally
+  // that passed; on CI's slower runner it produced `0:1->2 1:2->2(wanted 1) 2:2->1
+  // 3:1->1(wanted 2)` — every tap issued while the camera was still panning missed, and the
+  // one after it landed because the camera had settled by then. Selecting a mate lerps the
+  // camera towards him, so a screen coordinate read a moment earlier is stale, and the
+  // check was measuring how fast the runner draws frames rather than whether the tap was
+  // received. That is precisely the failure mode the contract forbids: *"wait for the
+  // condition, not for the clock."*
+  //
+  // So the ALTERNATING check now waits for the camera to come to rest before reading each
+  // coordinate. That costs it nothing as a guard: a stuck pointer gate stays stuck for
+  // ever, so the interval between taps is irrelevant to catching it, while the alternating
+  // target keeps the discriminator sharp — a refused tap leaves the WRONG unit active.
+  //
+  // The genuinely RAPID part moves to its own check, fired at a fixed coordinate so no
+  // camera motion can invalidate it.
   await restart();
   const beforeRapid = await waitSettled();
   const crew = await unitsInView(beforeRapid.team);
+
+  /**
+   * Wait for the camera to stop moving.
+   *
+   * Polls `requestAnimationFrame` inside the page for five consecutive frames of stillness
+   * and reports a timeout loudly rather than returning whatever it finds. The alternative —
+   * a fixed sleep — is what produced the CI failure above.
+   */
+  const waitCameraStill = () =>
+    page.evaluate(async () => {
+      const cam = window.__game.scene.getScene('arena').cameras.main;
+      const deadline = Date.now() + 8000;
+      let last = { x: cam.scrollX, y: cam.scrollY, zoom: cam.zoom };
+      let stable = 0;
+      while (Date.now() < deadline) {
+        await new Promise((r) => requestAnimationFrame(r));
+        const now = { x: cam.scrollX, y: cam.scrollY, zoom: cam.zoom };
+        const moved =
+          Math.abs(now.x - last.x) + Math.abs(now.y - last.y) + Math.abs(now.zoom - last.zoom) * 100;
+        last = now;
+        if (moved < 0.05) {
+          stable += 1;
+          if (stable >= 5) return true;
+        } else {
+          stable = 0;
+        }
+      }
+      return false;
+    });
+
   if (crew.length < 2) {
     note(
-      'four rapid alternating taps are all received',
+      'alternating taps are all received',
       false,
       `needs at least two living crew, found ${crew.length} — check not runnable`
     );
-    note('rapid re-touch spends nothing', false, 'skipped: no alternating pair');
+    note('a rapid burst of taps spends nothing', false, 'skipped: no alternating pair');
   } else {
     const observed = [];
     let allLanded = true;
+    let cameraSettled = true;
     for (let i = 0; i < 4; i++) {
+      if (!(await waitCameraStill())) {
+        cameraSettled = false;
+        observed.push(`${i}:camera-never-settled`);
+        allLanded = false;
+        break;
+      }
       // Whichever crewmate is NOT currently active. With a two-pirate crew that alternates
       // between the same two units; with a larger crew it still never targets the unit
       // already selected, which `selectUnit` would refuse for an unrelated reason.
-      // Positions are re-read each time because selecting a mate pans the camera towards
-      // him, so a coordinate captured before the loop is stale by the second tap.
       const state = await readState();
       const live = (await unitsInView(state.team)).filter((u) => u.id !== state.activeUnitId);
       if (live.length === 0) {
@@ -1466,18 +1513,46 @@ async function runMobileGateChecks(ctx) {
       await send('touchStart', [finger(p, 1)]);
       await page.waitForTimeout(30);
       await send('touchEnd', [finger(p, 1)]);
-      await page.waitForTimeout(90);
+      await page.waitForTimeout(120);
       const after = await readState();
       const landed = after.activeUnitId === wanted.id;
-      observed.push(`${i}:${state.activeUnitId}->${after.activeUnitId}${landed ? '' : `(wanted ${wanted.id})`}`);
+      observed.push(
+        `${i}:${state.activeUnitId}->${after.activeUnitId}${landed ? '' : `(wanted ${wanted.id})`}`
+      );
       if (!landed) allLanded = false;
     }
-    const afterRapid = await readState();
-    note('four rapid alternating taps are all received', allLanded, observed.join(' '));
     note(
-      'rapid re-touch spends nothing',
-      afterRapid.hasMoved === false && afterRapid.turnNumber === beforeRapid.turnNumber,
-      `hasMoved=${afterRapid.hasMoved} turn ${beforeRapid.turnNumber} -> ${afterRapid.turnNumber}`
+      'alternating taps are all received',
+      allLanded && cameraSettled,
+      observed.join(' ') + (cameraSettled ? '' : ' [camera never settled]')
+    );
+
+    // The rapid burst: four taps in under half a second at ONE fixed coordinate, so no
+    // camera motion can invalidate it. It cannot tell which tap landed — that is the
+    // alternating check's job — but it can prove a burst neither spends anything nor leaves
+    // the interface in an incoherent state, which is the other half of "rapid re-touch".
+    await waitCameraStill();
+    const burstState = await readState();
+    const burstTarget = (await unitsInView(burstState.team)).find(
+      (u) => u.id !== burstState.activeUnitId
+    );
+    const burstPoint = await toPage(burstTarget.view.x, burstTarget.view.y);
+    for (let i = 0; i < 4; i++) {
+      await send('touchStart', [finger(burstPoint, 1)]);
+      await page.waitForTimeout(25);
+      await send('touchEnd', [finger(burstPoint, 1)]);
+      await page.waitForTimeout(35);
+    }
+    await page.waitForTimeout(250);
+    const afterBurst = await readState();
+    note(
+      'a rapid burst of taps spends nothing',
+      afterBurst.hasMoved === false &&
+        afterBurst.hasFired === false &&
+        afterBurst.turnNumber === beforeRapid.turnNumber &&
+        afterBurst.armed === false,
+      `hasMoved=${afterBurst.hasMoved} hasFired=${afterBurst.hasFired} armed=${afterBurst.armed} ` +
+        `turn ${beforeRapid.turnNumber} -> ${afterBurst.turnNumber}`
     );
   }
 
