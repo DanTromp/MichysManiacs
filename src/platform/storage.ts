@@ -8,26 +8,35 @@
  *                   whatever a native wrapper eventually gives its webview.
  *
  * WHY THIS IS NOT JUST `localStorage`. The supported desktop release is a single HTML file
- * opened from `file://`, where the page origin is `null`. Browsers treat that origin in one
- * of three ways depending on version and flags: they throw `SecurityError` on the very
- * first *access* to `window.localStorage`, they hand back a store that throws on `setItem`,
- * or they hand back a store that silently shares one bucket with every other `file://`
- * page on the machine. The first two crash the game at boot; the third is a privacy and
- * correctness problem rather than a feature. So `file://` gets memory, deliberately, and
- * settings last for the session and no longer.
+ * opened from `file://`, where the page origin is `null`. Browsers do not agree on what
+ * that means: some throw `SecurityError` on the very first *access* to
+ * `window.localStorage`, some hand back a store that throws on `setItem`, and some — a
+ * current Chromium among them — hand back a perfectly working store that happens to share
+ * one bucket with every other `file://` page on the machine.
  *
- * That decision is made by PROBING, not by sniffing `location.protocol`. A protocol test
- * would be a guess about the browser's policy; a round-trip write/read/remove is the
- * question we actually care about, and it answers correctly inside a native webview too —
- * which may well serve `file://` and still have working storage, and would be penalised by
- * a protocol check for no reason.
+ * So the implementation is chosen by PROBING, never by sniffing `location.protocol`. That
+ * distinction is the whole point of this module and it is easy to get backwards: the
+ * protocol tells you nothing about the policy, and a `file://` page with working storage
+ * would be penalised by a protocol check for no reason — as would a native webview, which
+ * may well serve `file://` and still persist. A round-trip write/read/remove asks the
+ * question we actually care about.
+ *
+ * **Which store you get is therefore a property of the BROWSER, not of the URL.** A
+ * `file://` page may resolve to either; a blocked or private-mode page resolves to memory
+ * on any scheme. Both outcomes are correct and both are exercised in the browser suites.
  *
  * NO CLOUD, NO NETWORK, NO IDENTIFIERS. This writes one key, locally, and reads it back.
  */
 
 /** The seam. Deliberately smaller than the `Storage` interface. */
 export interface SettingsStore {
-  /** A stable name for the implementation, so a test can assert WHICH one it got. */
+  /**
+   * A stable name for the implementation, so a test can assert WHICH one it got.
+   *
+   * Decided by the startup probe in `createSettingsStore`, not by the URL scheme: usable
+   * storage gives `web` on any origin including `file://`, and blocked storage gives
+   * `memory` on any origin including `https://`.
+   */
   readonly kind: 'memory' | 'web';
   /** True when a value written here is expected to survive a reload. */
   readonly persistent: boolean;

@@ -93,17 +93,30 @@ export class Sfx {
    *
    * Unlike `unlock()` this never CREATES a context. Construction still requires a user
    * gesture, and calling it from a `visibilitychange` handler would either be refused or
-   * produce a permanently suspended context that then looks ready. Returns whether there
-   * was anything to resume, so a caller can tell "resumed" from "there was no audio yet".
+   * produce a permanently suspended context that then looks ready.
+   *
+   * ASYNCHRONOUS, and awaited by its caller where the answer matters. `resume()` reports
+   * failure through its returned PROMISE, so the first version of this — `void
+   * this.ctx.resume?.()` inside a `try` — could not catch the normal rejection path at
+   * all: it produced an unhandled rejection and returned `true` before the context was
+   * running. The state is re-read after the await, so the boolean means "audio is running
+   * now" rather than "nothing threw synchronously".
    */
-  resume(): boolean {
-    if (!this.ctx) return false;
-    if (this.ctx.state === 'running') return true;
+  async resume(): Promise<boolean> {
+    const ctx = this.ctx;
+    if (!ctx) return false;
+    if (ctx.state === 'running') return true;
     try {
-      void this.ctx.resume?.();
+      await ctx.resume?.();
     } catch {
       return false;
     }
+    // Read through a widened alias. The compiler narrowed `state` to "not running" at the
+    // early return above and carries that narrowing across the `await`, which is exactly
+    // the assumption this line exists to disprove — the whole point is that the state may
+    // have changed while we were suspended in it.
+    const state = (ctx as { state: AudioContextState }).state;
+    if (state !== 'running') return false;
     this.applyGain();
     return true;
   }

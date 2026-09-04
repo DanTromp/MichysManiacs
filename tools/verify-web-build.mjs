@@ -7,12 +7,22 @@
  * in the single-file release.
  *
  * That last check is the point of this file. `src/platform/storage.ts` probes for a usable
- * `Storage` and falls back to memory; the whole reason it exists is that the `file://`
- * release cannot persist and a bundled build can. One binary answer, two targets, and no
- * unit test can see it because a unit test is neither. Here the same code must report
- * `web` / persistent; `verify-touch.mjs` requires the identical build to report `memory` /
- * not persistent from `file://`. Either check alone would pass a storage layer that always
- * returned the same thing.
+ * `Storage` and falls back to memory; the whole reason it exists is that a platform may
+ * refuse storage and the game must still run. **Which store you get is a property of the
+ * BROWSER, not of the URL scheme** — a current Chromium gives `file://` pages working
+ * storage, so the single-file release resolves to `web` there, while a blocked or
+ * private-mode page resolves to `memory` on any scheme.
+ *
+ * So the cross-target contract is not "protocol decides". It is:
+ *
+ *   here (served over HTTP)          the store MUST be persistent, and a setting written
+ *                                    before a reload must still be readable THROUGH THE
+ *                                    GAME afterwards;
+ *   `verify-touch.mjs` (`file://`)   whichever store the probe returns is accepted, and a
+ *                                    SEPARATE context with `localStorage` rigged to throw
+ *                                    must fall back to memory and still play.
+ *
+ * Neither half alone would catch a storage layer that always answered the same way.
  *
  * SERVED OVER HTTP, and deliberately so. `dist/` is an ES-module bundle, and a module
  * script is CORS-blocked at a `null` origin, so this target does NOT work by
@@ -49,6 +59,9 @@ await fs.mkdir(shotDir, { recursive: true });
  * rather than two restatements of the same formula.
  */
 const STAGE = { width: 960, height: 540 };
+/** `AUDIO.startMuted` / `AUDIO.defaultVolume`, quoted so the report can say what a default looks like. */
+const DEFAULT_MUTED = false;
+const DEFAULT_VOLUME = 0.55;
 const VIEWPORTS = [
   { name: 'android-16-9', width: 640, height: 360, ratio: '16:9' },
   { name: 'android-20-9', width: 800, height: 360, ratio: '20:9' },
@@ -253,26 +266,39 @@ async function runViewport(viewport) {
   });
   note('localStorage is usable when served over http', storage.usable, storage.back ?? '');
 
-  // Reload and let the game read what was written. This is the persistence claim end to
-  // end — a settings write that survives a page load — rather than a claim about
-  // `localStorage` in isolation.
+  // Reload and let the GAME read what was written. The point is the application read path,
+  // not the browser's: an earlier version read `localStorage` back directly after the
+  // reload, which stays green even if `Settings` stops loading or parsing the record,
+  // because the raw string is still sitting there. `window.__settings` is the object the
+  // pause screen and the audio layer actually consult.
   await page.reload();
-  await page
-    .waitForFunction(() => Boolean(window.__game && window.__game.scale), null, { timeout: 20000 })
-    .catch(() => {});
-  const loaded = await page.evaluate(async () => {
-    const deadline = Date.now() + 10000;
-    while (Date.now() < deadline) {
-      const scene = window.__game.scene.getScene('menu');
-      if (scene && scene.scene.isActive()) break;
-      await new Promise((r) => requestAnimationFrame(r));
-    }
-    return localStorage.getItem('michys.settings.v1');
-  });
+  const loaded = await page
+    .waitForFunction(() => Boolean(window.__game && window.__settings), null, { timeout: 20000 })
+    .then(() =>
+      page.evaluate(() => ({
+        reducedMotion: window.__settings.reducedMotion,
+        muted: window.__settings.muted,
+        volume: window.__settings.volume,
+        kind: window.__settings.storageKind,
+        persistent: window.__settings.persistent,
+      }))
+    )
+    .catch(() => null);
   note(
-    'settings written before a reload are still there after it',
-    typeof loaded === 'string' && loaded.includes('"reducedMotion":true'),
-    String(loaded)
+    'the GAME reads back settings written before a reload',
+    Boolean(loaded) &&
+      loaded.reducedMotion === true &&
+      loaded.muted === true &&
+      Math.abs(loaded.volume - 0.25) < 1e-9,
+    loaded
+      ? `reducedMotion=${loaded.reducedMotion} muted=${loaded.muted} volume=${loaded.volume} ` +
+        `(defaults are false / ${DEFAULT_MUTED} / ${DEFAULT_VOLUME})`
+      : 'settings never became available'
+  );
+  note(
+    'and reports itself as persistent on this target',
+    Boolean(loaded) && loaded.kind === 'web' && loaded.persistent === true,
+    loaded ? `storageKind=${loaded.kind} persistent=${loaded.persistent}` : 'n/a'
   );
 
   // ---------------------------------------------------------------- a real finger

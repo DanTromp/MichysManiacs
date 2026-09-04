@@ -168,9 +168,12 @@ export function makePauseOverlay(
         `Sound ${settings.muted ? 'off' : 'on'}  \u00b7  Volume ${Math.round(settings.volume * 100)}%`
       );
       motion.setLabel(`Screen shake: ${settings.reducedMotion ? 'off' : 'on'}`);
-      // Say plainly whether these survive a reload. On the single-file `file://` release
-      // they do not, deliberately, and a settings screen that silently forgets is worse
-      // than one that admits it.
+      // Say plainly whether these survive a reload, and read it from the store that was
+      // actually chosen rather than from the URL. Which one that is depends on the
+      // BROWSER: the single-file release persists wherever `file://` storage works — a
+      // current Chromium does — and falls back to memory where it is blocked, which some
+      // browsers and some private modes do on any scheme. A settings screen that guessed
+      // would be wrong for half its users either way.
       storageNote.setText(
         settings.persistent ? 'Settings are remembered' : 'Settings last for this session only'
       );

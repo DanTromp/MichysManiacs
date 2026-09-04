@@ -8,12 +8,19 @@
  * "never persist" to "ask the platform, and degrade".
  *
  * What these tests can and cannot show. They can show that the PROBE makes the right
- * decision against each of the ways a `Storage` misbehaves, and that a mis-decision is
- * survivable rather than fatal — which is most of the risk, and all of it that is
- * reachable without a browser. They cannot show which branch a real platform takes: that
- * is `tools/verify-touch.mjs` requiring `memory` from `file://` and
- * `tools/verify-web-build.mjs` requiring `web` over http. Neither of those alone would
- * catch a probe that always answered the same way.
+ * decision against each of the ways a `Storage` misbehaves, that the factory actually
+ * consults it, and that a mis-decision is survivable rather than fatal — which is most of
+ * the risk, and all of it that is reachable without a browser.
+ *
+ * They cannot show which branch a real platform takes, and neither can any single browser
+ * check. **The store is chosen by the probe, never by the URL scheme**: a current Chromium
+ * gives `file://` pages working storage, so the single-file release resolves to `web`
+ * there, while blocked or private-mode storage resolves to `memory` on any scheme. So
+ * `tools/verify-touch.mjs` accepts whichever store the probe returns on the ordinary
+ * `file://` page and separately loads the same artifact in a context where `localStorage`
+ * throws, requiring the memory fallback there; `tools/verify-web-build.mjs` requires
+ * persistence over HTTP. No one of those three would catch a probe that always answered the
+ * same way.
  */
 
 import { beforeEach, describe, expect, it } from 'vitest';

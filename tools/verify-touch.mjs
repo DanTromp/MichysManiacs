@@ -1202,12 +1202,78 @@ async function runMobileGateChecks(ctx) {
     safe.touchAction === 'none',
     `touch-action: ${safe.touchAction}`
   );
+
+  /**
+   * A NON-ZERO safe area, injected on purpose.
+   *
+   * The three checks above are necessary and, on their own, close to worthless: an emulated
+   * desktop browser context resolves every `env(safe-area-inset-*)` to `0px`, so a build
+   * whose DOM reading was broken, or whose relayout never ran, would pass all three
+   * happily. "Finite and non-negative" is satisfied by a function that always returns zero.
+   *
+   * So the custom properties are overridden with values chosen to survive the FIT letterbox
+   * at every viewport this suite runs — 120 CSS px horizontally clears the 75.3 px bars at
+   * 844x390, 80 px vertically clears the 42.5 px bars at 1200x760 — the relayout is
+   * triggered, and BOTH the converted diagnostics and the actual control positions are
+   * required to move. Then they are put back and required to move back.
+   */
+  const insetProbe = await page.evaluate(async () => {
+    const scene = window.__game.scene.getScene('arena');
+    const snapshot = () => ({
+      insets: { ...scene.diagnostics.safeInsets },
+      menuCx: scene.hudLayout.byId('menu').cx,
+      weaponBarY: scene.hudLayout.weaponBarY,
+      minimapX: scene.hudLayout.minimap.x,
+      bannerY: scene.hudLayout.bannerY,
+    });
+    const set = (values) => {
+      const root = document.documentElement;
+      for (const [name, value] of Object.entries(values)) root.style.setProperty(name, value);
+      scene.refreshSafeArea();
+    };
+
+    const before = snapshot();
+    set({
+      '--safe-top': '80px',
+      '--safe-right': '120px',
+      '--safe-bottom': '80px',
+      '--safe-left': '120px',
+    });
+    const during = snapshot();
+
+    const root = document.documentElement;
+    for (const name of ['--safe-top', '--safe-right', '--safe-bottom', '--safe-left']) {
+      root.style.removeProperty(name);
+    }
+    scene.refreshSafeArea();
+    const after = snapshot();
+    return { before, during, after };
+  });
+
+  const { before: insetBefore, during: insetDuring, after: insetAfter } = insetProbe;
   note(
-    'the game converted the insets to finite logical pixels',
-    ['top', 'right', 'bottom', 'left'].every(
-      (k) => Number.isFinite(safe.insets[k]) && safe.insets[k] >= 0
-    ),
-    `t${safe.insets.top} r${safe.insets.right} b${safe.insets.bottom} l${safe.insets.left}`
+    'a real inset is read from the DOM and converted to a positive logical value',
+    ['top', 'right', 'bottom', 'left'].every((k) => insetDuring.insets[k] > 0),
+    `t${insetDuring.insets.top.toFixed(1)} r${insetDuring.insets.right.toFixed(1)} ` +
+      `b${insetDuring.insets.bottom.toFixed(1)} l${insetDuring.insets.left.toFixed(1)} logical px`
+  );
+  note(
+    'the interface actually MOVES when the safe area appears',
+    insetDuring.menuCx < insetBefore.menuCx - 1 &&
+      insetDuring.weaponBarY < insetBefore.weaponBarY - 1 &&
+      insetDuring.minimapX > insetBefore.minimapX + 1 &&
+      insetDuring.bannerY > insetBefore.bannerY + 1,
+    `menu cx ${insetBefore.menuCx.toFixed(1)}->${insetDuring.menuCx.toFixed(1)}, ` +
+      `weapon bar y ${insetBefore.weaponBarY.toFixed(1)}->${insetDuring.weaponBarY.toFixed(1)}, ` +
+      `minimap x ${insetBefore.minimapX.toFixed(1)}->${insetDuring.minimapX.toFixed(1)}, ` +
+      `banner y ${insetBefore.bannerY.toFixed(1)}->${insetDuring.bannerY.toFixed(1)}`
+  );
+  note(
+    'and moves back when it goes away',
+    Math.abs(insetAfter.menuCx - insetBefore.menuCx) < 0.5 &&
+      Math.abs(insetAfter.weaponBarY - insetBefore.weaponBarY) < 0.5 &&
+      ['top', 'right', 'bottom', 'left'].every((k) => insetAfter.insets[k] === 0),
+    `menu cx back to ${insetAfter.menuCx.toFixed(1)}, weapon bar y ${insetAfter.weaponBarY.toFixed(1)}`
   );
 
   // ---------------------------------------------------------------- storage (DF-10)
@@ -1362,30 +1428,58 @@ async function runMobileGateChecks(ctx) {
   //
   // A double-tap is one finger twice, not two fingers. If ownership survived the first
   // release, the second tap would be silently refused and the game would feel dead.
+  //
+  // ALTERNATING TARGETS, and asserted after EVERY tap. The first version tapped the same
+  // mate four times and checked only the final `activeUnitId` — which a gate stuck after
+  // tap 1 also satisfies, because taps 2 to 4 are ignored and the mate selected by tap 1 is
+  // still active. It passed the exact regression it was written to catch. Alternating
+  // between two mates means a refused tap leaves the WRONG unit active and is visible
+  // immediately.
   await restart();
   const beforeRapid = await waitSettled();
-  const rapidMate = (await unitsInView(beforeRapid.team)).find(
-    (u) => u.id !== beforeRapid.activeUnitId
-  );
-  for (let i = 0; i < 4; i++) {
-    const p = await toPage(rapidMate.view.x, rapidMate.view.y);
-    await send('touchStart', [finger(p, 1)]);
-    await page.waitForTimeout(30);
-    await send('touchEnd', []);
-    await page.waitForTimeout(45);
+  const crew = await unitsInView(beforeRapid.team);
+  if (crew.length < 2) {
+    note(
+      'four rapid alternating taps are all received',
+      false,
+      `needs at least two living crew, found ${crew.length} — check not runnable`
+    );
+    note('rapid re-touch spends nothing', false, 'skipped: no alternating pair');
+  } else {
+    const observed = [];
+    let allLanded = true;
+    for (let i = 0; i < 4; i++) {
+      // Whichever crewmate is NOT currently active. With a two-pirate crew that alternates
+      // between the same two units; with a larger crew it still never targets the unit
+      // already selected, which `selectUnit` would refuse for an unrelated reason.
+      // Positions are re-read each time because selecting a mate pans the camera towards
+      // him, so a coordinate captured before the loop is stale by the second tap.
+      const state = await readState();
+      const live = (await unitsInView(state.team)).filter((u) => u.id !== state.activeUnitId);
+      if (live.length === 0) {
+        allLanded = false;
+        observed.push(`${i}:no-target`);
+        break;
+      }
+      const wanted = live[0];
+      const p = await toPage(wanted.view.x, wanted.view.y);
+      await send('touchStart', [finger(p, 1)]);
+      await page.waitForTimeout(30);
+      await send('touchEnd', [finger(p, 1)]);
+      await page.waitForTimeout(90);
+      const after = await readState();
+      const landed = after.activeUnitId === wanted.id;
+      observed.push(`${i}:${state.activeUnitId}->${after.activeUnitId}${landed ? '' : `(wanted ${wanted.id})`}`);
+      if (!landed) allLanded = false;
+    }
+    const afterRapid = await readState();
+    note('four rapid alternating taps are all received', allLanded, observed.join(' '));
+    note(
+      'rapid re-touch spends nothing',
+      afterRapid.hasMoved === false && afterRapid.turnNumber === beforeRapid.turnNumber,
+      `hasMoved=${afterRapid.hasMoved} turn ${beforeRapid.turnNumber} -> ${afterRapid.turnNumber}`
+    );
   }
-  await page.waitForTimeout(300);
-  const afterRapid = await readState();
-  note(
-    'four rapid taps in a row are all received',
-    afterRapid.activeUnitId === rapidMate.id,
-    `active ${beforeRapid.activeUnitId} -> ${afterRapid.activeUnitId} (wanted ${rapidMate.id})`
-  );
-  note(
-    'rapid re-touch spends nothing',
-    afterRapid.hasMoved === false && afterRapid.turnNumber === beforeRapid.turnNumber,
-    `hasMoved=${afterRapid.hasMoved} turn ${beforeRapid.turnNumber} -> ${afterRapid.turnNumber}`
-  );
 
   // ---------------------------------------------------------------- DF-12
   //
@@ -1492,15 +1586,23 @@ async function runMobileGateChecks(ctx) {
       `turn ${beforeBg.turnNumber} -> ${bgState.turnNumber}`
   );
 
-  // The simulation must be FROZEN while paused, not merely slow. A running control is taken
-  // afterwards, because "no frames advanced" is also what a healthy game looks like on a
-  // loaded CI box, and comparing the two is the only thing that separates them.
+  // The simulation must be FROZEN while paused — not merely slow. Two separate assertions,
+  // because the first version required only `resumed.advanced > frozenFrames`, and a
+  // regression that keeps stepping slowly satisfies that; so does ordinary timing jitter if
+  // the paused interval happens to be quieter than the running one. "Frozen" means zero.
+  // The running control is a SEPARATE check, and it is necessary: zero frames is also what
+  // a game that has stopped entirely looks like.
   const frozenFrames = await page.evaluate(async () => {
     const scene = window.__game.scene.getScene('arena');
     const start = scene.sim.frameCount;
     await new Promise((r) => setTimeout(r, 600));
     return scene.sim.frameCount - start;
   });
+  note(
+    'the simulation is completely frozen while paused',
+    frozenFrames === 0,
+    `${frozenFrames} frames advanced over 600ms while paused`
+  );
 
   // The finger is still down. Lift it while hidden: that release must not commit either.
   await send('touchEnd', []);
@@ -1541,8 +1643,8 @@ async function runMobileGateChecks(ctx) {
   });
   note(
     'resuming clears the pause and restarts the simulation',
-    resumed.overlay === false && resumed.advanced > frozenFrames,
-    `frozen ${frozenFrames} frames, running ${resumed.advanced} frames`
+    resumed.overlay === false && resumed.advanced >= 10,
+    `frozen ${frozenFrames} frames while paused, ${resumed.advanced} frames over 600ms after resume`
   );
   note(
     'the auto-pause flag is cleared on resume',

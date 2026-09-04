@@ -550,7 +550,10 @@ export class ArenaScene extends Phaser.Scene {
    * it is the player's decision.
    */
   private handleForegrounded(): void {
-    sfx.resume();
+    // Fire-and-forget with an explicit catch: nothing here depends on the answer, and an
+    // unhandled rejection in a `visibilitychange` handler would surface as a console error
+    // that the browser suites correctly refuse to ignore.
+    void sfx.resume().catch(() => undefined);
     this.refreshSafeArea();
   }
 
@@ -2174,7 +2177,7 @@ export class ArenaScene extends Phaser.Scene {
     // A pause that began while the app was in the background has a suspended audio
     // context behind it. Resuming here as well as on `visibilitychange` covers the
     // webview that restores the page without ever reporting it visible.
-    sfx.resume();
+    void sfx.resume().catch(() => undefined);
     sfx.play('click');
   }
 

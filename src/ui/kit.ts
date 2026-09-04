@@ -173,6 +173,45 @@ export interface Button {
 }
 
 /**
+ * Make sure a scene releases the pointer gate when a gesture genuinely ends.
+ *
+ * WHY THIS EXISTS. A button claims the gate on `pointerdown`, and the obvious place to give
+ * it back is the button's own `pointerup`. That is not enough: Phaser only emits
+ * `GAMEOBJECT_POINTER_UP` while the pointer is still over the object, so a finger that
+ * presses a button, slides off it and lifts somewhere else never reaches it. In `ArenaScene`
+ * the scene-level handler covers that; in the menu and the instructions screen nothing did,
+ * so the gate would stay held for ever and every subsequent touch would be refused — the
+ * game would look frozen while running perfectly.
+ *
+ * The tempting shortcut is to release on `pointerout`, which the first version did. That is
+ * wrong for the opposite reason: `pointerout` does not mean the finger was lifted, only that
+ * it left the button. Releasing there hands ownership away while the owning finger is still
+ * down, so a second finger could then claim a different button or start an arena gesture —
+ * exactly the "owner until it lets go" rule the gate exists to enforce.
+ *
+ * So: the visual pressed state is cleared on `pointerout`, and OWNERSHIP is released only on
+ * a real `pointerup` / `pointerupoutside`, at the scene level, where both are guaranteed to
+ * arrive. Releasing a gate you do not own is a no-op, so this cannot take a gesture from
+ * anybody.
+ */
+const gateReleaseBound = new WeakSet<Phaser.Scene>();
+
+function ensurePointerRelease(scene: Phaser.Scene): void {
+  if (gateReleaseBound.has(scene)) return;
+  gateReleaseBound.add(scene);
+  const release = (p: Phaser.Input.Pointer): void => pointerGate.release(p?.id ?? -1);
+  scene.input.on('pointerup', release);
+  scene.input.on('pointerupoutside', release);
+  scene.events.once(Phaser.Scenes.Events.SHUTDOWN, () => {
+    // Phaser reuses scene instances across `scene.restart()` and `scene.start()`, and tears
+    // the input listeners down with the scene — so the registration has to be forgotten
+    // here or the rebuilt scene would never re-register it.
+    gateReleaseBound.delete(scene);
+    pointerGate.reset();
+  });
+}
+
+/**
  * A clickable plaque. Everything the player can do with the mouse goes through this or
  * `makeIconButton`, so hover, press, disabled and selected states behave identically
  * everywhere.
@@ -260,14 +299,15 @@ export function makeButton(
 
   container.setSize(target.width, target.height);
   setHitArea(container, target.width, target.height);
+  ensurePointerRelease(scene);
 
   container.on('pointerover', () => {
     hovered = true;
     redraw();
   });
-  container.on('pointerout', (p: Phaser.Input.Pointer) => {
+  container.on('pointerout', () => {
+    // Visual state only. Ownership is NOT released here — see `ensurePointerRelease`.
     hovered = false;
-    if (pressed) pointerGate.release(p?.id ?? -1);
     pressed = false;
     redraw();
   });
@@ -414,13 +454,14 @@ export function makeIconButton(
     Phaser.Geom.Circle.Contains
   );
   setHandCursor(container);
+  ensurePointerRelease(scene);
   container.on('pointerover', () => {
     hovered = true;
     redraw();
   });
-  container.on('pointerout', (p: Phaser.Input.Pointer) => {
+  container.on('pointerout', () => {
+    // Visual state only. Ownership is NOT released here — see `ensurePointerRelease`.
     hovered = false;
-    if (pressed) pointerGate.release(p?.id ?? -1);
     pressed = false;
     redraw();
   });

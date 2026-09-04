@@ -6,14 +6,17 @@
       `viewport-fit=cover` is what makes `env(safe-area-inset-*)` resolve to anything other
       than zero. Without it a notched phone letterboxes the page away from the notch and
       reports insets of 0, which looks like "there is no notch" and is not the same thing.
-      `user-scalable=no` / `maximum-scale=1` stop a double-tap or a pinch zooming the page
-      out from under a slingshot drag; the canvas already sets `touch-action: none`, but
-      that only governs gestures the canvas receives.
+
+      USER ZOOM IS DELIBERATELY LEFT ENABLED. The first version of this line carried
+      `maximum-scale=1, user-scalable=no` to stop a double-tap or a pinch zooming the page
+      out from under a slingshot drag. That is a real problem with a wrong solution: it
+      removes the only magnification route a low-vision player has, and this game has no
+      alternative to offer them. The gestures are already scoped where they need to be —
+      `touch-action: none` on the canvas and on the page chrome means the browser does not
+      synthesise scroll or zoom from a touch that lands there — so suppressing zoom in the
+      meta tag bought nothing beyond blocking deliberate magnification.
     -->
-    <meta
-      name="viewport"
-      content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover"
-    />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="color-scheme" content="dark" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />

@@ -64,7 +64,17 @@ console.log(`opening ${url}`);
 await page.goto(url);
 await page.waitForTimeout(2200);
 
-const shot = (name) => page.screenshot({ path: path.join(shotDir, `${name}.png`) });
+/**
+ * Screenshots are namespaced by VIEWPORT.
+ *
+ * CI runs this verifier twice — once at the desktop size and once at phone landscape —
+ * and the two runs used to write the same `release/shots/<name>.png` paths. The phone run
+ * goes second, so it silently overwrote every desktop screenshot before the artifact
+ * upload, and the desktop evidence the PR claimed to have was gone by the time anyone
+ * looked. Both runs now keep their own frames.
+ */
+const shot = (name) =>
+  page.screenshot({ path: path.join(shotDir, `${name}-${VIEWPORT.name}.png`) });
 
 // --- boot -------------------------------------------------------------------------
 const protocol = await page.evaluate(() => String(location.protocol));
