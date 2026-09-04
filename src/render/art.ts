@@ -11,6 +11,7 @@
 
 import Phaser from 'phaser';
 import { MATERIALS, TEAMS, UNIT, WEAPONS, WEAPON_ORDER, type WeaponId } from '../config/tuning';
+import { TREASURE_SPRITE } from '../game/treasure';
 
 export const TEX = {
   pirate: (team: number) => `pirate-${team}`,
@@ -24,6 +25,8 @@ export const TEX = {
   skull: 'skull',
   spark: 'spark',
   foam: 'foam',
+  /** The contested treasure chest. */
+  treasure: 'treasure',
   /** HUD control glyphs. */
   uiSoundOn: 'ui-sound-on',
   uiSoundOff: 'ui-sound-off',
@@ -58,6 +61,7 @@ export function ensurePlaceholderArt(scene: Phaser.Scene): void {
   makeSkull(scene);
   makeSpark(scene);
   makeFoam(scene);
+  makeTreasure(scene);
   makeUiGlyphs(scene);
   for (const id of WEAPON_ORDER) makeIcon(scene, id);
 }
@@ -237,6 +241,38 @@ function makeFoam(scene: Phaser.Scene): void {
     g.fillCircle(6, 6, 6);
     g.fillStyle(0xd8f3ff, 1);
     g.fillCircle(4, 4, 3);
+  });
+}
+
+/**
+ * The treasure chest: a banded wooden box with a gold clasp and a lid highlight.
+ *
+ * Drawn from `TREASURE_SPRITE`, which derives from the same half-extents the collision
+ * test uses, so the thing the player aims at and the thing the game measures cannot drift
+ * apart.
+ */
+function makeTreasure(scene: Phaser.Scene): void {
+  const w = TREASURE_SPRITE.width;
+  const h = TREASURE_SPRITE.height;
+  draw(scene, TEX.treasure, w, h, (g) => {
+    const lid = Math.round(h * 0.42);
+    g.fillStyle(0x6b4420, 1);
+    g.fillRect(0, 0, w, h);
+    g.fillStyle(0x8a5a2b, 1);
+    g.fillRect(2, lid, w - 4, h - lid - 2);
+    // Curved lid, faked with a slightly inset lighter block.
+    g.fillStyle(0xa5712f, 1);
+    g.fillRect(3, 2, w - 6, lid - 2);
+    g.lineStyle(2, 0x4a3018, 1);
+    g.strokeRect(1, 1, w - 2, h - 2);
+    g.lineBetween(1, lid, w - 1, lid);
+    // Gold bands and clasp — the read at a glance is "gold", not "crate".
+    g.fillStyle(0xffd166, 1);
+    g.fillRect(5, 1, 4, h - 2);
+    g.fillRect(w - 9, 1, 4, h - 2);
+    g.fillRect(Math.round(w / 2) - 3, lid - 3, 6, 8);
+    g.fillStyle(0xc8913f, 1);
+    g.fillRect(Math.round(w / 2) - 1, lid - 1, 2, 4);
   });
 }
 

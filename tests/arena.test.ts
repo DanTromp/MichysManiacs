@@ -126,17 +126,31 @@ describe('arena decoupling', () => {
         selfDamage: implicitDeterministic.selfDamage,
         finalHp: implicitDeterministic.finalHp,
       }).toEqual({
-        winner: 1,
+        winner: 0,
         draw: false,
-        turns: 23,
-        // 4056 before DF-21 added the mirroring crate at x=800. Everything else about the
-        // match is unchanged — same winner, same turn count, same self-damage, same final
-        // HP — so the only effect was 15 fewer frames of settling. Recorded rather than
-        // relaxed: this snapshot exists to catch drift nobody intended, and the way to
-        // keep it useful is to move it deliberately and say why.
-        frames: 4041,
-        selfDamage: [33.043927341847045, 7.833022794294263],
-        finalHp: [0, 16.20885735365527],
+        // MOVED DELIBERATELY BY SESSION 5, and attributed rather than re-recorded.
+        //
+        // Was `winner: 1`, 23 turns / 4041 frames / selfDamage
+        // [33.043927341847045, 7.833022794294263] / finalHp [0, 16.20885735365527].
+        // Treasure changes matches, so this snapshot had to move; the question worth
+        // answering was *where* it starts moving, because "the numbers changed" is what a
+        // real regression looks like too. The two logs were compared line by line:
+        //
+        //   t1-t5   identical.
+        //   t6 p2   `repositioning (-12.8 -> 28.0)` became `(-12.8 -> 28.1)`. The chest is
+        //           on the board and this landing is inside `TREASURE.ai.approachRadiusPx`,
+        //           so it earns a fraction of a point of approach credit. +0.1.
+        //   t8 p2   `repositioning (-25.4 -> 15.5)` became
+        //           `repositioning for treasure (-25.2 -> 27.0)`. Here the chest decides the
+        //           move outright, team 2 collects it, and is awarded 2 rounds.
+        //
+        // Everything after t8 follows from that one different landing. Note the outcome:
+        // the crew that took the chest **lost**. Treasure moved the match without deciding
+        // it, which is the behaviour the session's completion gate asks for.
+        turns: 17,
+        frames: 3422,
+        selfDamage: [2.6338644465237184, 10.249796429781373],
+        finalHp: [25.366135553476283, 0],
       });
       expect(explicitDeterministic).toEqual(implicitDeterministic);
     }, 30_000);

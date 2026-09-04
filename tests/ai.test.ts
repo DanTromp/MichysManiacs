@@ -14,7 +14,7 @@ import { describe, it, expect } from 'vitest';
 import { Matter } from './helpers/matter';
 import { playMatch } from './helpers/match';
 import { Simulation } from '../src/game/simulation';
-import { AiBrain, AiDriver, AiTurnPlanner, type AiAction } from '../src/game/ai';
+import { AiBrain, AiDriver, AiTurnPlanner, type AiAction, type Board } from '../src/game/ai';
 import { createRng } from '../src/core/rng';
 import { createArena, type Arena } from '../src/game/arena';
 import { blastDamage, blastDamagePoint } from '../src/game/combat';
@@ -23,6 +23,7 @@ import {
   assertAiIsSane,
   DIFFICULTIES,
   FIXED_DT_MS,
+  TREASURE,
   UNIT,
   WEAPONS,
   WORLD,
@@ -1215,6 +1216,179 @@ describe('difficulty actually means something', () => {
     // Not vacuous: it has to have planned some moves.
     expect(planned).toBeGreaterThan(3);
   }, 60_000);
+});
+
+// ---------------------------------------------------------------------- treasure and AI
+
+/**
+ * The computer's opinion of a chest.
+ *
+ * These drive `scoreLanding` directly rather than playing matches, because the requirement
+ * is about a *comparison* — treasure against risk, against enemy opportunity, against
+ * value — and a match only ever shows you the winner of that comparison, never the
+ * comparison itself. Every test below therefore isolates one factor and holds the rest
+ * still, and each one is written so that deleting the factor it targets makes it fail.
+ */
+describe('the AI values treasure conditionally', () => {
+  /** A board with a chest planted at `at`, collectible now. */
+  function boardWithChest(sim: Simulation, at: { x: number; y: number }): Board {
+    const board = brain().makeBoard(sim)!;
+    return {
+      ...board,
+      treasure: { x: at.x, y: at.y, phase: 'available', framesUntilAvailable: 0, spawnedOnTurn: 3 },
+    };
+  }
+
+  /** Somewhere flat, central and well clear of the crews on Two Sisters. */
+  const deck = { x: 720, y: 404 - UNIT.height / 2 };
+
+  it('scores a landing on a chest above the same landing without one', () => {
+    const sim = makeSim('treasure-value');
+    for (let i = 0; i < 240 && !sim.isWorldSettled(); i++) sim.step();
+    const ai = brain();
+    const plain = ai.makeBoard(sim)!;
+    const withChest = boardWithChest(sim, deck);
+
+    const without = ai.scoreLanding(plain, deck);
+    const including = ai.scoreLanding(withChest, deck);
+    const gain = including - without;
+    // Stated as a number, not a boolean: the margin is what makes this falsifiable.
+    expect(gain, `treasure was worth ${gain.toFixed(2)} points`).toBeGreaterThan(1);
+    expect(gain).toBeLessThanOrEqual(TREASURE.ai.maxBonus);
+  });
+
+  it('is worth nothing when every rewardable weapon is already at its cap', () => {
+    const sim = makeSim('treasure-capped');
+    for (let i = 0; i < 240 && !sim.isWorldSettled(); i++) sim.step();
+    const ai = brain();
+    const board = boardWithChest(sim, deck);
+    const valued = ai.scoreLanding(board, deck);
+    const worthless = ai.scoreLanding({ ...board, treasureValue: 0 }, deck);
+
+    expect(valued).toBeGreaterThan(worthless);
+    expect(worthless).toBe(ai.scoreLanding({ ...board, treasure: null }, deck));
+  });
+
+  it('refuses to stand in the enemy guns for a chest', () => {
+    const sim = makeSim('treasure-danger');
+    for (let i = 0; i < 240 && !sim.isWorldSettled(); i++) sim.step();
+    const ai = brain();
+    const board = boardWithChest(sim, deck);
+    const plain = { ...board, treasure: null };
+
+    // Our own pirate a short hop from the chest, and every enemy far away. Holding OUR
+    // distance fixed and small is what isolates this rule: the contest falloff keys on
+    // (ours - theirs), so if we stood far off it would zero the bonus by itself and this
+    // test would pass with the danger gate deleted. The falsification harness caught
+    // exactly that, which is why the geometry below is arranged the way it is.
+    Matter.Body.setPosition(board.self.body, { x: deck.x - 40, y: deck.y });
+    for (const foe of board.foes) Matter.Body.setPosition(foe.body, { x: 1380, y: 425 });
+    const safe = ai.scoreLanding(board, deck) - ai.scoreLanding(plain, deck);
+    expect(safe, `a safe chest was worth ${safe.toFixed(2)}`).toBeGreaterThan(1);
+
+    // Now put one enemy right beside the LANDING. He is 30px from the chest and we are
+    // 40px from it, so the contest falloff barely moves — it can account for at most a few
+    // percent. Anything that takes this to exactly zero is the danger gate.
+    const foe = board.foes[0]!;
+    Matter.Body.setPosition(foe.body, { x: deck.x + 30, y: deck.y });
+    const ours = dist(board.self.body.position, deck);
+    const theirs = dist(foe.body.position, deck);
+    expect(theirs).toBeLessThan(ours);
+    expect(ours - theirs).toBeLessThan(TREASURE.ai.contestFalloffPx * 0.1);
+    expect(dist(deck, foe.body.position)).toBeLessThanOrEqual(TREASURE.ai.enemyReachPx);
+
+    const danger = ai.scoreLanding(board, deck) - ai.scoreLanding(plain, deck);
+    expect(danger, `a chest under the guns was worth ${danger.toFixed(2)}`).toBe(0);
+  });
+
+  it('discounts a chest the enemy will simply reach first', () => {
+    const sim = makeSim('treasure-contest');
+    for (let i = 0; i < 240 && !sim.isWorldSettled(); i++) sim.step();
+    const ai = brain();
+    const board = boardWithChest(sim, deck);
+    const plain = { ...board, treasure: null };
+
+    // Our own pirate close to the chest, theirs far away.
+    Matter.Body.setPosition(board.self.body, { x: deck.x - 120, y: deck.y });
+    for (const foe of board.foes) Matter.Body.setPosition(foe.body, { x: 1360, y: 425 });
+    const ours = ai.scoreLanding(board, deck) - ai.scoreLanding(plain, deck);
+
+    // Now theirs is nearer than ours, but still outside `enemyReachPx` of the LANDING, so
+    // this isolates the contest falloff from the danger gate.
+    Matter.Body.setPosition(board.self.body, { x: 200, y: 425 });
+    const near = { x: deck.x + TREASURE.ai.enemyReachPx + 60, y: deck.y };
+    Matter.Body.setPosition(board.foes[0]!.body, near);
+    const theirs = ai.scoreLanding(board, deck) - ai.scoreLanding(plain, deck);
+
+    expect(dist(deck, near)).toBeGreaterThan(TREASURE.ai.enemyReachPx);
+    expect(ours, `ours ${ours.toFixed(2)} vs theirs ${theirs.toFixed(2)}`).toBeGreaterThan(theirs);
+  });
+
+  it('does not pay for a chest it cannot get near', () => {
+    const sim = makeSim('treasure-far');
+    for (let i = 0; i < 240 && !sim.isWorldSettled(); i++) sim.step();
+    const ai = brain();
+    const board = boardWithChest(sim, deck);
+    const far = { x: deck.x + TREASURE.ai.approachRadiusPx + 50, y: deck.y };
+    const gain = ai.scoreLanding(board, far) - ai.scoreLanding({ ...board, treasure: null }, far);
+    expect(gain).toBe(0);
+  });
+
+  it('cannot see a chest that is still being announced', () => {
+    const sim = makeSim('treasure-announce');
+    for (let i = 0; i < 60 * 240 && sim.activeTreasure === null; i++) {
+      sim.step();
+      if (sim.turn.phase === 'awaitMove' || sim.turn.phase === 'awaitAction') sim.endTurnEarly();
+    }
+    expect(sim.activeTreasure?.phase).toBe('announced');
+    // The marker is on screen but the chest is not takeable, so the board must not carry
+    // it. Planning against it would be foresight the human player does not have.
+    expect(brain().makeBoard(sim)!.treasure).toBeNull();
+
+    while (sim.activeTreasure?.phase === 'announced') sim.step();
+    expect(brain().makeBoard(sim)!.treasure).not.toBeNull();
+  });
+
+  it('never lets a chest out-vote drowning or bad footing', () => {
+    const sim = makeSim('treasure-safety');
+    for (let i = 0; i < 240 && !sim.isWorldSettled(); i++) sim.step();
+    const ai = brain();
+    const board = boardWithChest(sim, deck);
+
+    // A chest sitting in the sea is still a water landing.
+    const drowned = { x: deck.x, y: sim.arena.waterLine + 10 };
+    const wet = ai.scoreLanding({ ...board, treasure: { ...board.treasure!, ...drowned } }, drowned);
+    expect(wet).toBe(-AI.move.waterPenalty);
+
+    // And the whole term is bounded, so no combination of factors can reach the penalty.
+    expect(TREASURE.ai.maxBonus).toBeLessThan(AI.move.waterPenalty);
+  });
+
+  it('plans real moves towards chests over a spread of seeds, and never into the water', () => {
+    let seeking = 0;
+    let planned = 0;
+    for (const seed of ['t-a', 't-b', 't-c', 't-d', 't-e', 't-f', 't-g', 't-h']) {
+      const sim = makeSim(seed);
+      for (let i = 0; i < 60 * 240 && sim.activeTreasure === null; i++) {
+        sim.step();
+        if (sim.turn.phase === 'awaitMove' || sim.turn.phase === 'awaitAction') sim.endTurnEarly();
+      }
+      while (sim.activeTreasure?.phase === 'announced') sim.step();
+      for (let i = 0; i < 600 && !sim.turn.canMove(); i++) sim.step();
+      if (!sim.turn.canMove() || !sim.activeTreasure) continue;
+
+      const action = brain('hard', `plan-${seed}`).planMove(sim);
+      if (!action?.drag) continue;
+      planned++;
+      const impact = sim.previewSling('move', action.drag)!.trajectory.impact!;
+      // Whatever it decided, it must not be a drowning.
+      expect(impact.y, `${seed} planned a move into the sea`).toBeLessThan(sim.arena.waterLine);
+      if (action.reason.includes('treasure')) seeking++;
+    }
+    // POPULATION FLOOR on the sample, then the behavioural claim: "sometimes pursues".
+    expect(planned, `${planned}/8 seeds produced a plan`).toBeGreaterThanOrEqual(4);
+    expect(seeking, `${seeking}/${planned} plans named the chest`).toBeGreaterThanOrEqual(1);
+  }, 120_000);
 });
 
 // ------------------------------------------------------------------------- the driver

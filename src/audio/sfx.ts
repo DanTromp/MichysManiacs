@@ -24,6 +24,8 @@ export type SfxName =
   | 'wave'
   | 'turn'
   | 'click'
+  | 'treasure'
+  | 'collect'
   | 'win';
 
 interface AudioContextCtor {
@@ -217,6 +219,23 @@ export class Sfx {
         [392, 523, 659, 784].forEach((f, n) =>
           this.tone('triangle', f, f, 0.12, 0.02, 0.36, n * 0.13)
         );
+        break;
+
+      case 'treasure':
+        // The DROP. A short rising three-note flourish plus a shimmer, deliberately
+        // distinct from 'win' (which descends from the same root and is twice as long) so
+        // a chest landing is never mistaken for the match ending.
+        [523, 659, 880].forEach((f, n) =>
+          this.tone('triangle', f, f, 0.1, 0.015, 0.18, n * 0.075)
+        );
+        this.tone('sine', 1318, 1760, 0.05, 0.02, 0.3, 0.18);
+        break;
+
+      case 'collect':
+        // The PICKUP. Two quick bright notes — an answer to the drop, not a repeat of it.
+        this.tone('triangle', 880, 880, 0.11, 0.008, 0.12);
+        this.tone('triangle', 1318, 1318, 0.09, 0.008, 0.2, 0.08);
+        this.burst(0.05, 0.12, 6000, 2000, 0.02);
         break;
     }
   }

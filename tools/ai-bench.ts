@@ -109,6 +109,37 @@ export function run(args = process.argv.slice(2)): void {
   const allRefusals: string[] = [];
   let totalStalls = 0;
 
+  /**
+   * Treasure, aggregated across the whole run.
+   *
+   * Four questions, which are the four Session 5 owes this bench: does the computer try for
+   * chests, does it succeed, does trying get its pirates killed, and does having the
+   * ammunition change what it spends. The last one is answered by comparing finite-weapon
+   * throws per turn in matches where a crew collected against matches where nobody did —
+   * a within-bench control, because "it used 3.1 sticks of dynamite" means nothing without
+   * something to compare it to.
+   */
+  const treasure = {
+    dropped: 0,
+    collected: 0,
+    awarded: 0,
+    attempts: 0,
+    deaths: 0,
+    /** Finite-weapon throws and turns, split by whether that crew had collected yet. */
+    shotsBefore: 0,
+    shotsAfter: 0,
+    turnsBefore: 0,
+    turnsAfter: 0,
+    turnsWithChest: 0,
+    turnsWithoutChest: 0,
+    matchesWithChest: 0,
+    matchesWithoutChest: 0,
+    /** Of the matches where exactly one crew collected, how often that crew won / lost / drew. */
+    collectorWon: 0,
+    collectorLost: 0,
+    collectorDrew: 0,
+  };
+
   for (const { id, arena } of arenas) {
     for (const [a, b] of pairings) {
       let w0 = 0;
@@ -138,6 +169,37 @@ export function run(args = process.argv.slice(2)): void {
         dealt0 += (r.startHp[1] - r.finalHp[1]) / Math.max(1, r.turns / 2);
         dealt1 += (r.startHp[0] - r.finalHp[0]) / Math.max(1, r.turns / 2);
         allRefusals.push(...r.refusals.map((x) => `[${id}/${seed}] ${x}`));
+
+        const t = r.treasure;
+        treasure.dropped += t.dropped;
+        treasure.collected += t.collected[0] + t.collected[1];
+        treasure.awarded += t.awarded[0] + t.awarded[1];
+        treasure.attempts += t.seekAttempts[0] + t.seekAttempts[1];
+        treasure.deaths += t.seekDeaths[0] + t.seekDeaths[1];
+        treasure.shotsBefore += t.finiteShotsBefore[0] + t.finiteShotsBefore[1];
+        treasure.shotsAfter += t.finiteShotsAfter[0] + t.finiteShotsAfter[1];
+        treasure.turnsBefore += t.turnsBefore[0] + t.turnsBefore[1];
+        treasure.turnsAfter += t.turnsAfter[0] + t.turnsAfter[1];
+        if (t.collected[0] + t.collected[1] > 0) {
+          treasure.matchesWithChest++;
+          treasure.turnsWithChest += r.turns;
+          // Only matches where exactly ONE crew collected can answer "does taking the chest
+          // win the match" — if both took one, there is nothing to compare.
+          const soleCollector =
+            t.collected[0] > 0 && t.collected[1] === 0
+              ? 0
+              : t.collected[1] > 0 && t.collected[0] === 0
+                ? 1
+                : null;
+          if (soleCollector !== null) {
+            if (r.draw) treasure.collectorDrew++;
+            else if (r.winner === soleCollector) treasure.collectorWon++;
+            else treasure.collectorLost++;
+          }
+        } else {
+          treasure.matchesWithoutChest++;
+          treasure.turnsWithoutChest += r.turns;
+        }
       }
       totalStalls += stalls;
 
@@ -155,6 +217,50 @@ export function run(args = process.argv.slice(2)): void {
     `\nTotal: ${totalGames} games across ${arenas.length} ` +
       `${arenas.length === 1 ? 'arena' : 'arenas'} × ${DIFFICULTIES.length} difficulties`
   );
+
+  // ------------------------------------------------------------------------- treasure
+  const pct = (n: number, d: number): string => (d === 0 ? 'n/a' : `${((n / d) * 100).toFixed(1)}%`);
+  const per = (n: number, d: number): string => (d === 0 ? 'n/a' : (n / d).toFixed(3));
+  console.log('\nTREASURE');
+  console.log(
+    `  chests dropped        ${pad(treasure.dropped, 6)}  (${pct(treasure.dropped, totalGames)} of matches)`
+  );
+  console.log(
+    `  chests collected      ${pad(treasure.collected, 6)}  (${pct(treasure.collected, treasure.dropped)} of drops)`
+  );
+  console.log(`  rounds awarded        ${pad(treasure.awarded, 6)}`);
+  console.log(
+    `  treasure-seeking moves${pad(treasure.attempts, 6)}  (${per(treasure.attempts, totalGames)} per match)`
+  );
+  console.log(
+    `  self-deaths on those turns${pad(treasure.deaths, 2)}  (${pct(treasure.deaths, treasure.attempts)} of attempts)`
+  );
+  // Did collecting materially change ammo use? Finite-weapon throws PER TURN, by a crew
+  // that had already collected versus one that had not. The rate, not the raw total: a
+  // crew has many turns before it collects and few after, so comparing the totals would
+  // say nothing. Both figures come off the same matches, so arena and difficulty are
+  // controlled for, and the turn counts are printed so a thin sample is visible.
+  console.log(
+    `  finite-weapon throws  before ${per(treasure.shotsBefore, treasure.turnsBefore)}/turn ` +
+      `(${treasure.shotsBefore} in ${treasure.turnsBefore})  ` +
+      `after ${per(treasure.shotsAfter, treasure.turnsAfter)}/turn ` +
+      `(${treasure.shotsAfter} in ${treasure.turnsAfter})`
+  );
+  console.log(
+    `  avg turns             with a collected chest ${per(treasure.turnsWithChest, treasure.matchesWithChest)}  ` +
+      `without ${per(treasure.turnsWithoutChest, treasure.matchesWithoutChest)}  ` +
+      `(n=${treasure.matchesWithChest}/${treasure.matchesWithoutChest})`
+  );
+  // Is a chest a comeback button? Restricted to matches where exactly one crew took one,
+  // because a match where both collected has nothing to compare. A win rate near 50% means
+  // the chest moved the match without deciding it, which is the whole design intent.
+  const decided = treasure.collectorWon + treasure.collectorLost;
+  console.log(
+    `  the crew that took it won ${treasure.collectorWon} / lost ${treasure.collectorLost} ` +
+      `/ drew ${treasure.collectorDrew}  ` +
+      `(${pct(treasure.collectorWon, decided)} of decided, n=${decided})`
+  );
+
   if (allRefusals.length > 0) {
     console.log(`\n${allRefusals.length} REFUSED action(s) — the AI asked for something illegal:`);
     for (const refusal of [...new Set(allRefusals)].slice(0, 5)) console.log(`  ${refusal}`);
@@ -193,6 +299,22 @@ export function run(args = process.argv.slice(2)): void {
       failures.push(
         `--strict: only ${totalGames} games played, expected at least ` +
           `${ARENA_IDS.length * pairings.length} (every arena × every pairing)`
+      );
+    }
+    // A treasure section that reports 0/0/0 is an instrument measuring nothing, and it
+    // would read as a clean sweep. If not one chest landed across the whole matrix, either
+    // the drop window no longer overlaps real match lengths or the feature is broken —
+    // either way this run proves nothing about treasure and must not pass as if it did.
+    if (treasure.dropped === 0) {
+      failures.push(
+        '--strict: not one chest dropped across the whole matrix, so every treasure figure ' +
+          'above is vacuous (check TREASURE.firstTurn/lastTurn against the avg turns column)'
+      );
+    }
+    if (treasure.collected === 0) {
+      failures.push(
+        `--strict: ${treasure.dropped} chest(s) dropped and none was ever collected, so the ` +
+          'contested-objective claim is unevidenced'
       );
     }
   }

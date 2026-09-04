@@ -101,6 +101,11 @@ against the computer, or two-up on one mouse.**
   crew 2.4× heavier than damage to yours. What it can honestly see — and what it only
   thought it could — is measured in
   [docs/decisions/0007-ai-shot-model.md](docs/decisions/0007-ai-shot-model.md).
+- **Stage 5 — a contested objective.** A treasure chest lands mid-match on a validated,
+  announced spot, and **either** crew can take it by touching it — including in mid-air
+  during a sling. It pays out rounds of a finite weapon, up to a cap. It is a position and
+  a countdown rather than a physics body, for reasons worth reading before changing it:
+  [docs/decisions/0010-treasure-drops.md](docs/decisions/0010-treasure-drops.md).
 
 Knockback is clamped rather than applied as a force, so blasts cannot stack past the speed
 ceiling: [docs/decisions/0003-impulse-clamping.md](docs/decisions/0003-impulse-clamping.md).
@@ -110,16 +115,16 @@ The aim line's agreement with the real solver is now measured in CI, not assumed
 ## Layout
 
 ```
-src/config/tuning.ts     every physics, weapon and AI number, in one place
+src/config/tuning.ts     every physics, weapon, treasure and AI number, in one place
 src/core/                rng, ballistics, Matter bindings — no game rules
-src/game/                arena, turn machine, combat, simulation, AI — no rendering
+src/game/                arena, turn machine, combat, treasure, simulation, AI — no rendering
 src/scenes/              Phaser scenes: menu, instructions, arena
 src/render/              art pipeline (procedural placeholders for now)
 src/ui/                  the wood-and-paper button and panel kit
 src/audio/               procedural WebAudio — nothing to fetch under file://
 tools/stage0/            the physics gate harness
 tools/                   feel bench, AI bench, release build + browser smoke tests
-tests/                   224 tests, all headless
+tests/                   431 tests, all headless
 docs/decisions/          why things are the way they are
 ```
 
@@ -129,10 +134,12 @@ Three rules the code sticks to:
    the game's feel can be changed without touching game logic.
 2. **All randomness goes through an injected seeded PRNG.** There is no `Math.random()` in
    gameplay code. `?seed=whatever` in the URL pins the match's streams. What a seed does
-   and does not fix is worth being precise about: the core simulation currently makes no
-   random decisions at all, so a hot-seat match is reproducible from the *inputs* rather
-   than from the seed. What the seed reproduces today is the **AI** and the
-   **presentation**. See `docs/decisions/0008-simulation-randomness.md`.
+   and does not fix is worth being precise about: **combat** makes no random decisions, so
+   a hot-seat exchange of fire is reproducible from the *inputs* rather than from the seed.
+   The seed decides the **AI**, the **presentation**, and — since Stage 5 — **when and
+   where the treasure lands and what is in it**, which is the first gameplay outcome a seed
+   genuinely fixes. See `docs/decisions/0008-simulation-randomness.md` and
+   `docs/decisions/0010-treasure-drops.md`.
 3. **The physics runs on a fixed 1/60 timestep.** `requestAnimationFrame` deltas are never
    fed to the solver.
 

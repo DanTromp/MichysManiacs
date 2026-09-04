@@ -16,6 +16,7 @@
 
 import {
   assertWeaponsAreSafe,
+  assertTreasureIsSafe,
   AIM,
   BLAST,
   FIXED_DT_MS,
@@ -23,6 +24,7 @@ import {
   PHYSICS,
   SLING,
   startingAmmo,
+  TREASURE,
   TURN,
   UNIT,
   WEAPONS,
@@ -53,6 +55,16 @@ import {
   type BlastSpec,
 } from './combat';
 import { createArena, validateArena, type Arena } from './arena';
+import {
+  boxesOverlap,
+  chooseTreasureSpot,
+  rollTreasureReward,
+  treasureCollectBox,
+  treasureWouldCollect,
+  type Box,
+  type TreasureAward,
+  type TreasureContext,
+} from './treasure';
 import { TurnController, type TurnHost } from './turn';
 
 export type EntityKind = 'unit' | 'crate' | 'barrel' | 'projectile' | 'terrain';
@@ -97,6 +109,30 @@ export interface WaveState {
   actionId: number;
 }
 
+/**
+ * A chest on the board.
+ *
+ * It has NO Matter body, and that is the central design decision of the feature rather
+ * than a shortcut — see ADR 0010. A physical chest would have had to be handled in
+ * `explode`, `applyHit`, `destroyProp`, `recordShove`, `resolveShoveLedger`, `stepWave`,
+ * `cullDrowned`, `forceSettle`, `placementAt` and `isWorldSettled`, and the last of those
+ * is the dangerous one: `isWorldSettled` counts every non-static live body, so a chest that
+ * failed to fall asleep would hold the turn open until `maxResolveFrames` fired. A chest
+ * that is a validated position plus a countdown cannot do any of that.
+ *
+ * `phase` is the announcement gate. `announced` draws the marker and plays the fanfare and
+ * CANNOT be collected; `available` can.
+ */
+export interface TreasureState {
+  x: number;
+  y: number;
+  phase: 'announced' | 'available';
+  /** Frames left before it becomes collectible. Zero once `available`. */
+  framesUntilAvailable: number;
+  /** The turn it landed on, for the summary. */
+  spawnedOnTurn: number;
+}
+
 export type SimEvent =
   | {
       type: 'explosion';
@@ -133,6 +169,18 @@ export type SimEvent =
   | { type: 'shove'; entityId: number; distance: number; x: number; y: number }
   | { type: 'settle'; entityId: number; weapon: WeaponId; x: number; y: number }
   | { type: 'wave'; stage: 'start' | 'end'; crestY: number; dir: 1 | -1 }
+  | { type: 'treasure'; stage: 'announced' | 'ready'; x: number; y: number; turnNumber: number }
+  | {
+      type: 'treasure';
+      stage: 'collected';
+      x: number;
+      y: number;
+      turnNumber: number;
+      team: number;
+      entityId: number;
+      /** Empty when every awardable weapon was already at its cap. */
+      awards: TreasureAward[];
+    }
   | { type: 'phase'; phase: string; team: number; turnNumber: number }
   | { type: 'gameOver'; winner: number | null; draw: boolean; turnNumber: number };
 
@@ -176,18 +224,27 @@ export interface PlacementCheck {
 export class Simulation {
   readonly M: MatterNamespace;
   /**
-   * Reserved, and deliberately unread today — see ADR 0008 / DF-17.
+   * Reserved no longer — see ADR 0008 / DF-17, which named Session 5's treasure spawning
+   * as the activation point, and ADR 0010, which is what activated it.
    *
-   * The core rules make no random decisions: damage, trajectories and settling are
-   * deterministic from the player's inputs, which is what makes the headless suite and
-   * both benches trustworthy. This stream exists so the first genuinely random gameplay
-   * mechanic (Session 5's treasure spawning) has a simulation-owned, correctly separated
-   * seam to draw from without shifting the AI's sequence.
+   * The core combat rules still make no random decisions: damage, trajectories and
+   * settling remain deterministic from the player's inputs, which is what makes the
+   * headless suite and both benches trustworthy. This stream is drawn from only by the
+   * treasure system, and only through the `treasureRng` fork below, so the rest of the
+   * simulation is exactly as reproducible as it was.
    *
    * Consequence worth knowing before writing a test: "same seed, same hot-seat match" is
-   * true regardless of the seed, so it cannot fail and proves nothing about seeding.
+   * still a weak assertion for everything except treasure. Treasure is the one mechanic
+   * for which a seed genuinely decides an outcome, so it is the one place that claim can
+   * be made to fail — `tests/treasure.test.ts` makes it fail on purpose.
    */
   readonly rng: Rng;
+  /**
+   * The treasure system's own stream, forked off `rng`. `Rng.fork` derives from the
+   * parent's state WITHOUT advancing it, so adding this consumer shifts no existing
+   * stream — which is the guarantee ADR 0008 exists to provide.
+   */
+  private readonly treasureRng: Rng;
   readonly arena: Arena;
   readonly engine: MatterEngineLike;
   readonly turn: TurnController;
@@ -223,6 +280,21 @@ export class Simulation {
 
   private wave: WaveState | null = null;
   private waveHit = new Set<number>();
+
+  /** The chest on the board, if any. Null before the drop and after it is collected. */
+  private treasure: TreasureState | null = null;
+  /**
+   * The turn this match's chest is scheduled to land on, drawn once at construction from
+   * the treasure stream.
+   *
+   * Drawing the turn up front rather than rolling a per-turn chance is what makes
+   * "deterministic spawn timing for an explicit seed" something a test can assert
+   * directly. `null` means the schedule is exhausted — either the chest has dropped, or
+   * the retry deadline passed without a legal spot.
+   */
+  private treasureDropTurn: number | null = null;
+  private treasureDrops = 0;
+  private treasureCollections = 0;
   /**
    * Overridable purely so `npm run feel` can measure the alternative push rule against the
    * shipped one. Gameplay never changes it; the default is the tuning value.
@@ -237,11 +309,14 @@ export class Simulation {
   constructor(opts: SimOptions) {
     this.M = opts.matter;
     this.rng = opts.rng;
+    this.treasureRng = opts.rng.fork(TREASURE.rngLabel);
     this.arena = opts.arena ?? createArena();
     validateArena(this.arena);
     assertWeaponsAreSafe();
+    assertTreasureIsSafe();
 
     this.ammo = [startingAmmo(), startingAmmo()];
+    this.treasureDropTurn = this.treasureRng.int(TREASURE.firstTurn, TREASURE.lastTurn);
 
     this.engine = this.M.Engine.create({
       enableSleeping: PHYSICS.enableSleeping,
@@ -279,6 +354,7 @@ export class Simulation {
       },
       onTurnStart: () => {
         this.burstWeapon = null;
+        this.considerTreasureDrop();
       },
     };
 
@@ -883,6 +959,10 @@ export class Simulation {
     this.updateProjectiles();
     this.updateQuietFrames();
     this.cullDrowned();
+    // AFTER cullDrowned, so a pirate who went into the sea this frame cannot collect on his
+    // way down, and BEFORE turn.tick, so a collection that races the winning blow is
+    // recorded before `gameOver` is pushed and the summary sees it.
+    this.stepTreasure();
 
     const changed = this.turn.tick(FIXED_DT_MS);
     if (changed) {
@@ -1313,6 +1393,206 @@ export class Simulation {
       }
       this.kill(e, 'water');
     }
+  }
+
+  // ---------------------------------------------------------------- treasure
+
+  /** The chest on the board, for the renderer and the AI. Null when there is none. */
+  get activeTreasure(): TreasureState | null {
+    return this.treasure;
+  }
+
+  /** True only once the announcement has finished and the chest can actually be taken. */
+  get treasureIsCollectible(): boolean {
+    return this.treasure?.phase === 'available';
+  }
+
+  /** Chests dropped and chests taken this match, for the bench and the tests. */
+  get treasureCounts(): { dropped: number; collected: number } {
+    return { dropped: this.treasureDrops, collected: this.treasureCollections };
+  }
+
+  /**
+   * The world snapshot the placement rules are allowed to see.
+   *
+   * Built fresh at each drop rather than cached, because two of the rules
+   * (`clearOfBodies`, `reachableByBothCrews`) are answers about where everything is
+   * *right now* — props get blown across the map and pirates die.
+   */
+  private treasureContext(): TreasureContext {
+    const bodies: Box[] = [];
+    const props: Box[] = [];
+    for (const e of this.liveEntities) {
+      if (e.body.isStatic) continue;
+      const box: Box = {
+        min: { x: e.body.bounds.min.x, y: e.body.bounds.min.y },
+        max: { x: e.body.bounds.max.x, y: e.body.bounds.max.y },
+      };
+      bodies.push(box);
+      if (e.kind === 'crate' || e.kind === 'barrel') props.push(box);
+    }
+
+    const crews: Vec2[][] = [[], []];
+    for (const u of this.units()) {
+      const crew = crews[u.team];
+      if (crew) crew.push({ x: u.body.position.x, y: u.body.position.y });
+    }
+
+    return { arena: this.arena, bodies, props, crews };
+  }
+
+  /**
+   * Called once per turn handover. Decides whether this is the turn the chest lands on.
+   *
+   * The schedule was drawn at construction, so this is not a per-turn dice roll — it is a
+   * comparison against a number the seed already fixed. The retry loop matters more than
+   * it looks: if the drawn turn arrives and no candidate passes the rule table (every deck
+   * crowded with props, a crew wiped down to one pirate in a corner), the drop rolls
+   * forward rather than being silently cancelled for the match.
+   */
+  private considerTreasureDrop(): void {
+    if (this.treasureDropTurn === null) return;
+    if (this.treasureDrops >= TREASURE.dropsPerMatch) return;
+
+    const turn = this.turn.turnNumber;
+    if (turn < this.treasureDropTurn) return;
+    if (turn > TREASURE.retryUntilTurn) {
+      this.treasureDropTurn = null;
+      return;
+    }
+    // A chest still sitting on the board is not replaced by another one.
+    if (this.treasure !== null) return;
+
+    const spot = chooseTreasureSpot(this.treasureContext(), this.treasureRng);
+    if (!spot) return;
+
+    this.treasure = {
+      x: spot.x,
+      y: spot.y,
+      phase: 'announced',
+      framesUntilAvailable: TREASURE.announceFrames,
+      spawnedOnTurn: turn,
+    };
+    this.treasureDrops++;
+    this.treasureDropTurn = null;
+    this.events.push({
+      type: 'treasure',
+      stage: 'announced',
+      x: spot.x,
+      y: spot.y,
+      turnNumber: turn,
+    });
+  }
+
+  /**
+   * One frame of the chest: run down the announcement, then look for a pirate touching it.
+   *
+   * Collection is tested by AABB overlap every frame rather than by a Matter contact, which
+   * is what makes "including during a movement sling" fall out for free — a pirate in
+   * mid-air is a moving box like any other, and there is no collision to arrange for a
+   * chest that has no body.
+   *
+   * ATOMICITY. `this.treasure` is cleared BEFORE the award is computed or the event is
+   * pushed, and the loop breaks. A second pirate overlapping on the same frame therefore
+   * finds nothing to collect, and so does a re-entrant call. Units are walked in ascending
+   * entity id so a genuine two-pirate tie resolves the same way on every run and on every
+   * machine, rather than by whichever order Matter happened to report.
+   */
+  private stepTreasure(): void {
+    const chest = this.treasure;
+    if (!chest) return;
+
+    if (chest.phase === 'announced') {
+      chest.framesUntilAvailable--;
+      if (chest.framesUntilAvailable > 0) return;
+      chest.framesUntilAvailable = 0;
+      chest.phase = 'available';
+      this.events.push({
+        type: 'treasure',
+        stage: 'ready',
+        x: chest.x,
+        y: chest.y,
+        turnNumber: this.turn.turnNumber,
+      });
+      return;
+    }
+
+    const reach = treasureCollectBox(chest);
+    const candidates = this.units().sort((a, b) => a.id - b.id);
+    for (const unit of candidates) {
+      // Two tests, and the relationship between them is deliberate.
+      //
+      // `treasureWouldCollect` is the exact box the AI also reasons with, so the computer
+      // can never believe in a pickup the rules refuse. Matter's `body.bounds` is SWEPT by
+      // velocity, so the second test additionally catches a pirate who crossed the chest
+      // at speed during a sling and would otherwise have tunnelled straight past it.
+      //
+      // The AI's predicate is therefore a strict subset of this one: the rules are more
+      // generous than the computer expects, never less.
+      if (!treasureWouldCollect(unit.body.position, chest)) {
+        const swept: Box = {
+          min: { x: unit.body.bounds.min.x, y: unit.body.bounds.min.y },
+          max: { x: unit.body.bounds.max.x, y: unit.body.bounds.max.y },
+        };
+        if (!boxesOverlap(reach, swept)) continue;
+      }
+      this.collectTreasure(unit, chest);
+      return;
+    }
+  }
+
+  /**
+   * Hand a chest over. The only place treasure ammunition is ever granted.
+   *
+   * Deliberately does NOT go through `TurnController.beginAction`: collecting is not a
+   * weapon action, it costs no move and it does not end a turn. Routing it through the
+   * turn machine would have made mid-sling collection impossible, because `canFire()` is
+   * false for the whole of `resolvingMove`.
+   *
+   * The recipient is the team that touched it, which is not necessarily the team whose
+   * turn it is — a pirate shoved across the map by a boulder collects on the enemy's turn,
+   * and that is the feature working, not a bug.
+   */
+  private collectTreasure(unit: Entity, chest: TreasureState): void {
+    // Cleared first. Everything after this point is bookkeeping on a chest that is already
+    // off the board, so nothing below can be made to fire twice.
+    this.treasure = null;
+    this.treasureCollections++;
+
+    const roll = rollTreasureReward(this.inventory(unit.team), this.treasureRng);
+    const awards: TreasureAward[] = [];
+    if (roll && roll.amount > 0) {
+      const total = this.awardAmmo(unit.team, roll.weapon, roll.amount, roll.cap);
+      awards.push({ weapon: roll.weapon, amount: roll.amount, total });
+    }
+
+    this.events.push({
+      type: 'treasure',
+      stage: 'collected',
+      x: chest.x,
+      y: chest.y,
+      turnNumber: this.turn.turnNumber,
+      team: unit.team,
+      entityId: unit.id,
+      awards,
+    });
+  }
+
+  /**
+   * Add rounds to a team's locker, clamped to `cap`. Returns the resulting stock.
+   *
+   * The `Infinity` guard mirrors `spendAmmo`'s exactly, and for the same reason from the
+   * other direction: an infinite store must be left alone. Without it a numeric cap would
+   * *demote* the Cherry Bomb from infinite down to the cap and quietly delete the only
+   * guarantee that a crew always has a legal action. `assertTreasureIsSafe` makes the
+   * reward table incapable of asking for that; this is the second line of defence.
+   */
+  private awardAmmo(team: number, weapon: WeaponId, amount: number, cap: number): number {
+    const store = this.ammo[team];
+    if (!store) return 0;
+    if (store[weapon] === Infinity) return store[weapon];
+    store[weapon] = Math.min(cap, store[weapon] + Math.max(0, amount));
+    return store[weapon];
   }
 
   /**
